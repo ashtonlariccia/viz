@@ -1,0 +1,13 @@
+// main.vz
+const OFFSET: u8 = 2;
+
+run main() -> u8 {
+    const first: u8 = 'A' - 25;     // 65 - 25 = 40
+    var result: u8;
+    result = add(first, OFFSET);
+    return result;
+}
+
+fn add(a: u8, b: u8) -> u8 {
+    return a + b;
+}

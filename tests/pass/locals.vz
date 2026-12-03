@@ -1,0 +1,9 @@
+// expect: 42
+run main() -> u8 {
+    var total: u8;
+    var zero: u8;
+    const base: u8 = 40;
+    total = base;
+    total = total + 2 + zero;
+    return total;
+}

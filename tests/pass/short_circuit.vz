@@ -1,0 +1,27 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(!(false && boom()))
+        && check(true || boom())
+        && check(!and_boom(false))
+        && check(or_boom(true));
+    return 0;
+}
+
+fn and_boom(a: bool) -> bool {
+    return a && boom();
+}
+
+fn or_boom(a: bool) -> bool {
+    return a || boom();
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

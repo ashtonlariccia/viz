@@ -1,0 +1,5 @@
+// expect: 3
+// 'int' is a C keyword, so this checks that Viz names are prefixed.
+run int() -> u8 {
+    return 3;
+}

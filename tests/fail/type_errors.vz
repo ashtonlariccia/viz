@@ -1,0 +1,42 @@
+// error: 21:39
+// error: 22:44
+// error: 23:29
+// error: 24:31
+// error: 25:44
+// error: 26:42
+// error: 27:30
+// error: 28:24
+// error: 29:26
+// error: 30:41
+// error: 31:30
+// error: 32:36
+// error: 33:25
+// error: 35:27
+// error: 36:25
+// error: 37:25
+// error: 38:25
+// error: 39:27
+// error: 40:18
+// error: 41:42
+fn e1(a: u8, b: i32) -> u8 { return a + b; }
+fn e2(c: bool, d: bool) -> bool { return c + d; }
+fn e3(a: u8) -> u8 { return -a; }
+fn e4(a: u8) -> bool { return !a; }
+fn e5(c: bool, d: bool) -> bool { return c < d; }
+fn e6(a: u8, c: bool) -> bool { return a && c; }
+fn e7(b: i32) -> u8 { return b; }
+fn e8() -> u8 { return -1; }
+fn e9() -> bool { return 1; }
+fn e10(c: bool, d: bool) -> u8 { return c == d; }
+fn e11(a: u8) -> u8 { return e1(a); }
+fn e12(a: u8) -> u8 { return e1(a, a); }
+fn e13() -> u8 { return nothing(); }
+fn nothing() -> void {}
+fn e14() -> bool { return 1 < 2; }
+fn e15() -> u8 { return missing(); }
+fn e16() -> u8 { return missing; }
+fn e17() -> u8 { return e15; }
+fn e18() -> void { return 1; }
+fn e19() -> u8 { return; }
+fn e20(a: u8) -> u8 { return 1 + 2 + a + 300; }
+run main() -> u8 { return 0; }

@@ -1,0 +1,10 @@
+// error: 2:15
+const X: u8 = f();
+
+fn f() -> u8 {
+    return 1;
+}
+
+run main() -> u8 {
+    return X;
+}

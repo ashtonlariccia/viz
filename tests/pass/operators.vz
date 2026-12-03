@@ -1,0 +1,89 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(mul_add(2, 3, 4) == 14)
+        && check(grouped(2, 3, 4) == 20)
+        && check(left_sub(10, 4, 3) == 3)
+        && check(left_div(100, 5, 2) == 10)
+        && check(neg_mul(3, 4) == -12)
+        && check(or_and(true, false, false))
+        && check(!or_and(false, true, false))
+        && check(cmp_and(1, 2))
+        && check(!cmp_and(2, 1))
+        && check(not_eq(true, true) == false)
+        && check(lt(-1, 0))
+        && check(!lt(0, 0))
+        && check(le(0, 0))
+        && check(gt(1, -1))
+        && check(ge(-1, -1))
+        && check(ne(1, 2))
+        && check(folded() == 14);
+    return 0;
+}
+
+fn mul_add(a: i32, b: i32, c: i32) -> i32 {
+    return a + b * c;
+}
+
+fn grouped(a: i32, b: i32, c: i32) -> i32 {
+    return (a + b) * c;
+}
+
+fn left_sub(a: i32, b: i32, c: i32) -> i32 {
+    return a - b - c;
+}
+
+fn left_div(a: i32, b: i32, c: i32) -> i32 {
+    return a / b / c;
+}
+
+fn neg_mul(a: i32, b: i32) -> i32 {
+    return -a * b;
+}
+
+fn or_and(a: bool, b: bool, c: bool) -> bool {
+    return a || b && c;
+}
+
+fn cmp_and(a: i32, b: i32) -> bool {
+    return a < b && b < 10;
+}
+
+fn not_eq(a: bool, b: bool) -> bool {
+    return !a == b;
+}
+
+fn lt(a: i32, b: i32) -> bool {
+    return a < b;
+}
+
+fn le(a: i32, b: i32) -> bool {
+    return a <= b;
+}
+
+fn gt(a: i32, b: i32) -> bool {
+    return a > b;
+}
+
+fn ge(a: i32, b: i32) -> bool {
+    return a >= b;
+}
+
+fn ne(a: i32, b: i32) -> bool {
+    return a != b;
+}
+
+fn folded() -> i32 {
+    const p: i32 = 2 + 3 * 4;
+    return p;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

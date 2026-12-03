@@ -1,0 +1,33 @@
+// error: 9:10
+// error: 13:13
+// error: 15:11
+// error: 20:9
+// error: 24:4
+// error: 28:4
+const LIMIT: u8 = 1;
+
+fn total(total: u8) -> u8 {
+    return 0;
+}
+
+fn f(a: u8, a: u8) -> u8 {
+    var b: u8 = a;
+    const b: u8 = 2;
+    return b;
+}
+
+fn g(x: u8) -> u8 {
+    var f: u8 = x;
+    return x;
+}
+
+fn LIMIT() -> u8 {
+    return 0;
+}
+
+fn g() -> void {
+}
+
+run main() -> u8 {
+    return 0;
+}

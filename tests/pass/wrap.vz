@@ -1,0 +1,171 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(add_u8(255, 1) == 0)
+        && check(add_u8(200, 100) == 44)
+        && check(sub_u8(0, 1) == 255)
+        && check(mul_u8(16, 16) == 0)
+        && check(add_u16(65535, 1) == 0)
+        && check(sub_u16(0, 1) == 65535)
+        && check(mul_u16(65535, 65535) == 1)
+        && check(add_u32(4294967295, 1) == 0)
+        && check(sub_u32(0, 1) == 4294967295)
+        && check(mul_u32(65536, 65536) == 0)
+        && check(add_u64(18446744073709551615, 1) == 0)
+        && check(sub_u64(0, 1) == 18446744073709551615)
+        && check(mul_u64(4294967296, 4294967296) == 0)
+        && check(add_usize(18446744073709551615, 1) == 0)
+        && check(sub_usize(0, 1) == 18446744073709551615)
+        && check(mul_usize(4294967296, 4294967296) == 0)
+        && check(add_i8(127, 1) == -128)
+        && check(sub_i8(-128, 1) == 127)
+        && check(mul_i8(64, 2) == -128)
+        && check(neg_i8(-128) == -128)
+        && check(add_i16(32767, 1) == -32768)
+        && check(sub_i16(-32768, 1) == 32767)
+        && check(mul_i16(16384, 2) == -32768)
+        && check(neg_i16(-32768) == -32768)
+        && check(add_i32(2147483647, 1) == -2147483648)
+        && check(sub_i32(-2147483648, 1) == 2147483647)
+        && check(mul_i32(1073741824, 2) == -2147483648)
+        && check(neg_i32(-2147483648) == -2147483648)
+        && check(add_i64(9223372036854775807, 1) == -9223372036854775808)
+        && check(sub_i64(-9223372036854775808, 1) == 9223372036854775807)
+        && check(mul_i64(4611686018427387904, 2) == -9223372036854775808)
+        && check(neg_i64(-9223372036854775808) == -9223372036854775808);
+    return 0;
+}
+
+fn add_u8(a: u8, b: u8) -> u8 {
+    return a + b;
+}
+
+fn add_u16(a: u16, b: u16) -> u16 {
+    return a + b;
+}
+
+fn add_u32(a: u32, b: u32) -> u32 {
+    return a + b;
+}
+
+fn add_u64(a: u64, b: u64) -> u64 {
+    return a + b;
+}
+
+fn add_usize(a: usize, b: usize) -> usize {
+    return a + b;
+}
+
+fn add_i8(a: i8, b: i8) -> i8 {
+    return a + b;
+}
+
+fn add_i16(a: i16, b: i16) -> i16 {
+    return a + b;
+}
+
+fn add_i32(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+fn add_i64(a: i64, b: i64) -> i64 {
+    return a + b;
+}
+
+fn sub_u8(a: u8, b: u8) -> u8 {
+    return a - b;
+}
+
+fn sub_u16(a: u16, b: u16) -> u16 {
+    return a - b;
+}
+
+fn sub_u32(a: u32, b: u32) -> u32 {
+    return a - b;
+}
+
+fn sub_u64(a: u64, b: u64) -> u64 {
+    return a - b;
+}
+
+fn sub_usize(a: usize, b: usize) -> usize {
+    return a - b;
+}
+
+fn sub_i8(a: i8, b: i8) -> i8 {
+    return a - b;
+}
+
+fn sub_i16(a: i16, b: i16) -> i16 {
+    return a - b;
+}
+
+fn sub_i32(a: i32, b: i32) -> i32 {
+    return a - b;
+}
+
+fn sub_i64(a: i64, b: i64) -> i64 {
+    return a - b;
+}
+
+fn mul_u8(a: u8, b: u8) -> u8 {
+    return a * b;
+}
+
+fn mul_u16(a: u16, b: u16) -> u16 {
+    return a * b;
+}
+
+fn mul_u32(a: u32, b: u32) -> u32 {
+    return a * b;
+}
+
+fn mul_u64(a: u64, b: u64) -> u64 {
+    return a * b;
+}
+
+fn mul_usize(a: usize, b: usize) -> usize {
+    return a * b;
+}
+
+fn mul_i8(a: i8, b: i8) -> i8 {
+    return a * b;
+}
+
+fn mul_i16(a: i16, b: i16) -> i16 {
+    return a * b;
+}
+
+fn mul_i32(a: i32, b: i32) -> i32 {
+    return a * b;
+}
+
+fn mul_i64(a: i64, b: i64) -> i64 {
+    return a * b;
+}
+
+fn neg_i8(a: i8) -> i8 {
+    return -a;
+}
+
+fn neg_i16(a: i16) -> i16 {
+    return -a;
+}
+
+fn neg_i32(a: i32) -> i32 {
+    return -a;
+}
+
+fn neg_i64(a: i64) -> i64 {
+    return -a;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

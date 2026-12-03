@@ -1,0 +1,168 @@
+use crate::diag::{Diagnostic, Span};
+use crate::token::{Token, TokenKind};
+
+pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
+    let bytes = src.as_bytes();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() {
+        let start = i;
+        let next = bytes.get(i + 1).copied();
+        let kind = match bytes[i] {
+            b' ' | b'\t' | b'\n' | b'\r' => {
+                i += 1;
+                continue;
+            }
+            b'/' if next == Some(b'/') => {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'/' if next == Some(b'*') => {
+                i += 2;
+                let mut depth = 1;
+                while depth > 0 && i < bytes.len() {
+                    if bytes[i..].starts_with(b"/*") {
+                        depth += 1;
+                        i += 2;
+                    } else if bytes[i..].starts_with(b"*/") {
+                        depth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                if depth > 0 {
+                    let span = Span {
+                        start,
+                        end: start + 2,
+                    };
+                    errors.push(Diagnostic::error(span, "unterminated block comment"));
+                }
+                continue;
+            }
+            b'A'..=b'Z' | b'a'..=b'z' | b'_' => {
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                keyword(&src[start..i])
+            }
+            b'0'..=b'9' => {
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                TokenKind::Int
+            }
+            b'\'' => {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                if i == bytes.len() || bytes[i] == b'\n' {
+                    let span = Span { start, end: i };
+                    errors.push(Diagnostic::error(span, "unterminated char literal"));
+                    continue;
+                }
+                i += 1;
+                let span = Span { start, end: i };
+                let content = &src[start + 1..i - 1];
+                if !content.is_ascii() {
+                    errors.push(Diagnostic::error(
+                        span,
+                        "non-ASCII character in char literal",
+                    ));
+                    continue;
+                }
+                if content.len() != 1 {
+                    let message = "char literal must contain exactly one character";
+                    errors.push(Diagnostic::error(span, message));
+                    continue;
+                }
+                TokenKind::Char
+            }
+            0x80.. => {
+                let c = src[i..].chars().next().unwrap();
+                i += c.len_utf8();
+                let span = Span { start, end: i };
+                errors.push(Diagnostic::error(
+                    span,
+                    "non-ASCII character outside a comment",
+                ));
+                continue;
+            }
+            b => {
+                let (kind, len) = match (b, next) {
+                    (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
+                    (b'=', Some(b'=')) => (TokenKind::EqEq, 2),
+                    (b'!', Some(b'=')) => (TokenKind::BangEq, 2),
+                    (b'<', Some(b'=')) => (TokenKind::Le, 2),
+                    (b'>', Some(b'=')) => (TokenKind::Ge, 2),
+                    (b'&', Some(b'&')) => (TokenKind::AndAnd, 2),
+                    (b'|', Some(b'|')) => (TokenKind::OrOr, 2),
+                    (b'(', _) => (TokenKind::LParen, 1),
+                    (b')', _) => (TokenKind::RParen, 1),
+                    (b'{', _) => (TokenKind::LBrace, 1),
+                    (b'}', _) => (TokenKind::RBrace, 1),
+                    (b',', _) => (TokenKind::Comma, 1),
+                    (b':', _) => (TokenKind::Colon, 1),
+                    (b';', _) => (TokenKind::Semi, 1),
+                    (b'+', _) => (TokenKind::Plus, 1),
+                    (b'-', _) => (TokenKind::Minus, 1),
+                    (b'*', _) => (TokenKind::Star, 1),
+                    (b'/', _) => (TokenKind::Slash, 1),
+                    (b'%', _) => (TokenKind::Percent, 1),
+                    (b'!', _) => (TokenKind::Bang, 1),
+                    (b'=', _) => (TokenKind::Eq, 1),
+                    (b'<', _) => (TokenKind::Lt, 1),
+                    (b'>', _) => (TokenKind::Gt, 1),
+                    _ => {
+                        i += 1;
+                        let span = Span { start, end: i };
+                        let message = format!("unexpected character '{}'", b as char);
+                        errors.push(Diagnostic::error(span, message));
+                        continue;
+                    }
+                };
+                i += len;
+                kind
+            }
+        };
+        tokens.push(Token {
+            kind,
+            span: Span { start, end: i },
+        });
+    }
+    tokens.push(Token {
+        kind: TokenKind::Eof,
+        span: Span {
+            start: src.len(),
+            end: src.len(),
+        },
+    });
+    tokens
+}
+
+fn keyword(s: &str) -> TokenKind {
+    match s {
+        "fn" => TokenKind::Fn,
+        "run" => TokenKind::Run,
+        "return" => TokenKind::Return,
+        "const" => TokenKind::Const,
+        "var" => TokenKind::Var,
+        "true" => TokenKind::True,
+        "false" => TokenKind::False,
+        "void" => TokenKind::Void,
+        "i8" => TokenKind::I8,
+        "i16" => TokenKind::I16,
+        "i32" => TokenKind::I32,
+        "i64" => TokenKind::I64,
+        "u8" => TokenKind::U8,
+        "u16" => TokenKind::U16,
+        "u32" => TokenKind::U32,
+        "u64" => TokenKind::U64,
+        "usize" => TokenKind::Usize,
+        "bool" => TokenKind::Bool,
+        _ => TokenKind::Ident,
+    }
+}

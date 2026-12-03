@@ -1,0 +1,31 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(zero_bool() == false)
+        && check(!zero_bool())
+        && check(true != false)
+        && check(flip(flip(true)));
+    return 0;
+}
+
+fn zero_bool() -> bool {
+    var b: bool;
+    return b;
+}
+
+fn flip(b: bool) -> bool {
+    var result: bool = !b;
+    result = !result;
+    result = !result;
+    return result;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

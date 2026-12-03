@@ -1,0 +1,8 @@
+// trap
+run main() -> u8 {
+    return rem(1, 0);
+}
+
+fn rem(a: u8, b: u8) -> u8 {
+    return a % b;
+}

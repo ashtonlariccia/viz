@@ -1,0 +1,215 @@
+use std::fmt;
+
+use crate::diag::Span;
+
+pub struct Program {
+    pub funcs: Vec<Func>,
+    pub globals: Vec<Global>,
+}
+
+pub struct Global {
+    pub name: Ident,
+    pub ty: Type,
+    pub ty_span: Span,
+    pub init: Expr,
+}
+
+pub struct Func {
+    pub is_run: bool,
+    pub name: Ident,
+    pub params: Vec<Param>,
+    pub ret: Type,
+    pub ret_span: Span,
+    pub body: Vec<Stmt>,
+    /// The closing brace.
+    pub end: Span,
+}
+
+pub struct Param {
+    pub name: Ident,
+    pub ty: Type,
+    pub ty_span: Span,
+}
+
+#[derive(Clone)]
+pub struct Ident {
+    pub name: String,
+    pub span: Span,
+}
+
+pub struct Stmt {
+    pub kind: StmtKind,
+    pub span: Span,
+}
+
+pub enum StmtKind {
+    Local {
+        mutable: bool,
+        name: Ident,
+        ty: Type,
+        ty_span: Span,
+        init: Option<Expr>,
+    },
+    Assign {
+        name: Ident,
+        value: Expr,
+    },
+    Return(Option<Expr>),
+    /// Always a call; the parser rejects anything else.
+    Expr(Expr),
+}
+
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+    /// Set by sema.
+    pub ty: Option<Type>,
+    /// Set by sema when the expression is a compile-time constant. Bools are 0 or 1.
+    pub value: Option<i128>,
+}
+
+impl Expr {
+    pub fn new(kind: ExprKind, span: Span) -> Self {
+        Expr {
+            kind,
+            span,
+            ty: None,
+            value: None,
+        }
+    }
+}
+
+pub enum ExprKind {
+    Int(u64),
+    Char(u8),
+    Bool(bool),
+    Name(String),
+    Call {
+        name: Ident,
+        args: Vec<Expr>,
+    },
+    Unary {
+        op: UnaryOp,
+        operand: Box<Expr>,
+    },
+    Binary {
+        op: BinOp,
+        op_span: Span,
+        lhs: Box<Expr>,
+        rhs: Box<Expr>,
+    },
+}
+
+#[derive(Clone, Copy)]
+pub enum UnaryOp {
+    Neg,
+    Not,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum BinOp {
+    Mul,
+    Div,
+    Rem,
+    Add,
+    Sub,
+    Eq,
+    Ne,
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    And,
+    Or,
+}
+
+impl BinOp {
+    pub fn is_arithmetic(self) -> bool {
+        matches!(
+            self,
+            BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Add | BinOp::Sub
+        )
+    }
+
+    pub fn is_comparison(self) -> bool {
+        matches!(
+            self,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        )
+    }
+}
+
+impl fmt::Display for BinOp {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            BinOp::Mul => "*",
+            BinOp::Div => "/",
+            BinOp::Rem => "%",
+            BinOp::Add => "+",
+            BinOp::Sub => "-",
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            BinOp::And => "&&",
+            BinOp::Or => "||",
+        })
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Type {
+    I8,
+    I16,
+    I32,
+    I64,
+    U8,
+    U16,
+    U32,
+    U64,
+    Usize,
+    Bool,
+    Void,
+}
+
+impl Type {
+    /// Smallest and largest value of an integer type, or `None` for `bool` and `void`.
+    pub fn range(self) -> Option<(i128, i128)> {
+        Some(match self {
+            Type::I8 => (i8::MIN.into(), i8::MAX.into()),
+            Type::I16 => (i16::MIN.into(), i16::MAX.into()),
+            Type::I32 => (i32::MIN.into(), i32::MAX.into()),
+            Type::I64 => (i64::MIN.into(), i64::MAX.into()),
+            Type::U8 => (0, u8::MAX.into()),
+            Type::U16 => (0, u16::MAX.into()),
+            Type::U32 => (0, u32::MAX.into()),
+            // The target is x86_64, so usize is 64-bit.
+            Type::U64 | Type::Usize => (0, u64::MAX.into()),
+            Type::Bool | Type::Void => return None,
+        })
+    }
+
+    pub fn is_signed(self) -> bool {
+        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+    }
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.write_str(match self {
+            Type::I8 => "i8",
+            Type::I16 => "i16",
+            Type::I32 => "i32",
+            Type::I64 => "i64",
+            Type::U8 => "u8",
+            Type::U16 => "u16",
+            Type::U32 => "u32",
+            Type::U64 => "u64",
+            Type::Usize => "usize",
+            Type::Bool => "bool",
+            Type::Void => "void",
+        })
+    }
+}

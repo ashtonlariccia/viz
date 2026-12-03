@@ -1,0 +1,4 @@
+// expect: 255
+run main() -> u8 {
+    return 255;
+}

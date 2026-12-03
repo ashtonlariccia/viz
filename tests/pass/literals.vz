@@ -1,0 +1,72 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(id_i8(-128) == -128)
+        && check(id_i8(127) == 127)
+        && check(id_i16(-32768) == -32768)
+        && check(id_i16(32767) == 32767)
+        && check(id_i32(-2147483648) == -2147483648)
+        && check(id_i32(2147483647) == 2147483647)
+        && check(id_i64(-9223372036854775808) == -9223372036854775808)
+        && check(id_i64(9223372036854775807) == 9223372036854775807)
+        && check(id_u16(65535) == 65535)
+        && check(id_u32(4294967295) == 4294967295)
+        && check(id_u64(18446744073709551615) == 18446744073709551615)
+        && check(id_usize(18446744073709551615) == 18446744073709551615)
+        && check(id_u8('A') == 65)
+        && check(id_u8(' ') == 32)
+        && check(id_u8('~') == 126)
+        && check(id_bool(true))
+        && check(!id_bool(false));
+    return 0;
+}
+
+fn id_i8(a: i8) -> i8 {
+    return a;
+}
+
+fn id_i16(a: i16) -> i16 {
+    return a;
+}
+
+fn id_i32(a: i32) -> i32 {
+    return a;
+}
+
+fn id_i64(a: i64) -> i64 {
+    return a;
+}
+
+fn id_u8(a: u8) -> u8 {
+    return a;
+}
+
+fn id_u16(a: u16) -> u16 {
+    return a;
+}
+
+fn id_u32(a: u32) -> u32 {
+    return a;
+}
+
+fn id_u64(a: u64) -> u64 {
+    return a;
+}
+
+fn id_usize(a: usize) -> usize {
+    return a;
+}
+
+fn id_bool(a: bool) -> bool {
+    return a;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

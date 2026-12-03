@@ -1,0 +1,23 @@
+// error: 8:19
+// error: 9:20
+// error: 10:17
+// error: 11:15
+// error: 12:17
+// error: 16:16
+// error: 20:18
+const X: u8 = 200 + 100;
+const Y: i8 = -128 / -1;
+const Z: u8 = 1 / 0;
+const W: i8 = -(-128);
+const V: u8 = 1 % 0;
+
+fn local() -> u8 {
+    const big: u8 = 255;
+    return big + 1;
+}
+
+fn ret() -> u32 {
+    return 65536 * 65536;
+}
+
+run main() -> u8 { return 0; }

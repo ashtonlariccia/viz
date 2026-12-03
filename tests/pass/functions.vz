@@ -1,0 +1,28 @@
+// expect: 7
+// warning: 7:5
+run main() -> u8 {
+    nothing();
+    early();
+    // Ignoring a non-void result is allowed, with a warning.
+    twice(3);
+    return sum3(1, 2, 4);
+}
+
+fn sum3(a: u8, b: u8, c: u8) -> u8 {
+    return add(add(a, b), c);
+}
+
+fn add(a: u8, b: u8) -> u8 {
+    return a + b;
+}
+
+fn twice(n: u8) -> u8 {
+    return n * 2;
+}
+
+fn nothing() -> void {
+}
+
+fn early() -> void {
+    return;
+}

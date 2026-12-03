@@ -1,0 +1,17 @@
+// error: 6:7
+// error: 7:7
+// error: 9:6
+// error: 10:9
+// error: 11:9
+const lower: u8 = 1;
+const _: u8 = 2;
+
+fn f(Param: u8) -> u8 {
+    var Upper: u8 = Param;
+    var _temp: u8 = Upper;
+    return _temp;
+}
+
+run main() -> u8 {
+    return lower;
+}

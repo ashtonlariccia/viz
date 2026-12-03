@@ -1,0 +1,4 @@
+// error: 2:15
+run main() -> i32 {
+    return 0;
+}

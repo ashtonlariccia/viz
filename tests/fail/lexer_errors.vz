@@ -1,0 +1,17 @@
+// error: 9:5
+// error: 10:5
+// error: 11:5
+// error: 12:5
+// error: 13:5
+// error: 14:5
+// error: 15:5
+run main() -> u8 {
+    '';
+    'ab';
+    'é';
+    'a
+    é
+    $
+    &
+    return 0;
+}

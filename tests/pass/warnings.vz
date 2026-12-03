@@ -1,0 +1,36 @@
+// expect: 1
+// warning: 10:9
+// warning: 11:23
+// warning: 13:5
+// warning: 16:12
+// warning: 21:12
+// warning: 28:17
+// warning: 33:9
+run main() -> u8 {
+    var unused: u8;
+    const x: u8 = id(1,);
+    return x;
+    return 2;
+}
+
+fn id(a: u8,) -> u8 {
+    return a;
+}
+
+fn forever(n: u8) -> u8 {
+    return forever(n);
+}
+
+fn maybe(b: bool) -> bool {
+    return b && maybe(b);
+}
+
+fn first(a: u8, b: u8) -> u8 {
+    return a;
+}
+
+fn assigned_only() -> u8 {
+    var x: u8;
+    x = 1;
+    return 0;
+}

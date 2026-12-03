@@ -1,0 +1,7 @@
+// error: 5:5
+run a() -> u8 {
+    return 0;
+}
+run b() -> u8 {
+    return 1;
+}

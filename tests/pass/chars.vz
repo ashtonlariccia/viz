@@ -1,0 +1,4 @@
+// expect: 66
+run main() -> u8 {
+    return 'A' + 1;
+}

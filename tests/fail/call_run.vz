@@ -1,0 +1,8 @@
+// error: 7:12
+run main() -> u8 {
+    return 0;
+}
+
+fn f() -> u8 {
+    return main();
+}

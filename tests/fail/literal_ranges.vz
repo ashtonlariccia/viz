@@ -1,0 +1,15 @@
+// error: 8:24
+// error: 9:23
+// error: 10:24
+// error: 11:24
+// error: 12:25
+// error: 13:29
+// error: 14:23
+fn a() -> i8 { return -129; }
+fn b() -> i8 { return 128; }
+fn c() -> u16 { return 65536; }
+fn d() -> i64 { return 9223372036854775808; }
+fn e() -> i64 { return -9223372036854775809; }
+fn f() -> u8 { return 'A' + 300; }
+fn g() -> u8 { return -0; }
+run main() -> u8 { return 0; }

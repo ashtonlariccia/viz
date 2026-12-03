@@ -1,0 +1,4 @@
+// expect: 0
+run main() -> u8 {
+    return 0;
+}

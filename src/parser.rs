@@ -1,0 +1,397 @@
+use crate::ast::{
+    BinOp, Expr, ExprKind, Func, Global, Ident, Param, Program, Stmt, StmtKind, Type, UnaryOp,
+};
+use crate::diag::{Diagnostic, Span};
+use crate::token::{Token, TokenKind};
+
+pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Program {
+    let mut p = Parser {
+        src,
+        tokens,
+        pos: 0,
+        diags,
+    };
+    let mut program = Program {
+        funcs: Vec::new(),
+        globals: Vec::new(),
+    };
+    while p.peek() != TokenKind::Eof {
+        let item = match p.peek() {
+            TokenKind::Fn | TokenKind::Run => p.func().map(|f| program.funcs.push(f)),
+            TokenKind::Const => p.global().map(|g| program.globals.push(g)),
+            _ => Err(p.error_here("expected 'fn', 'run' or 'const'")),
+        };
+        if let Err(e) = item {
+            p.diags.push(e);
+            p.skip_item();
+        }
+    }
+    program
+}
+
+struct Parser<'a> {
+    src: &'a str,
+    tokens: &'a [Token],
+    pos: usize,
+    diags: &'a mut Vec<Diagnostic>,
+}
+
+impl Parser<'_> {
+    fn peek(&self) -> TokenKind {
+        self.tokens[self.pos].kind
+    }
+
+    fn next(&mut self) -> Token {
+        let t = self.tokens[self.pos];
+        if t.kind != TokenKind::Eof {
+            self.pos += 1;
+        }
+        t
+    }
+
+    fn error_here(&self, message: &str) -> Diagnostic {
+        Diagnostic::error(self.tokens[self.pos].span, message)
+    }
+
+    fn expect(&mut self, kind: TokenKind, what: &str) -> Result<Token, Diagnostic> {
+        if self.peek() == kind {
+            Ok(self.next())
+        } else {
+            Err(self.error_here(&format!("expected {what}")))
+        }
+    }
+
+    fn ident(&mut self, what: &str) -> Result<Ident, Diagnostic> {
+        let t = self.expect(TokenKind::Ident, what)?;
+        Ok(Ident {
+            name: self.src[t.span.start..t.span.end].to_string(),
+            span: t.span,
+        })
+    }
+
+    /// Skips to the next item at brace depth zero.
+    fn skip_item(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                TokenKind::Eof => return,
+                TokenKind::Fn | TokenKind::Run | TokenKind::Const if depth == 0 => return,
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => depth = depth.saturating_sub(1),
+                _ => {}
+            }
+            self.next();
+        }
+    }
+
+    /// Skips past the next `;`, or up to a token that ends the block.
+    fn skip_stmt(&mut self) {
+        loop {
+            match self.peek() {
+                TokenKind::Semi => {
+                    self.next();
+                    return;
+                }
+                TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run => return,
+                _ => {
+                    self.next();
+                }
+            }
+        }
+    }
+
+    fn func(&mut self) -> Result<Func, Diagnostic> {
+        let is_run = self.next().kind == TokenKind::Run;
+        let name = self.ident("function name")?;
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut params = Vec::new();
+        loop {
+            if self.peek() == TokenKind::RParen {
+                self.next();
+                break;
+            }
+            let name = self.ident("parameter name")?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let (ty, ty_span) = self.ty()?;
+            params.push(Param { name, ty, ty_span });
+            if !self.list_separator()? {
+                break;
+            }
+        }
+        self.expect(TokenKind::Arrow, "'->'")?;
+        let (ret, ret_span) = self.ty()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut body = Vec::new();
+        while !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run
+        ) {
+            match self.stmt() {
+                Ok(s) => body.push(s),
+                Err(e) => {
+                    self.diags.push(e);
+                    self.skip_stmt();
+                }
+            }
+        }
+        let end = self.expect(TokenKind::RBrace, "'}'")?.span;
+        Ok(Func {
+            is_run,
+            name,
+            params,
+            ret,
+            ret_span,
+            body,
+            end,
+        })
+    }
+
+    /// Consumes the `,` or `)` after a list element. Returns whether more elements follow.
+    fn list_separator(&mut self) -> Result<bool, Diagnostic> {
+        if self.peek() != TokenKind::Comma {
+            self.expect(TokenKind::RParen, "',' or ')'")?;
+            return Ok(false);
+        }
+        let comma = self.next();
+        if self.peek() == TokenKind::RParen {
+            self.diags
+                .push(Diagnostic::warning(comma.span, "trailing comma"));
+        }
+        Ok(true)
+    }
+
+    fn global(&mut self) -> Result<Global, Diagnostic> {
+        self.next();
+        let name = self.ident("name")?;
+        self.expect(TokenKind::Colon, "':'")?;
+        let (ty, ty_span) = self.ty()?;
+        let init = self.const_init(&name)?;
+        self.semi()?;
+        Ok(Global {
+            name,
+            ty,
+            ty_span,
+            init,
+        })
+    }
+
+    fn const_init(&mut self, name: &Ident) -> Result<Expr, Diagnostic> {
+        if self.peek() != TokenKind::Eq {
+            let message = format!("const '{}' must be initialized", name.name);
+            return Err(Diagnostic::error(name.span, message));
+        }
+        self.next();
+        self.expr()
+    }
+
+    fn semi(&mut self) -> Result<(), Diagnostic> {
+        if self.peek() == TokenKind::Eq {
+            return Err(self.error_here("assignment is not an expression"));
+        }
+        if self.peek() != TokenKind::Semi {
+            // Point just past the previous token, where the `;` belongs.
+            let end = self.tokens[self.pos - 1].span.end;
+            return Err(Diagnostic::error(Span { start: end, end }, "expected ';'"));
+        }
+        self.next();
+        Ok(())
+    }
+
+    fn ty(&mut self) -> Result<(Type, Span), Diagnostic> {
+        let t = self.tokens[self.pos];
+        let ty = match t.kind {
+            TokenKind::I8 => Type::I8,
+            TokenKind::I16 => Type::I16,
+            TokenKind::I32 => Type::I32,
+            TokenKind::I64 => Type::I64,
+            TokenKind::U8 => Type::U8,
+            TokenKind::U16 => Type::U16,
+            TokenKind::U32 => Type::U32,
+            TokenKind::U64 => Type::U64,
+            TokenKind::Usize => Type::Usize,
+            TokenKind::Bool => Type::Bool,
+            TokenKind::Void => Type::Void,
+            _ => return Err(Diagnostic::error(t.span, "expected type")),
+        };
+        self.next();
+        Ok((ty, t.span))
+    }
+
+    fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let span = self.tokens[self.pos].span;
+        let kind = match self.peek() {
+            TokenKind::Const | TokenKind::Var => {
+                let mutable = self.next().kind == TokenKind::Var;
+                let name = self.ident("name")?;
+                self.expect(TokenKind::Colon, "':'")?;
+                let (ty, ty_span) = self.ty()?;
+                let init = if !mutable {
+                    Some(self.const_init(&name)?)
+                } else if self.peek() == TokenKind::Eq {
+                    self.next();
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                StmtKind::Local {
+                    mutable,
+                    name,
+                    ty,
+                    ty_span,
+                    init,
+                }
+            }
+            TokenKind::Return => {
+                self.next();
+                if self.peek() == TokenKind::Semi {
+                    StmtKind::Return(None)
+                } else {
+                    StmtKind::Return(Some(self.expr()?))
+                }
+            }
+            TokenKind::Ident if self.tokens[self.pos + 1].kind == TokenKind::Eq => {
+                let name = self.ident("name")?;
+                self.next();
+                let value = self.expr()?;
+                StmtKind::Assign { name, value }
+            }
+            _ => {
+                let e = self.expr()?;
+                if !matches!(e.kind, ExprKind::Call { .. }) {
+                    return Err(Diagnostic::error(
+                        e.span,
+                        "expression statement must be a call",
+                    ));
+                }
+                StmtKind::Expr(e)
+            }
+        };
+        self.semi()?;
+        Ok(Stmt { kind, span })
+    }
+
+    fn expr(&mut self) -> Result<Expr, Diagnostic> {
+        self.binary(1)
+    }
+
+    /// Precedence climbing over the binary levels; `unary` handles the tightest one.
+    fn binary(&mut self, min_prec: u8) -> Result<Expr, Diagnostic> {
+        let mut lhs = self.unary()?;
+        while let Some((op, prec)) = binop(self.peek())
+            && prec >= min_prec
+        {
+            let op_span = self.next().span;
+            let rhs = self.binary(prec + 1)?;
+            let span = Span {
+                start: lhs.span.start,
+                end: rhs.span.end,
+            };
+            let kind = ExprKind::Binary {
+                op,
+                op_span,
+                lhs: Box::new(lhs),
+                rhs: Box::new(rhs),
+            };
+            lhs = Expr::new(kind, span);
+            if op.is_comparison() && binop(self.peek()).is_some_and(|(o, _)| o.is_comparison()) {
+                return Err(self.error_here("comparison operators cannot be chained"));
+            }
+        }
+        Ok(lhs)
+    }
+
+    fn unary(&mut self) -> Result<Expr, Diagnostic> {
+        let op = match self.peek() {
+            TokenKind::Minus => UnaryOp::Neg,
+            TokenKind::Bang => UnaryOp::Not,
+            _ => return self.primary(),
+        };
+        let start = self.next().span.start;
+        let operand = self.unary()?;
+        let span = Span {
+            start,
+            end: operand.span.end,
+        };
+        let kind = ExprKind::Unary {
+            op,
+            operand: Box::new(operand),
+        };
+        Ok(Expr::new(kind, span))
+    }
+
+    fn primary(&mut self) -> Result<Expr, Diagnostic> {
+        let t = self.tokens[self.pos];
+        let kind = match t.kind {
+            TokenKind::Int => {
+                self.next();
+                let value = self.src[t.span.start..t.span.end]
+                    .parse()
+                    .map_err(|_| Diagnostic::error(t.span, "integer literal too large"))?;
+                ExprKind::Int(value)
+            }
+            TokenKind::Char => {
+                self.next();
+                ExprKind::Char(self.src.as_bytes()[t.span.start + 1])
+            }
+            TokenKind::True | TokenKind::False => {
+                self.next();
+                ExprKind::Bool(t.kind == TokenKind::True)
+            }
+            TokenKind::Ident => {
+                let name = self.ident("name")?;
+                if self.peek() != TokenKind::LParen {
+                    return Ok(Expr::new(ExprKind::Name(name.name), t.span));
+                }
+                self.next();
+                let mut args = Vec::new();
+                loop {
+                    if self.peek() == TokenKind::RParen {
+                        self.next();
+                        break;
+                    }
+                    args.push(self.expr()?);
+                    if !self.list_separator()? {
+                        break;
+                    }
+                }
+                let span = Span {
+                    start: t.span.start,
+                    end: self.tokens[self.pos - 1].span.end,
+                };
+                return Ok(Expr::new(ExprKind::Call { name, args }, span));
+            }
+            TokenKind::LParen => {
+                self.next();
+                let inner = self.expr()?;
+                let close = self.expect(TokenKind::RParen, "')'")?;
+                let span = Span {
+                    start: t.span.start,
+                    end: close.span.end,
+                };
+                return Ok(Expr { span, ..inner });
+            }
+            _ => return Err(Diagnostic::error(t.span, "expected expression")),
+        };
+        Ok(Expr::new(kind, t.span))
+    }
+}
+
+/// Binary operator and its precedence; higher binds tighter.
+fn binop(kind: TokenKind) -> Option<(BinOp, u8)> {
+    Some(match kind {
+        TokenKind::OrOr => (BinOp::Or, 1),
+        TokenKind::AndAnd => (BinOp::And, 2),
+        TokenKind::EqEq => (BinOp::Eq, 3),
+        TokenKind::BangEq => (BinOp::Ne, 3),
+        TokenKind::Lt => (BinOp::Lt, 3),
+        TokenKind::Le => (BinOp::Le, 3),
+        TokenKind::Gt => (BinOp::Gt, 3),
+        TokenKind::Ge => (BinOp::Ge, 3),
+        TokenKind::Plus => (BinOp::Add, 4),
+        TokenKind::Minus => (BinOp::Sub, 4),
+        TokenKind::Star => (BinOp::Mul, 5),
+        TokenKind::Slash => (BinOp::Div, 5),
+        TokenKind::Percent => (BinOp::Rem, 5),
+        _ => return None,
+    })
+}

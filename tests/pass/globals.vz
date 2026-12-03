@@ -1,0 +1,37 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(ANSWER == 42)
+        && check(FLAG)
+        && check(BIG == -9223372036854775808)
+        && check(NEG == -5)
+        && check(pick() == 42)
+        && check(PAREN_MIN == -128)
+        && check(REM == 0);
+    return 0;
+}
+
+const ANSWER: u8 = BASE + OFFSET;
+const BASE: u8 = 40;
+const OFFSET: u8 = TWO;
+const TWO: u8 = 'B' - 'A' + 1;
+const BIG: i64 = -9223372036854775807 - 1;
+const NEG: i32 = -(2 + 3);
+const FLAG: bool = BASE < ANSWER && !false;
+
+fn pick() -> u8 {
+    return ANSWER;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}
+
+const PAREN_MIN: i8 = -(128);
+const REM: i8 = -128 % -1;

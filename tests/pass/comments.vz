@@ -1,0 +1,5 @@
+// expect: 7
+/* block /* nested */ still a comment */
+// ünïcödé is allowed in comments /* ☃ */
+run main() -> u8 { /* inline */ return 7; // trailing
+}

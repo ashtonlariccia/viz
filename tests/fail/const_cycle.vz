@@ -1,0 +1,6 @@
+// error: 4:16
+// error: 5:15
+const A: i32 = B;
+const B: i32 = A;
+const C: u8 = C + 1;
+run main() -> u8 { return 0; }

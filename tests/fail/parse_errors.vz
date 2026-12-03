@@ -1,0 +1,30 @@
+// error: 10:18
+// error: 15:11
+// error: 16:5
+// error: 17:11
+// error: 18:13
+// error: 21:1
+// error: 22:7
+// error: 24:7
+fn f(a: u8, b: u8, c: u8) -> bool {
+    return a < b < c;
+}
+
+fn g(a: u8, b: u8) -> u8 {
+    var x: u8;
+    x = a = b;
+    a + b;
+    const y: u8;
+    return x
+}
+
+return 1;
+const Z: u8;
+
+fn h( -> u8 {
+    return 0;
+}
+
+run main() -> u8 {
+    return 0;
+}
