@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{self, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value};
+use crate::ast::{self, Arm, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value};
 use crate::ir::{self, Block, BlockId, Func, Inst, Program, Temp, Term};
 
 pub fn lower(program: &ast::Program) -> Program {
@@ -206,6 +206,18 @@ impl<'a> Builder<'a> {
                 }
                 self.current = lp.exit.map(|b| b.0);
             }
+            StmtKind::Match { scrutinee, arms } => {
+                let blocks = self.match_chain(scrutinee, arms);
+                let mut end = None;
+                for (arm, block) in arms.iter().zip(blocks) {
+                    self.switch_to(block);
+                    self.stmts(&arm.body);
+                    if self.current.is_some() {
+                        self.jump_to(&mut end);
+                    }
+                }
+                self.current = end.map(|b| b.0);
+            }
             StmtKind::Break => {
                 let mut exit = self
                     .loops
@@ -325,6 +337,19 @@ impl<'a> Builder<'a> {
                 self.switch_to(end);
                 result
             }
+            ExprKind::Match { scrutinee, arms } => {
+                let result = self.temp(ty);
+                let blocks = self.match_chain(scrutinee, arms);
+                let end = self.new_block();
+                for (arm, block) in arms.iter().zip(blocks) {
+                    self.switch_to(block);
+                    let src = self.expr(&arm.body);
+                    self.push(Inst::Copy { dst: result, src });
+                    self.finish(Term::Jmp(end));
+                }
+                self.switch_to(end);
+                result
+            }
             ExprKind::Cast { operand, .. } => {
                 let src = self.expr(operand);
                 if operand.ty == Some(ty) {
@@ -340,6 +365,60 @@ impl<'a> Builder<'a> {
                 self.binary(*op, ty, l, r)
             }
         }
+    }
+
+    /// Evaluates the scrutinee once, then tests the patterns in source order. Ends the current
+    /// block and returns a new block for each arm, which the caller fills.
+    fn match_chain<T>(&mut self, scrutinee: &Expr, arms: &[Arm<T>]) -> Vec<BlockId> {
+        let t = self.expr(scrutinee);
+        let ty = self.temps[t.0];
+        let blocks: Vec<BlockId> = arms.iter().map(|_| self.new_block()).collect();
+        let (last, tested) = blocks
+            .split_last()
+            .expect("sema rejects a match with no arms");
+        // The patterns are exhaustive and don't overlap, so the last arm, `else` or not, runs
+        // exactly when no earlier one matched. It needs no test.
+        for (arm, &block) in arms.iter().zip(tested) {
+            for p in &arm.patterns {
+                let (lo, hi) = p.interval.expect("sema sets every pattern's interval");
+                let next = self.new_block();
+                if lo == hi {
+                    let value = self.constant(ty, Value::Int(lo));
+                    let eq = self.compare(ir::BinOp::Eq, t, value);
+                    self.finish(Term::Br {
+                        cond: eq,
+                        then: block,
+                        els: next,
+                    });
+                } else {
+                    let low = self.constant(ty, Value::Int(lo));
+                    let above = self.compare(ir::BinOp::Le, low, t);
+                    let check_high = self.new_block();
+                    self.finish(Term::Br {
+                        cond: above,
+                        then: check_high,
+                        els: next,
+                    });
+                    self.switch_to(check_high);
+                    let high = self.constant(ty, Value::Int(hi));
+                    let below = self.compare(ir::BinOp::Le, t, high);
+                    self.finish(Term::Br {
+                        cond: below,
+                        then: block,
+                        els: next,
+                    });
+                }
+                self.switch_to(next);
+            }
+        }
+        self.finish(Term::Jmp(*last));
+        blocks
+    }
+
+    fn compare(&mut self, op: ir::BinOp, lhs: Temp, rhs: Temp) -> Temp {
+        let dst = self.temp(Type::Bool);
+        self.push(Inst::Binary { op, dst, lhs, rhs });
+        dst
     }
 
     /// `ty` is the result type. Integer division and `%` trap on a zero divisor.

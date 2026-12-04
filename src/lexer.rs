@@ -126,6 +126,11 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                 let (kind, len) = match (b, next) {
                     (b'-', Some(b'>')) => (TokenKind::Arrow, 2),
                     (b'=', Some(b'=')) => (TokenKind::EqEq, 2),
+                    (b'=', Some(b'>')) => (TokenKind::FatArrow, 2),
+                    (b'.', Some(b'.')) if bytes.get(i + 2) == Some(&b'=') => {
+                        (TokenKind::DotDotEq, 3)
+                    }
+                    (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
                     (b'!', Some(b'=')) => (TokenKind::BangEq, 2),
                     (b'<', Some(b'=')) => (TokenKind::Le, 2),
                     (b'>', Some(b'=')) => (TokenKind::Ge, 2),
@@ -152,6 +157,7 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                     (b'=', _) => (TokenKind::Eq, 1),
                     (b'<', _) => (TokenKind::Lt, 1),
                     (b'>', _) => (TokenKind::Gt, 1),
+                    (b'|', _) => (TokenKind::Pipe, 1),
                     _ => {
                         i += 1;
                         let span = Span { start, end: i };
@@ -195,6 +201,7 @@ fn keyword(s: &str) -> TokenKind {
         "if" => TokenKind::If,
         "else" => TokenKind::Else,
         "while" => TokenKind::While,
+        "match" => TokenKind::Match,
         "break" => TokenKind::Break,
         "continue" => TokenKind::Continue,
         "const" => TokenKind::Const,

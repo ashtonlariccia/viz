@@ -3,7 +3,7 @@
 Viz is a low-level, general-purpose language aiming for a middle ground between C, Rust and Zig.
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a native binary.
 
-**Current version: v0.3** (casts and floats). The long-term priority is runtime speed; for now the
+**Current version: v0.4** (`match`). The long-term priority is runtime speed; for now the
 priority is a small, precise spec.
 
 ## Example
@@ -19,6 +19,12 @@ run main() -> u8 {
     }
     @debug(total);                  // 60
     @debug(total as! f64 * SCALE);  // 150.0
+    const size: u8 = match (total) {
+        0 => 0,
+        1..=99 => 1,
+        else => 2,
+    };
+    @debug(size);                   // 1
     return total as! u8;            // exit code 60
 }
 ```
@@ -36,12 +42,15 @@ run main() -> u8 {
   cast that wraps integers, rounds floats, and saturates float to integer.
 - **Control flow:** `if`/`else`, `if` expressions, `while` with an optional step, `break`/`continue`,
   and compound assignment (`+=` and friends).
+- **`match`** on integers, chars and `bool`, as a statement or an expression. Patterns are literals,
+  global consts, ranges (`1..=9`, `10..20`) and alternatives (`1 | 2`). Every match must be exhaustive,
+  and patterns may not overlap.
 - **Static checks:** shadowing is banned, naming rules are enforced, and every path of a non-void
   function must return. Warnings cover unused variables, ignored return values, unreachable code,
   unconditional recursion and lossy constants.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: strings, structs, pointers, arrays, `match`, and calling C. See the specs for what's planned.
+Not yet: strings, structs, enums, pointers, arrays, and calling C. See the specs for what's planned.
 
 ## Specs
 
@@ -53,6 +62,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.2.md`](v0.2.md) | Control flow and compound assignment |
 | [`v0.2.1.md`](v0.2.1.md) | The temporary `@debug` builtin |
 | [`v0.3.md`](v0.3.md) | Casts (`as`, `as!`) and floats |
+| [`v0.4.md`](v0.4.md) | `match` |
 
 ## Building
 

@@ -1,0 +1,63 @@
+// expect: 0
+// warning: 46:9
+// warning: 51:9
+// Exhaustive without `else`: bool, every u8, every i8.
+run main() -> u8 {
+    const ok: bool = check(bools(true) == 1)
+        && check(bools(false) == 2)
+        && check(bytes(0) == 1)
+        && check(bytes(99) == 1)
+        && check(bytes(100) == 2)
+        && check(bytes(254) == 2)
+        && check(bytes(255) == 3)
+        && check(signed(-128) == 1)
+        && check(signed(-1) == 1)
+        && check(signed(0) == 2)
+        && check(signed(127) == 2)
+        && check(unreachable_else(5) == 1);
+    return if (ok) 0 else 1;
+}
+
+fn bools(b: bool) -> u8 {
+    match (b) {
+        false => return 2,
+        true => return 1,
+    }
+}
+
+fn bytes(x: u8) -> u8 {
+    return match (x) {
+        255 => 3,
+        100..255 => 2,
+        0..=99 => 1,
+    };
+}
+
+fn signed(x: i8) -> u8 {
+    return match (x) { -128..0 => 1, 0..=127 => 2 };
+}
+
+// An `else` after exhaustive patterns can never run.
+fn unreachable_else(x: u8) -> u8 {
+    var r: u8;
+    match (x) {
+        0..=127 => r = 1,
+        128..=255 => r = 2,
+        else => r = 3,
+    }
+    return match (r == 1) {
+        true => 1,
+        false => 2,
+        else => 3,
+    };
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

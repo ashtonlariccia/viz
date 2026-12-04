@@ -1,5 +1,6 @@
 use crate::ast::{
-    BinOp, Expr, ExprKind, Func, Global, Ident, Param, Program, Stmt, StmtKind, Type, UnaryOp,
+    Arm, BinOp, Expr, ExprKind, Func, Global, Ident, Param, Pattern, PatternKind, Program, Stmt,
+    StmtKind, Type, UnaryOp,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -263,16 +264,29 @@ impl Parser<'_> {
                     init,
                 }
             }
+            TokenKind::If => return self.if_stmt(),
+            TokenKind::While => return self.while_stmt(),
+            TokenKind::Match => return self.match_stmt(),
+            _ => self.simple_stmt()?,
+        };
+        self.semi()?;
+        Ok(Stmt { kind, span })
+    }
+
+    /// A `return`, `break`, `continue`, assignment or call, without what ends it.
+    fn simple_stmt(&mut self) -> Result<StmtKind, Diagnostic> {
+        Ok(match self.peek() {
             TokenKind::Return => {
                 self.next();
-                if self.peek() == TokenKind::Semi {
+                if matches!(
+                    self.peek(),
+                    TokenKind::Semi | TokenKind::Comma | TokenKind::RBrace
+                ) {
                     StmtKind::Return(None)
                 } else {
                     StmtKind::Return(Some(self.expr()?))
                 }
             }
-            TokenKind::If => return self.if_stmt(),
-            TokenKind::While => return self.while_stmt(),
             TokenKind::Break => {
                 self.next();
                 StmtKind::Break
@@ -292,9 +306,7 @@ impl Parser<'_> {
                 }
                 StmtKind::Expr(e)
             }
-        };
-        self.semi()?;
-        Ok(Stmt { kind, span })
+        })
     }
 
     fn at_assignment(&self) -> bool {
@@ -367,7 +379,187 @@ impl Parser<'_> {
         })
     }
 
-    /// `( expr )` after `if` or `while`.
+    fn match_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let span = self.next().span;
+        let scrutinee = self.condition()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut arms = Vec::new();
+        while !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run
+        ) {
+            match self.stmt_arm() {
+                Ok(arm) => arms.push(arm),
+                Err(e) => {
+                    self.diags.push(e);
+                    self.skip_arm();
+                }
+            }
+        }
+        self.expect(TokenKind::RBrace, "'}'")?;
+        Ok(Stmt {
+            kind: StmtKind::Match { scrutinee, arms },
+            span,
+        })
+    }
+
+    fn stmt_arm(&mut self) -> Result<Arm<Vec<Stmt>>, Diagnostic> {
+        let (patterns, span) = self.arm_patterns()?;
+        self.expect(TokenKind::FatArrow, "'=>'")?;
+        let body = match self.peek() {
+            TokenKind::LBrace => {
+                let (body, _) = self.block()?;
+                if self.peek() == TokenKind::Comma {
+                    self.next();
+                }
+                body
+            }
+            TokenKind::Const
+            | TokenKind::Var
+            | TokenKind::If
+            | TokenKind::While
+            | TokenKind::Match => {
+                return Err(self.error_here("this match arm needs braces"));
+            }
+            _ => {
+                let span = self.tokens[self.pos].span;
+                let kind = self.simple_stmt()?;
+                self.arm_separator()?;
+                vec![Stmt { kind, span }]
+            }
+        };
+        Ok(Arm {
+            patterns,
+            span,
+            body,
+        })
+    }
+
+    /// Consumes the `,` after an arm, which is optional after the last one.
+    fn arm_separator(&mut self) -> Result<(), Diagnostic> {
+        if self.peek() != TokenKind::RBrace {
+            self.expect(TokenKind::Comma, "',' or '}'")?;
+        }
+        Ok(())
+    }
+
+    /// Skips past the rest of a statement-form arm.
+    fn skip_arm(&mut self) {
+        let mut depth = 0usize;
+        loop {
+            match self.peek() {
+                TokenKind::Eof | TokenKind::Fn | TokenKind::Run => return,
+                TokenKind::RBrace if depth == 0 => return,
+                TokenKind::Comma if depth == 0 => {
+                    self.next();
+                    return;
+                }
+                TokenKind::LBrace => depth += 1,
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.next();
+                        if self.peek() == TokenKind::Comma {
+                            self.next();
+                        }
+                        return;
+                    }
+                }
+                _ => {}
+            }
+            self.next();
+        }
+    }
+
+    fn match_expr(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.next().span.start;
+        let scrutinee = self.condition()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut arms = Vec::new();
+        while self.peek() != TokenKind::RBrace {
+            let (patterns, span) = self.arm_patterns()?;
+            self.expect(TokenKind::FatArrow, "'=>'")?;
+            let body = self.expr()?;
+            self.arm_separator()?;
+            arms.push(Arm {
+                patterns,
+                span,
+                body,
+            });
+        }
+        let end = self.next().span.end;
+        let kind = ExprKind::Match {
+            scrutinee: Box::new(scrutinee),
+            arms,
+        };
+        Ok(Expr::new(kind, Span { start, end }))
+    }
+
+    /// An arm's `|`-separated patterns, or none for `else`, and the span of the first one.
+    fn arm_patterns(&mut self) -> Result<(Vec<Pattern>, Span), Diagnostic> {
+        if self.peek() == TokenKind::Else {
+            return Ok((Vec::new(), self.next().span));
+        }
+        let mut patterns = vec![self.pattern()?];
+        while self.peek() == TokenKind::Pipe {
+            self.next();
+            patterns.push(self.pattern()?);
+        }
+        let span = patterns[0].span;
+        Ok((patterns, span))
+    }
+
+    fn pattern(&mut self) -> Result<Pattern, Diagnostic> {
+        let lo = self.pattern_value()?;
+        let inclusive = match self.peek() {
+            TokenKind::DotDot => false,
+            TokenKind::DotDotEq => true,
+            _ => {
+                return Ok(Pattern {
+                    span: lo.span,
+                    kind: PatternKind::Value(lo),
+                    interval: None,
+                });
+            }
+        };
+        self.next();
+        let hi = self.pattern_value()?;
+        let span = Span {
+            start: lo.span.start,
+            end: hi.span.end,
+        };
+        Ok(Pattern {
+            kind: PatternKind::Range { lo, hi, inclusive },
+            span,
+            interval: None,
+        })
+    }
+
+    /// A literal, a negated number literal, or a name.
+    fn pattern_value(&mut self) -> Result<Expr, Diagnostic> {
+        match self.peek() {
+            TokenKind::Minus
+                if matches!(
+                    self.tokens[self.pos + 1].kind,
+                    TokenKind::Int | TokenKind::Float
+                ) =>
+            {
+                self.unary()
+            }
+            TokenKind::Int
+            | TokenKind::Float
+            | TokenKind::Char
+            | TokenKind::True
+            | TokenKind::False => self.primary(),
+            TokenKind::Ident => {
+                let name = self.ident("name")?;
+                Ok(Expr::new(ExprKind::Name(name.name), name.span))
+            }
+            _ => Err(self.error_here("expected pattern")),
+        }
+    }
+
+    /// `( expr )` after `if`, `while` or `match`.
     fn condition(&mut self) -> Result<Expr, Diagnostic> {
         self.expect(TokenKind::LParen, "'('")?;
         let cond = self.expr()?;
@@ -510,6 +702,7 @@ impl Parser<'_> {
                 };
                 return Ok(Expr::new(kind, span));
             }
+            TokenKind::Match => return self.match_expr(),
             TokenKind::LParen => {
                 self.next();
                 let inner = self.expr()?;

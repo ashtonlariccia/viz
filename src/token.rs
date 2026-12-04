@@ -15,6 +15,7 @@ pub enum TokenKind {
     If,
     Else,
     While,
+    Match,
     Break,
     Continue,
     Const,
@@ -46,6 +47,13 @@ pub enum TokenKind {
     Colon,
     Semi,
     Arrow,
+    /// `=>`
+    FatArrow,
+    /// `..`
+    DotDot,
+    /// `..=`
+    DotDotEq,
+    Pipe,
     Plus,
     Minus,
     Star,

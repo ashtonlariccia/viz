@@ -68,10 +68,40 @@ pub enum StmtKind {
         step: Vec<Stmt>,
         body: Vec<Stmt>,
     },
+    /// An arm's body is a block, or a single simple statement that the parser allows.
+    Match {
+        scrutinee: Expr,
+        arms: Vec<Arm<Vec<Stmt>>>,
+    },
     Break,
     Continue,
     /// Always a call or builtin call; the parser rejects anything else.
     Expr(Expr),
+}
+
+pub struct Arm<T> {
+    /// Empty for the `else` arm.
+    pub patterns: Vec<Pattern>,
+    /// The first pattern, or `else`.
+    pub span: Span,
+    pub body: T,
+}
+
+pub struct Pattern {
+    pub kind: PatternKind,
+    pub span: Span,
+    /// The closed interval of values the pattern matches, set by sema. Bools are 0 and 1.
+    pub interval: Option<(i128, i128)>,
+}
+
+pub enum PatternKind {
+    /// A literal or global const.
+    Value(Expr),
+    Range {
+        lo: Expr,
+        hi: Expr,
+        inclusive: bool,
+    },
 }
 
 pub struct Expr {
@@ -140,6 +170,10 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then: Box<Expr>,
         els: Box<Expr>,
+    },
+    Match {
+        scrutinee: Box<Expr>,
+        arms: Vec<Arm<Expr>>,
     },
     /// `operand as ty`, or `operand as! ty` if `lossy`.
     Cast {

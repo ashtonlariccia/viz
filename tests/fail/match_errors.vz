@@ -1,0 +1,127 @@
+// error: 34:5
+// error: 41:12
+// error: 45:5
+// error: 49:5
+// error: 53:26
+// error: 57:30
+// error: 61:31
+// error: 65:25
+// error: 69:17
+// error: 69:29
+// error: 73:17
+// error: 77:17
+// error: 81:12
+// error: 85:40
+// error: 89:5
+// error: 93:17
+// error: 97:17
+// error: 102:17
+// error: 107:17
+// error: 107:28
+// error: 111:17
+// error: 115:17
+// error: 119:25
+// error: 127:1
+const BIG: usize = 5000000000 as! usize;
+const ON: bool = true;
+const SMALL: u8 = 3;
+
+run main() -> u8 {
+    return 0;
+}
+
+fn not_exhaustive(x: u8) -> void {
+    match (x) {
+        0..7 => {}
+        8..=255 => {}
+    }
+}
+
+fn not_exhaustive_signed(x: i8) -> i8 {
+    return match (x) { 0..=127 => 1 };
+}
+
+fn bool_missing(b: bool) -> void {
+    match (b) { true => {} }
+}
+
+fn usize_no_else(n: usize) -> void {
+    match (n) { 0..=BIG => {} }
+}
+
+fn duplicate(x: u8) -> void {
+    match (x) { 1 => {}, 1 => {}, else => {} }
+}
+
+fn inside_range(x: u8) -> void {
+    match (x) { 3..=9 => {}, 5 => {}, else => {} }
+}
+
+fn ranges_overlap(x: u8) -> void {
+    match (x) { 10..20 => {}, 0..=10 => {}, else => {} }
+}
+
+fn alternatives(x: u8) -> void {
+    match (x) { 1 | 2 | 1 => {}, else => {} }
+}
+
+fn empty_ranges(x: u8) -> void {
+    match (x) { 3..3 => {}, 9..=3 => {}, else => {} }
+}
+
+fn bool_range(b: bool) -> void {
+    match (b) { false..=true => {} }
+}
+
+fn bool_const(b: bool) -> void {
+    match (b) { ON => {}, else => {} }
+}
+
+fn float_scrutinee(f: f64) -> void {
+    match (f) { else => {} }
+}
+
+fn arm_types(x: u8, a: i32) -> i32 {
+    return match (x) { 0 => a, else => x };
+}
+
+fn empty(x: u8) -> void {
+    match (x) {}
+}
+
+fn else_first(x: u8) -> void {
+    match (x) { else => {}, 0..=255 => {} }
+}
+
+fn char_on_i32(x: i32) -> void {
+    match (x) { 'A' => {}, else => {} }
+}
+
+fn local_pattern(x: u8) -> void {
+    const y: u8 = 1;
+    match (x) { y => {}, else => {} }
+    @debug(y);
+}
+
+fn out_of_range(x: u8) -> void {
+    match (x) { 256 => {}, -1 => {}, else => {} }
+}
+
+fn wrong_const_type(x: i32) -> void {
+    match (x) { SMALL => {}, else => {} }
+}
+
+fn float_pattern(x: i32) -> void {
+    match (x) { 1.5 => {}, else => {} }
+}
+
+fn break_outside(x: u8) -> void {
+    match (x) { else => break }
+}
+
+fn missing_return(x: u8) -> u8 {
+    match (x) {
+        0 => return 1,
+        else => {}
+    }
+}

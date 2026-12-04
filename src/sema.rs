@@ -4,7 +4,8 @@ use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
-    BinOp, Expr, ExprKind, Func, Ident, Program, Stmt, StmtKind, Type, UnaryOp, Value,
+    Arm, BinOp, Expr, ExprKind, Func, Ident, Pattern, PatternKind, Program, Stmt, StmtKind, Type,
+    UnaryOp, Value,
 };
 use crate::diag::{Diagnostic, Span};
 
@@ -371,6 +372,19 @@ impl Sema<'_> {
                 }
                 self.join(&exits);
             }
+            StmtKind::Match { scrutinee, arms } => {
+                self.match_patterns(stmt.span, scrutinee, arms);
+                let (live, recursed) = (self.live, self.recursed);
+                let mut exits = Vec::new();
+                for arm in arms {
+                    (self.live, self.recursed) = (live, recursed);
+                    self.scoped(&mut arm.body);
+                    if self.live {
+                        exits.push(self.recursed);
+                    }
+                }
+                self.join(&exits);
+            }
             StmtKind::Break => {
                 let (live, recursed) = (self.live, self.recursed);
                 match self.loops.last_mut() {
@@ -608,6 +622,7 @@ impl Sema<'_> {
                 rhs,
             } => self.binary(*op, *op_span, lhs, rhs, hint)?,
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els, hint)?,
+            ExprKind::Match { scrutinee, arms } => self.match_expr(span, scrutinee, arms, hint)?,
             ExprKind::Cast {
                 operand,
                 ty,
@@ -734,7 +749,196 @@ impl Sema<'_> {
         Some((tt, value))
     }
 
-    /// Checks one branch of an `if` expression, starting from the path state before it.
+    fn match_expr(
+        &mut self,
+        span: Span,
+        scrutinee: &mut Expr,
+        arms: &mut [Arm<Expr>],
+        hint: Option<Type>,
+    ) -> Typed {
+        let selected = self.match_patterns(span, scrutinee, arms);
+        if arms.is_empty() {
+            return None;
+        }
+        let recursed = self.recursed;
+        let skipped = |i| selected.is_some_and(|s| s != i);
+        // Like `if_expr`: literal arms take the type of the first typed arm.
+        let first = arms.iter().position(|a| !untyped(&a.body)).unwrap_or(0);
+        let (ty, mut all_recursed) =
+            self.branch(&mut arms[first].body, hint, skipped(first), recursed);
+        let mut mismatch = false;
+        for (i, arm) in arms.iter_mut().enumerate() {
+            if i == first {
+                continue;
+            }
+            let hint = match ty {
+                Some(ty) => Some(ty),
+                // Checking an untyped arm without a type would only repeat the first error.
+                None if untyped(&arm.body) => continue,
+                None => hint,
+            };
+            let (t, arm_recursed) = self.branch(&mut arm.body, hint, skipped(i), recursed);
+            all_recursed &= arm_recursed;
+            if let (Some(ty), Some(t)) = (ty, t)
+                && t != ty
+            {
+                let message = format!("'match' arms have different types: {ty} and {t}");
+                self.error(arm.body.span, message);
+                mismatch = true;
+            }
+        }
+        self.recursed = all_recursed;
+        let ty = ty?;
+        if mismatch {
+            return None;
+        }
+        let value = match selected {
+            _ if self.untaken > 0 => None,
+            Some(i) => arms[i].body.value,
+            None => None,
+        };
+        Some((ty, value))
+    }
+
+    /// Checks a match's scrutinee and patterns, and that the patterns are exhaustive and don't
+    /// overlap. Returns the arm a constant scrutinee selects.
+    fn match_patterns<T>(
+        &mut self,
+        span: Span,
+        scrutinee: &mut Expr,
+        arms: &mut [Arm<T>],
+    ) -> Option<usize> {
+        let ty = self.expr(scrutinee, None);
+        if arms.is_empty() {
+            self.error(span, "match has no arms");
+            return None;
+        }
+        let last = arms.len() - 1;
+        for arm in &arms[..last] {
+            if arm.patterns.is_empty() {
+                self.error(arm.span, "'else' must be the last arm");
+            }
+        }
+        let ty = ty?;
+        if ty.is_float() {
+            self.error(scrutinee.span, format!("cannot match on {ty}"));
+            return None;
+        }
+        let mut intervals = Vec::new();
+        let mut ok = true;
+        for p in arms.iter_mut().flat_map(|a| &mut a.patterns) {
+            p.interval = self.pattern(p, ty);
+            match p.interval {
+                Some((lo, hi)) => intervals.push((lo, hi, p.span)),
+                None => ok = false,
+            }
+        }
+        if !ok {
+            return None;
+        }
+        // Sorting by the low end puts any two overlapping intervals next to each other, or one
+        // inside an earlier one. A stable sort keeps source order between equal low ends.
+        intervals.sort_by_key(|&(lo, _, _)| lo);
+        let mut covered: Option<(i128, Span)> = None;
+        for &(lo, hi, at) in &intervals {
+            if let Some((end, prev)) = covered {
+                if lo <= end {
+                    let later = if at.start > prev.start { at } else { prev };
+                    let message = format!("value {} is already covered", show(lo, ty));
+                    self.error(later, message);
+                }
+                if hi <= end {
+                    continue;
+                }
+            }
+            covered = Some((hi, at));
+        }
+        let has_else = arms[last].patterns.is_empty();
+        if ty == Type::Usize {
+            if !has_else {
+                self.error(span, "match on usize needs an 'else' arm");
+            }
+        } else {
+            let (min, max) = ty.range().unwrap_or((0, 1));
+            let mut next = min;
+            for &(lo, hi, _) in &intervals {
+                if lo > next {
+                    break;
+                }
+                next = next.max(hi + 1);
+            }
+            if next <= max && !has_else {
+                let message = format!("match is not exhaustive: {} not covered", show(next, ty));
+                self.error(span, message);
+            }
+            if next > max && has_else {
+                self.warning(arms[last].span, "unreachable code");
+            }
+        }
+        let v = scrutinee.value?.int();
+        arms.iter().position(|a| {
+            a.patterns.is_empty()
+                || a.patterns.iter().any(|p| {
+                    let (lo, hi) = p.interval.expect("set above");
+                    (lo..=hi).contains(&v)
+                })
+        })
+    }
+
+    /// Checks a pattern against the scrutinee's type and returns its interval.
+    fn pattern(&mut self, p: &mut Pattern, ty: Type) -> Option<(i128, i128)> {
+        match &mut p.kind {
+            PatternKind::Value(e) => {
+                if ty == Type::Bool && !matches!(e.kind, ExprKind::Bool(_)) {
+                    self.error(e.span, "a bool pattern must be 'true' or 'false'");
+                    return None;
+                }
+                let v = self.pattern_end(e, ty)?;
+                Some((v, v))
+            }
+            PatternKind::Range { lo, hi, inclusive } => {
+                if ty == Type::Bool {
+                    self.error(p.span, "range pattern on bool");
+                    return None;
+                }
+                let (lo, hi) = (self.pattern_end(lo, ty), self.pattern_end(hi, ty));
+                let (lo, hi) = (lo?, hi?);
+                let (op, last) = if *inclusive {
+                    ("..=", hi)
+                } else {
+                    ("..", hi - 1)
+                };
+                if lo > last {
+                    self.error(p.span, format!("empty range {lo}{op}{hi}"));
+                    return None;
+                }
+                Some((lo, last))
+            }
+        }
+    }
+
+    /// Checks a literal or global const in a pattern and returns its value.
+    fn pattern_end(&mut self, e: &mut Expr, ty: Type) -> Option<i128> {
+        if let ExprKind::Name(name) = &e.kind
+            && !matches!(self.names.get(name), Some(Name::Const(_)))
+        {
+            let message = if self.locals.contains_key(name) || self.names.contains_key(name) {
+                format!("'{name}' is not a global const")
+            } else {
+                format!("unknown name '{name}'")
+            };
+            self.error(e.span, message);
+            return None;
+        }
+        let got = self.expr(e, Some(ty))?;
+        if got != ty {
+            self.error(e.span, format!("expected {ty}, found {got}"));
+            return None;
+        }
+        Some(e.value?.int())
+    }
+
+    /// Checks one branch of an `if` or `match` expression, starting from the path state before it.
     /// Returns its type and whether it recursed.
     fn branch(
         &mut self,
@@ -1124,7 +1328,17 @@ fn untyped(e: &Expr) -> bool {
         } => untyped(operand),
         ExprKind::Binary { op, lhs, rhs, .. } => op.is_arithmetic() && untyped(lhs) && untyped(rhs),
         ExprKind::If { then, els, .. } => untyped(then) && untyped(els),
+        ExprKind::Match { arms, .. } => arms.iter().all(|a| untyped(&a.body)),
         _ => false,
+    }
+}
+
+/// A matched value as a diagnostic shows it.
+fn show(v: i128, ty: Type) -> String {
+    match (ty, v) {
+        (Type::Bool, 0) => "false".to_string(),
+        (Type::Bool, _) => "true".to_string(),
+        _ => v.to_string(),
     }
 }
 
@@ -1142,6 +1356,7 @@ fn has_float(e: &Expr) -> bool {
         ExprKind::Unary { operand, .. } => has_float(operand),
         ExprKind::Binary { lhs, rhs, .. } => has_float(lhs) || has_float(rhs),
         ExprKind::If { then, els, .. } => has_float(then) || has_float(els),
+        ExprKind::Match { arms, .. } => arms.iter().any(|a| has_float(&a.body)),
         _ => false,
     }
 }
