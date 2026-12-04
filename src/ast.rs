@@ -70,7 +70,7 @@ pub enum StmtKind {
     },
     Break,
     Continue,
-    /// Always a call; the parser rejects anything else.
+    /// Always a call or builtin call; the parser rejects anything else.
     Expr(Expr),
 }
 
@@ -100,6 +100,11 @@ pub enum ExprKind {
     Bool(bool),
     Name(String),
     Call {
+        name: Ident,
+        args: Vec<Expr>,
+    },
+    /// `@name(args)`; `name` excludes the `@`.
+    Builtin {
         name: Ident,
         args: Vec<Expr>,
     },

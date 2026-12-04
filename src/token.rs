@@ -3,6 +3,8 @@ use crate::diag::Span;
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     Ident,
+    /// `@` immediately followed by an identifier.
+    Builtin,
     Int,
     Char,
 

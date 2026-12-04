@@ -43,6 +43,7 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
     let src = fs::read_to_string(file).unwrap();
     let mut exit_code = None;
     let mut trap = false;
+    let mut stdout = None;
     let mut want = Vec::new();
     for line in src.lines() {
         let Some(header) = line.strip_prefix("//") else {
@@ -54,6 +55,9 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
             exit_code = Some(code.map_err(|e| format!("bad 'expect:' header: {e}"))?);
         } else if header == "trap" {
             trap = true;
+        } else if let Some(lines) = header.strip_prefix("stdout:") {
+            let lines = lines.split_whitespace().map(|l| format!("{l}\n"));
+            stdout = Some(lines.collect::<String>());
         } else if let Some(at) = header.strip_prefix("error:") {
             want.push(format!("error {}", at.trim()));
         } else if let Some(at) = header.strip_prefix("warning:") {
@@ -64,8 +68,8 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
     if pass && (exit_code.is_some() == trap || expects_error) {
         return Err("pass test needs exactly one of 'expect:' or 'trap', and no 'error:'".into());
     }
-    if !pass && (!expects_error || exit_code.is_some() || trap) {
-        return Err("fail test needs 'error:', and no 'expect:' or 'trap'".into());
+    if !pass && (!expects_error || exit_code.is_some() || trap || stdout.is_some()) {
+        return Err("fail test needs 'error:', and no 'expect:', 'trap' or 'stdout:'".into());
     }
 
     let stem = file.file_stem().unwrap();
@@ -105,6 +109,12 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
             "expected exit code {exit_code:?}, got {}",
             run.status
         ));
+    }
+    let run_stdout = String::from_utf8_lossy(&run.stdout);
+    if let Some(want) = stdout
+        && run_stdout != want
+    {
+        return Err(format!("expected stdout {want:?}, got {run_stdout:?}"));
     }
     Ok(())
 }

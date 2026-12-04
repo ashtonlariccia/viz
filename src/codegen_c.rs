@@ -4,12 +4,14 @@ use crate::ast::{Type, UnaryOp};
 use crate::ir::{BinOp, Func, Inst, Program, Term};
 
 const PRELUDE: &str = "\
+#include <inttypes.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 
 _Noreturn static void vzrt_trap(const char *msg) {
+    fflush(stdout);
     fprintf(stderr, \"vz: trap: %s\\n\", msg);
     abort();
 }
@@ -117,6 +119,15 @@ fn inst(f: &Func, inst: &Inst) -> String {
             match dst {
                 Some(d) => format!("t{} = {call};", d.0),
                 None => format!("{call};"),
+            }
+        }
+        Inst::Debug { src } => {
+            let t = src.0;
+            match f.temps[t] {
+                Type::Bool => format!("printf(\"%s\\n\", t{t} ? \"true\" : \"false\");"),
+                Type::Usize => format!("printf(\"%zu\\n\", t{t});"),
+                ty if ty.is_signed() => format!("printf(\"%\" PRId64 \"\\n\", (int64_t)t{t});"),
+                _ => format!("printf(\"%\" PRIu64 \"\\n\", (uint64_t)t{t});"),
             }
         }
     }

@@ -48,6 +48,13 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                 }
                 keyword(&src[start..i])
             }
+            b'@' if next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') => {
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                    i += 1;
+                }
+                TokenKind::Builtin
+            }
             b'0'..=b'9' => {
                 while i < bytes.len() && bytes[i].is_ascii_digit() {
                     i += 1;

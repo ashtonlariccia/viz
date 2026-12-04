@@ -53,6 +53,10 @@ pub enum Inst {
         func: String,
         args: Vec<Temp>,
     },
+    /// `@debug`: prints the value and a newline to stdout.
+    Debug {
+        src: Temp,
+    },
 }
 
 #[derive(Clone, Copy)]

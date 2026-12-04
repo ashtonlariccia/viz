@@ -1,0 +1,20 @@
+// error: 13:5
+// error: 14:5
+// error: 15:12
+// error: 16:12
+// error: 17:9
+// error: 18:5
+fn nothing() -> void {
+    return;
+}
+
+run main() -> u8 {
+    var x: i32 = 1;
+    @debug();
+    @debug(x, x);
+    @debug(nothing());
+    @debug(5);
+    x = @debug(x);
+    @foo(x);
+    return 0;
+}

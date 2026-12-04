@@ -282,7 +282,7 @@ impl Parser<'_> {
             _ if self.at_assignment() => self.assignment()?,
             _ => {
                 let e = self.expr()?;
-                if !matches!(e.kind, ExprKind::Call { .. }) {
+                if !matches!(e.kind, ExprKind::Call { .. } | ExprKind::Builtin { .. }) {
                     return Err(Diagnostic::error(
                         e.span,
                         "expression statement must be a call",
@@ -445,23 +445,25 @@ impl Parser<'_> {
                 if self.peek() != TokenKind::LParen {
                     return Ok(Expr::new(ExprKind::Name(name.name), t.span));
                 }
-                self.next();
-                let mut args = Vec::new();
-                loop {
-                    if self.peek() == TokenKind::RParen {
-                        self.next();
-                        break;
-                    }
-                    args.push(self.expr()?);
-                    if !self.list_separator()? {
-                        break;
-                    }
-                }
+                let args = self.args()?;
                 let span = Span {
                     start: t.span.start,
                     end: self.tokens[self.pos - 1].span.end,
                 };
                 return Ok(Expr::new(ExprKind::Call { name, args }, span));
+            }
+            TokenKind::Builtin => {
+                self.next();
+                let name = Ident {
+                    name: self.src[t.span.start + 1..t.span.end].to_string(),
+                    span: t.span,
+                };
+                let args = self.args()?;
+                let span = Span {
+                    start: t.span.start,
+                    end: self.tokens[self.pos - 1].span.end,
+                };
+                return Ok(Expr::new(ExprKind::Builtin { name, args }, span));
             }
             TokenKind::If => {
                 self.next();
@@ -494,6 +496,23 @@ impl Parser<'_> {
             _ => return Err(Diagnostic::error(t.span, "expected expression")),
         };
         Ok(Expr::new(kind, t.span))
+    }
+
+    /// `( args )` after a function or builtin name.
+    fn args(&mut self) -> Result<Vec<Expr>, Diagnostic> {
+        self.expect(TokenKind::LParen, "'('")?;
+        let mut args = Vec::new();
+        loop {
+            if self.peek() == TokenKind::RParen {
+                self.next();
+                break;
+            }
+            args.push(self.expr()?);
+            if !self.list_separator()? {
+                break;
+            }
+        }
+        Ok(args)
     }
 }
 

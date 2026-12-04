@@ -444,8 +444,13 @@ impl Sema<'_> {
     }
 
     fn call_stmt(&mut self, e: &mut Expr) {
-        let ExprKind::Call { name, args } = &mut e.kind else {
-            unreachable!("the parser only accepts calls as statements")
+        let (name, args) = match &mut e.kind {
+            ExprKind::Call { name, args } => (name, args),
+            ExprKind::Builtin { name, args } => {
+                e.ty = self.builtin(name, args);
+                return;
+            }
+            _ => unreachable!("the parser only accepts calls as statements"),
         };
         let Some(ty) = self.call(name, args) else {
             return;
@@ -498,6 +503,26 @@ impl Sema<'_> {
         Some(sig.ret)
     }
 
+    fn builtin(&mut self, name: &Ident, args: &mut [Expr]) -> Option<Type> {
+        match name.name.as_str() {
+            "debug" => {
+                if args.len() != 1 {
+                    let message = format!("'@debug' takes 1 argument, found {}", args.len());
+                    self.error(name.span, message);
+                }
+                // Every integer type and bool can be printed; a void call is rejected as a value.
+                for arg in args {
+                    self.expr(arg, None);
+                }
+                Some(Type::Void)
+            }
+            _ => {
+                self.error(name.span, format!("unknown builtin '@{}'", name.name));
+                None
+            }
+        }
+    }
+
     /// Checks `e` against the type it must have.
     fn check(&mut self, e: &mut Expr, want: Type) {
         if let Some(got) = self.expr(e, Some(want))
@@ -536,6 +561,15 @@ impl Sema<'_> {
                 let ty = self.call(name, args)?;
                 if ty == Type::Void {
                     let message = format!("void function '{}' used as a value", name.name);
+                    self.error(span, message);
+                    return None;
+                }
+                (ty, None)
+            }
+            ExprKind::Builtin { name, args } => {
+                let ty = self.builtin(name, args)?;
+                if ty == Type::Void {
+                    let message = format!("void builtin '@{}' used as a value", name.name);
                     self.error(span, message);
                     return None;
                 }

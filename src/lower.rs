@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{self, BinOp, Expr, ExprKind, Stmt, StmtKind, Type};
+use crate::ast::{self, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type};
 use crate::ir::{self, Block, BlockId, Func, Inst, Program, Temp, Term};
 
 pub fn lower(program: &ast::Program) -> Program {
@@ -134,9 +134,12 @@ impl<'a> Builder<'a> {
                 let t = value.as_ref().map(|e| self.expr(e));
                 self.finish(Term::Ret(t));
             }
-            StmtKind::Expr(e) => {
-                self.call(e);
-            }
+            StmtKind::Expr(e) => match &e.kind {
+                ExprKind::Builtin { name, args } => self.builtin(name, args),
+                _ => {
+                    self.call(e);
+                }
+            },
             StmtKind::If { branches, els } => {
                 let mut end = None;
                 for (cond, body) in branches {
@@ -243,6 +246,16 @@ impl<'a> Builder<'a> {
         dst
     }
 
+    fn builtin(&mut self, name: &Ident, args: &[Expr]) {
+        match name.name.as_str() {
+            "debug" => {
+                let src = self.expr(&args[0]);
+                self.push(Inst::Debug { src });
+            }
+            _ => unreachable!("sema rejects unknown builtins"),
+        }
+    }
+
     fn expr(&mut self, e: &Expr) -> Temp {
         let ty = e.ty.expect("sema types every expression");
         if let Some(value) = e.value {
@@ -254,6 +267,7 @@ impl<'a> Builder<'a> {
             }
             ExprKind::Name(name) => self.locals[name.as_str()],
             ExprKind::Call { .. } => self.call(e).expect("sema rejects void calls as values"),
+            ExprKind::Builtin { .. } => unreachable!("sema rejects void builtins as values"),
             ExprKind::Unary { op, operand } => {
                 let src = self.expr(operand);
                 let dst = self.temp(ty);

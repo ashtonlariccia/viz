@@ -1,0 +1,26 @@
+// expect: 0
+// stdout: 0 1 2 true 65 0 false 2 true 4 -42
+run main() -> u8 {
+    var i: i32;
+    while (i < 3) : (i += 1) {
+        @debug(i);
+    }
+    @debug(i == 3);
+    @debug('A');
+    var n: u8;
+    while (n < 5) : (n += 1) {
+        if (n % 2 == 0) {
+            @debug(n);
+        } else if (n == 3) {
+            @debug(true);
+        } else {
+            @debug(false);
+        }
+    }
+    @debug(twice(-21));
+    return 0;
+}
+
+fn twice(x: i64) -> i64 {
+    return x * 2;
+}
