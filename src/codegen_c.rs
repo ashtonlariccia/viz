@@ -19,8 +19,8 @@ _Noreturn static void vzrt_trap(const char *msg) {
 }
 
 /* Prints the shortest decimal that reads back as the same value. %g switches to an exponent
-   once the exponent reaches the precision, so whole numbers get enough digits to print in
-   full, up to the type's maximum precision. */
+   once the exponent reaches the precision, so a whole number below 1e16 is written out instead:
+   its shortest digits, then zeros. */
 static void vzrt_debug_float(double v, int is_f32) {
     char buf[40];
     int max = is_f32 ? 9 : 17;
@@ -37,8 +37,20 @@ static void vzrt_debug_float(double v, int is_f32) {
     }
     snprintf(buf, sizeof buf, \"%.*e\", p - 1, v);
     char *e = strchr(buf, 'e');
-    if (e && atoi(e + 1) >= p && atoi(e + 1) < max) {
-        p = atoi(e + 1) + 1;
+    if (e && atoi(e + 1) >= p && atoi(e + 1) < 16) {
+        char full[40];
+        int n = 0;
+        for (char *c = buf; c < e; c++) {
+            if (*c != '.') {
+                full[n++] = *c;
+            }
+        }
+        for (int zeros = atoi(e + 1) - p + 1; zeros > 0; zeros--) {
+            full[n++] = '0';
+        }
+        strcpy(full + n, \".0\");
+        puts(full);
+        return;
     }
     snprintf(buf, sizeof buf, \"%.*g\", p, v);
     if (!strpbrk(buf, \".ein\")) {
