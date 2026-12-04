@@ -1832,7 +1832,7 @@ impl Sema<'_> {
             let decided = lhs
                 .value
                 .clone()
-                .filter(|l| (l.int() == 1) == (op == BinOp::Or));
+                .filter(|l| lt == Some(Type::Bool) && (l.int() == 1) == (op == BinOp::Or));
             let skipped = usize::from(decided.is_some());
             // The right side may not run, so a self-call there doesn't count.
             let recursed = self.recursed;

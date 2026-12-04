@@ -118,6 +118,7 @@ C silently breaks several v0 rules. The generated code must work around each one
 - Warnings never fail the build. v0 warnings: unused variable, ignored non-void return value,
   trailing comma, unconditional recursion, unreachable code.
 - Messages are short, lowercase, and name the thing: `error: cannot assign to const 'base'`.
+- The compiler must never panic on any input. A panic is a bug and gets a regression test.
 
 ## Testing
 

@@ -1,0 +1,20 @@
+// error: 12:19
+// error: 16:14
+// error: 17:14
+// A constant non-bool on the left of `&&` or `||` is a type error. It used to crash the compiler,
+// which checked whether the constant decides the result before checking its type.
+struct Point {
+    x: i32,
+}
+
+const F: f64 = 1.5;
+const S: Point = Point { x: 1 };
+const G: bool = F || true;
+
+run main() -> u8 {
+    const f: f64 = 0.0;
+    @debug(f && true);
+    @debug(S || false);
+    @debug(G);
+    return 0;
+}

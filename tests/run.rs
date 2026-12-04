@@ -38,6 +38,17 @@ fn main() -> ExitCode {
             println!("FAIL @debug pointer format: {e}");
         }
     }
+    total += 1;
+    let (cases, bugs) = matrix(&work.join("matrix"));
+    if bugs.is_empty() {
+        println!("ok   operator matrix ({cases} cases)");
+    } else {
+        failed += 1;
+        println!("FAIL operator matrix: {} of {cases} cases", bugs.len());
+        for bug in bugs {
+            println!("     {bug}");
+        }
+    }
     fs::remove_dir_all(&work).unwrap();
     println!("\n{} passed, {failed} failed", total - failed);
     if failed == 0 {
@@ -183,4 +194,221 @@ fn location(line: &str, path: &str) -> Option<String> {
     let col = parts.next()?;
     let kind = parts.next()?.trim();
     Some(format!("{kind} {line}:{col}"))
+}
+
+/// A type kind in the operator matrix: its Viz type, and an operand of that kind at runtime, as
+/// a folded local const, and in a global const initializer.
+struct Kind {
+    ty: &'static str,
+    var: &'static str,
+    local: &'static str,
+    global: &'static str,
+}
+
+const KINDS: [Kind; 9] = [
+    Kind {
+        ty: "i32",
+        var: "i",
+        local: "ci",
+        global: "GI",
+    },
+    Kind {
+        ty: "u8",
+        var: "u",
+        local: "cu",
+        global: "GU",
+    },
+    Kind {
+        ty: "f64",
+        var: "f",
+        local: "cf",
+        global: "GF",
+    },
+    Kind {
+        ty: "bool",
+        var: "b",
+        local: "cb",
+        global: "GB",
+    },
+    Kind {
+        ty: "Mode",
+        var: "e",
+        local: "ce",
+        global: "GE",
+    },
+    Kind {
+        ty: "Point",
+        var: "s",
+        local: "cs",
+        global: "GS",
+    },
+    Kind {
+        ty: "*i32",
+        var: "p",
+        local: "cp",
+        global: "&GI",
+    },
+    // Untyped literals take their type from context, a path of their own.
+    Kind {
+        ty: "i32",
+        var: "3",
+        local: "3",
+        global: "3",
+    },
+    Kind {
+        ty: "f64",
+        var: "2.5",
+        local: "2.5",
+        global: "2.5",
+    },
+];
+
+const BINARY: [&str; 10] = ["+", "-", "*", "/", "%", "==", "!=", "<", "&&", "||"];
+const UNARY: [&str; 4] = ["-", "!", "*", "&"];
+const CASTS: [&str; 2] = ["as", "as!"];
+const TARGETS: [&str; 8] = [
+    "i32",
+    "u8",
+    "f64",
+    "bool",
+    "Mode",
+    "Point",
+    "*i32",
+    "*const i32",
+];
+
+const MATRIX_DECLS: &str = "\
+enum Mode: u8 { Read, Write }
+struct Point { x: i32, y: i32 }
+const GI: i32 = 7;
+const GU: u8 = 200;
+const GF: f64 = 1.5;
+const GB: bool = true;
+const GE: Mode = Mode::Write;
+const GS: Point = Point { x: 1, y: 2 };
+";
+
+const MATRIX_LOCALS: &str = "\
+    var i: i32 = 7;
+    var u: u8 = 200;
+    var f: f64 = 1.5;
+    var b: bool = true;
+    var e: Mode = Mode::Write;
+    var s: Point = Point { x: 1, y: 2 };
+    var p: *i32 = &i;
+    const ci: i32 = 7;
+    const cu: u8 = 200;
+    const cf: f64 = 1.5;
+    const cb: bool = true;
+    const ce: Mode = Mode::Write;
+    const cs: Point = Point { x: 1, y: 2 };
+    const cp: *i32 = &i;
+";
+
+/// Every operator against every type kind, in four contexts: runtime operands, folded local
+/// consts, an initializer whose declared type is a hint, and a global const initializer. Each
+/// case must compile and run, or be rejected with diagnostics. Never a panic, a `cc` failure,
+/// or a crash. Returns the number of cases and a description of each bug.
+fn matrix(dir: &Path) -> (usize, Vec<String>) {
+    // Each expression is a template with `$0` and `$1` for its operands, and the type that
+    // receives its value.
+    let mut exprs: Vec<(String, Vec<&Kind>, &str)> = Vec::new();
+    for op in BINARY {
+        let logical = ["==", "!=", "<", "&&", "||"].contains(&op);
+        for l in &KINDS {
+            for r in &KINDS {
+                let ty = if logical { "bool" } else { l.ty };
+                exprs.push((format!("($0) {op} ($1)"), vec![l, r], ty));
+            }
+        }
+    }
+    for op in UNARY {
+        for k in &KINDS {
+            exprs.push((format!("{op}($0)"), vec![k], k.ty));
+        }
+    }
+    for op in CASTS {
+        for k in &KINDS {
+            for to in TARGETS {
+                exprs.push((format!("($0) {op} {to}"), vec![k], to));
+            }
+        }
+    }
+    let fill = |template: &str, operands: &[&Kind], at: fn(&Kind) -> &str| {
+        let mut e = template.to_string();
+        for (n, k) in operands.iter().enumerate() {
+            e = e.replace(&format!("${n}"), at(k));
+        }
+        e
+    };
+    // Each program, and the line that shows the case.
+    let mut programs = Vec::new();
+    for (template, operands, ty) in &exprs {
+        let runtime = fill(template, operands, |k| k.var);
+        let folded = fill(template, operands, |k| k.local);
+        let global = fill(template, operands, |k| k.global);
+        let body = |line: &str| {
+            let src = format!(
+                "{MATRIX_DECLS}run main() -> u8 {{\n{MATRIX_LOCALS}    {line}\n    return 0;\n}}\n"
+            );
+            (src, line.to_string())
+        };
+        programs.push(body(&format!("@debug({runtime});")));
+        programs.push(body(&format!("@debug({folded});")));
+        programs.push(body(&format!("var r: {ty} = {runtime}; @debug(r);")));
+        let line = format!("const R: {ty} = {global};");
+        let src = format!(
+            "{MATRIX_DECLS}{line}\nrun main() -> u8 {{\n    @debug(R);\n    return 0;\n}}\n"
+        );
+        programs.push((src, line));
+    }
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let bugs = std::sync::Mutex::new(Vec::new());
+    std::thread::scope(|scope| {
+        for t in 0..threads {
+            let (programs, bugs) = (&programs, &bugs);
+            scope.spawn(move || {
+                for (n, (src, line)) in programs.iter().enumerate().skip(t).step_by(threads) {
+                    if let Err(e) = matrix_case(&dir.join(n.to_string()), src) {
+                        bugs.lock().unwrap().push(format!("{line}  =>  {e}"));
+                    }
+                }
+            });
+        }
+    });
+    let mut bugs = bugs.into_inner().unwrap();
+    bugs.sort();
+    (programs.len(), bugs)
+}
+
+fn matrix_case(dir: &Path, src: &str) -> Result<(), String> {
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("case.vz");
+    fs::write(&file, src).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    if stderr.contains("panicked") {
+        let message = stderr.lines().nth(1).unwrap_or("").trim();
+        return Err(format!("panic: {message}"));
+    }
+    if stderr.contains("cc failed") {
+        return Err("cc failed".to_string());
+    }
+    if !out.status.success() {
+        return match out.status.code() {
+            Some(1) if stderr.contains(": error: ") => Ok(()),
+            _ => Err(format!("vzc failed without an error: {}", out.status)),
+        };
+    }
+    let run = Command::new(dir.join("case")).output().unwrap();
+    let trapped = run.status.signal() == Some(SIGABRT)
+        && String::from_utf8_lossy(&run.stderr).starts_with("vz: trap: ");
+    if !run.status.success() && !trapped {
+        return Err(format!("binary failed: {}", run.status));
+    }
+    Ok(())
 }
