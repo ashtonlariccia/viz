@@ -1,0 +1,19 @@
+// expect: 0
+// stdout: Write
+// stdout: Read
+// warning: 11:14
+// warning: 15:33
+// Casting an enum to its own type is allowed, with the redundant-cast warning. It used to crash
+// the compiler while folding the constant.
+enum Mode: u8 { Read, Write }
+
+fn pick(m: Mode) -> Mode {
+    return m as! Mode;
+}
+
+run main() -> u8 {
+    const a: Mode = Mode::Write as Mode;
+    @debug(a);
+    @debug(pick(Mode::Read));
+    return 0;
+}

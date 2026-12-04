@@ -2079,6 +2079,9 @@ impl Sema<'_> {
 
     /// Folds a conversion that `conversion` allows, warning where `as!` changes a constant.
     fn convert(&mut self, v: Value, from: Type, to: Type, span: Span) -> Value {
+        if from == to {
+            return v;
+        }
         match (v, to) {
             (Value::Int(v), Type::F32) => Value::Float(f64::from(v as f32)),
             (Value::Int(v), Type::F64) => Value::Float(v as f64),
