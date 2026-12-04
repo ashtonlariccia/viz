@@ -50,11 +50,26 @@ pub enum StmtKind {
         ty_span: Span,
         init: Option<Expr>,
     },
+    /// `op` is set for compound assignment: `x op= value`.
     Assign {
         name: Ident,
+        op: Option<(BinOp, Span)>,
         value: Expr,
     },
     Return(Option<Expr>),
+    /// `if (c) {} else if (c) {} else {}`: one condition and body per `if`, then the `else` body.
+    If {
+        branches: Vec<(Expr, Vec<Stmt>)>,
+        els: Option<Vec<Stmt>>,
+    },
+    While {
+        cond: Expr,
+        /// Always `Assign` statements; the parser rejects anything else.
+        step: Vec<Stmt>,
+        body: Vec<Stmt>,
+    },
+    Break,
+    Continue,
     /// Always a call; the parser rejects anything else.
     Expr(Expr),
 }
@@ -97,6 +112,11 @@ pub enum ExprKind {
         op_span: Span,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
+    },
+    If {
+        cond: Box<Expr>,
+        then: Box<Expr>,
+        els: Box<Expr>,
     },
 }
 

@@ -1,0 +1,8 @@
+// trap
+// warning: 4:9
+run main() -> u8 {
+    var x: i64 = -10;
+    var d: i64;
+    x %= d;
+    return 0;
+}

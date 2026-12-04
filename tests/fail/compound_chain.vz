@@ -1,0 +1,12 @@
+// error: 5:11
+// error: 6:12
+fn f() -> u8 {
+    var a: u8;
+    a = a += 1;
+    a += a -= 1;
+    return a;
+}
+
+run main() -> u8 {
+    return f();
+}

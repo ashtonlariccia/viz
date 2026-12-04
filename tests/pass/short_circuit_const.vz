@@ -1,0 +1,34 @@
+// expect: 0
+// warning: 9:11
+// A right side that a constant left side skips is not folded, so it can't fail constant evaluation.
+const ZERO: i32 = 0;
+const SKIP_AND: bool = ZERO != 0 && 10 / ZERO > 1;
+const SKIP_OR: bool = ZERO == 0 || 2147483647 + ZERO + 1 > 0;
+
+run main() -> u8 {
+    const ok: bool = check(!SKIP_AND)
+        && check(SKIP_OR)
+        && check(!skip_and_local())
+        && check(skip_or_local());
+    return 0;
+}
+
+fn skip_and_local() -> bool {
+    const d: i32 = 0;
+    return d != 0 && 10 % d > 1;
+}
+
+fn skip_or_local() -> bool {
+    const d: i8 = -128;
+    return d == -128 || -d > 0;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

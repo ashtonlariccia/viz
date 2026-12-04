@@ -84,15 +84,29 @@ impl Parser<'_> {
         }
     }
 
-    /// Skips past the next `;`, or up to a token that ends the block.
+    /// Skips past the next `;` or `{ ... }` that ends a statement, or up to a token that ends the
+    /// enclosing block.
     fn skip_stmt(&mut self) {
+        let mut depth = 0usize;
         loop {
             match self.peek() {
-                TokenKind::Semi => {
+                TokenKind::Semi if depth == 0 => {
                     self.next();
                     return;
                 }
-                TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run => return,
+                TokenKind::RBrace if depth == 0 => return,
+                TokenKind::Eof | TokenKind::Fn | TokenKind::Run => return,
+                TokenKind::LBrace => {
+                    depth += 1;
+                    self.next();
+                }
+                TokenKind::RBrace => {
+                    depth -= 1;
+                    self.next();
+                    if depth == 0 && !matches!(self.peek(), TokenKind::Else | TokenKind::Semi) {
+                        return;
+                    }
+                }
                 _ => {
                     self.next();
                 }
@@ -120,21 +134,7 @@ impl Parser<'_> {
         }
         self.expect(TokenKind::Arrow, "'->'")?;
         let (ret, ret_span) = self.ty()?;
-        self.expect(TokenKind::LBrace, "'{'")?;
-        let mut body = Vec::new();
-        while !matches!(
-            self.peek(),
-            TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run
-        ) {
-            match self.stmt() {
-                Ok(s) => body.push(s),
-                Err(e) => {
-                    self.diags.push(e);
-                    self.skip_stmt();
-                }
-            }
-        }
-        let end = self.expect(TokenKind::RBrace, "'}'")?.span;
+        let (body, end) = self.block()?;
         Ok(Func {
             is_run,
             name,
@@ -144,6 +144,26 @@ impl Parser<'_> {
             body,
             end,
         })
+    }
+
+    /// Parses `{ statements }`. Returns the statements and the closing brace.
+    fn block(&mut self) -> Result<(Vec<Stmt>, Span), Diagnostic> {
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut stmts = Vec::new();
+        while !matches!(
+            self.peek(),
+            TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run
+        ) {
+            match self.stmt() {
+                Ok(s) => stmts.push(s),
+                Err(e) => {
+                    self.diags.push(e);
+                    self.skip_stmt();
+                }
+            }
+        }
+        let end = self.expect(TokenKind::RBrace, "'}'")?.span;
+        Ok((stmts, end))
     }
 
     /// Consumes the `,` or `)` after a list element. Returns whether more elements follow.
@@ -185,7 +205,7 @@ impl Parser<'_> {
     }
 
     fn semi(&mut self) -> Result<(), Diagnostic> {
-        if self.peek() == TokenKind::Eq {
+        if self.peek() == TokenKind::Eq || compound_op(self.peek()).is_some() {
             return Err(self.error_here("assignment is not an expression"));
         }
         if self.peek() != TokenKind::Semi {
@@ -249,12 +269,17 @@ impl Parser<'_> {
                     StmtKind::Return(Some(self.expr()?))
                 }
             }
-            TokenKind::Ident if self.tokens[self.pos + 1].kind == TokenKind::Eq => {
-                let name = self.ident("name")?;
+            TokenKind::If => return self.if_stmt(),
+            TokenKind::While => return self.while_stmt(),
+            TokenKind::Break => {
                 self.next();
-                let value = self.expr()?;
-                StmtKind::Assign { name, value }
+                StmtKind::Break
             }
+            TokenKind::Continue => {
+                self.next();
+                StmtKind::Continue
+            }
+            _ if self.at_assignment() => self.assignment()?,
             _ => {
                 let e = self.expr()?;
                 if !matches!(e.kind, ExprKind::Call { .. }) {
@@ -268,6 +293,84 @@ impl Parser<'_> {
         };
         self.semi()?;
         Ok(Stmt { kind, span })
+    }
+
+    fn at_assignment(&self) -> bool {
+        self.peek() == TokenKind::Ident && {
+            let next = self.tokens[self.pos + 1].kind;
+            next == TokenKind::Eq || compound_op(next).is_some()
+        }
+    }
+
+    /// `name = value` or `name op= value`, without the `;`.
+    fn assignment(&mut self) -> Result<StmtKind, Diagnostic> {
+        if !self.at_assignment() {
+            return Err(self.error_here("expected assignment"));
+        }
+        let name = self.ident("name")?;
+        let t = self.next();
+        let op = compound_op(t.kind).map(|op| (op, t.span));
+        let value = self.expr()?;
+        Ok(StmtKind::Assign { name, op, value })
+    }
+
+    fn if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let span = self.next().span;
+        let mut branches = Vec::new();
+        let mut els = None;
+        loop {
+            let cond = self.condition()?;
+            let (body, _) = self.block()?;
+            branches.push((cond, body));
+            if self.peek() != TokenKind::Else {
+                break;
+            }
+            self.next();
+            if self.peek() != TokenKind::If {
+                els = Some(self.block()?.0);
+                break;
+            }
+            self.next();
+        }
+        Ok(Stmt {
+            kind: StmtKind::If { branches, els },
+            span,
+        })
+    }
+
+    fn while_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let span = self.next().span;
+        let cond = self.condition()?;
+        let mut step = Vec::new();
+        if self.peek() == TokenKind::Colon {
+            self.next();
+            self.expect(TokenKind::LParen, "'('")?;
+            loop {
+                let span = self.tokens[self.pos].span;
+                let kind = self.assignment()?;
+                step.push(Stmt { kind, span });
+                if !self.list_separator()? {
+                    break;
+                }
+                if self.peek() == TokenKind::RParen {
+                    self.next();
+                    break;
+                }
+            }
+        }
+        let (body, _) = self.block()?;
+        Ok(Stmt {
+            kind: StmtKind::While { cond, step, body },
+            span,
+        })
+    }
+
+    /// `( expr )` after `if` or `while`.
+    fn condition(&mut self) -> Result<Expr, Diagnostic> {
+        self.expect(TokenKind::LParen, "'('")?;
+        let cond = self.expr()?;
+        self.expect(TokenKind::RParen, "')'")?;
+        Ok(cond)
     }
 
     fn expr(&mut self) -> Result<Expr, Diagnostic> {
@@ -360,6 +463,24 @@ impl Parser<'_> {
                 };
                 return Ok(Expr::new(ExprKind::Call { name, args }, span));
             }
+            TokenKind::If => {
+                self.next();
+                let cond = self.condition()?;
+                let then = self.expr()?;
+                self.expect(TokenKind::Else, "'else'")?;
+                // A full expression, so `else` extends as far right as possible.
+                let els = self.expr()?;
+                let span = Span {
+                    start: t.span.start,
+                    end: els.span.end,
+                };
+                let kind = ExprKind::If {
+                    cond: Box::new(cond),
+                    then: Box::new(then),
+                    els: Box::new(els),
+                };
+                return Ok(Expr::new(kind, span));
+            }
             TokenKind::LParen => {
                 self.next();
                 let inner = self.expr()?;
@@ -374,6 +495,17 @@ impl Parser<'_> {
         };
         Ok(Expr::new(kind, t.span))
     }
+}
+
+fn compound_op(kind: TokenKind) -> Option<BinOp> {
+    Some(match kind {
+        TokenKind::PlusEq => BinOp::Add,
+        TokenKind::MinusEq => BinOp::Sub,
+        TokenKind::StarEq => BinOp::Mul,
+        TokenKind::SlashEq => BinOp::Div,
+        TokenKind::PercentEq => BinOp::Rem,
+        _ => return None,
+    })
 }
 
 /// Binary operator and its precedence; higher binds tighter.

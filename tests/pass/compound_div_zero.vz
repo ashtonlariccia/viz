@@ -1,0 +1,10 @@
+// trap
+run main() -> u8 {
+    var x: u8 = 10;
+    x /= zero();
+    return x;
+}
+
+fn zero() -> u8 {
+    return 0;
+}

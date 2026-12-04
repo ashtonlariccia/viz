@@ -1,0 +1,52 @@
+// error: 11:12
+// error: 16:12
+// error: 20:25
+// error: 25:8
+// error: 26:11
+// error: 31:22
+// error: 36:22
+// warning: 41:28
+// error: 45:17
+fn braceless(c: bool) -> u8 {
+    if (c) return 1;
+    return 0;
+}
+
+fn statement_if_expr(c: bool) -> void {
+    if (c) f() else f();
+}
+
+fn missing_else(c: bool) -> u8 {
+    var y: u8 = if (c) 1;
+    return y;
+}
+
+fn no_parens(c: bool) -> void {
+    if c {}
+    while c {}
+}
+
+fn empty_step() -> void {
+    var i: u8;
+    while (i < 3) : () {}
+}
+
+fn call_step() -> void {
+    var i: u8;
+    while (i < 3) : (f()) {}
+}
+
+fn trailing_step() -> void {
+    var i: u8;
+    while (i < 3) : (i += 1,) {}
+}
+
+fn while_expr() -> void {
+    var x: u8 = while (true) {};
+}
+
+fn f() -> void {}
+
+run main() -> u8 {
+    return 0;
+}

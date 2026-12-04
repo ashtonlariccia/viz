@@ -6,10 +6,12 @@ the full pipeline end to end.
 
 ## Source of truth
 
-- `v0.md` is the language spec. It wins over this file, over comments, and over your own ideas.
+- `v0.md` is the language spec, and `v0.2.md` is the v0.2 change on top of it. They win over this file,
+  over comments, and over your own ideas.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
-  Once he decides, add it to `v0.md` in the same change as the code.
-- Implement only what v0 specifies. Deferred features (see "Deferred and open items" in `v0.md`)
+  Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
+  as the code.
+- Implement only what v0 and v0.2 specify. Deferred features (see "Deferred and open items" in `v0.md`)
   get no code, stubs, or keywords. No speculative generality.
 
 ## Working agreement

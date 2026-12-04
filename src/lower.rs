@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{self, BinOp, Expr, ExprKind, StmtKind, Type};
+use crate::ast::{self, BinOp, Expr, ExprKind, Stmt, StmtKind, Type};
 use crate::ir::{self, Block, BlockId, Func, Inst, Program, Temp, Term};
 
 pub fn lower(program: &ast::Program) -> Program {
@@ -19,43 +19,17 @@ fn lower_func(f: &ast::Func) -> Func {
     let mut b = Builder {
         temps: Vec::new(),
         blocks: vec![(Vec::new(), None)],
-        current: 0,
+        current: Some(0),
         locals: HashMap::new(),
+        loops: Vec::new(),
     };
     for p in &f.params {
         let t = b.temp(p.ty);
         b.locals.insert(&p.name.name, t);
     }
-    let mut returned = false;
-    for stmt in &f.body {
-        match &stmt.kind {
-            StmtKind::Local { name, ty, init, .. } => {
-                let src = match init {
-                    Some(e) => b.expr(e),
-                    None => b.constant(*ty, 0),
-                };
-                let dst = b.temp(*ty);
-                b.push(Inst::Copy { dst, src });
-                b.locals.insert(&name.name, dst);
-            }
-            StmtKind::Assign { name, value } => {
-                let src = b.expr(value);
-                let dst = b.locals[name.name.as_str()];
-                b.push(Inst::Copy { dst, src });
-            }
-            StmtKind::Return(value) => {
-                let t = value.as_ref().map(|e| b.expr(e));
-                b.finish(Term::Ret(t));
-                returned = true;
-                // The rest of the body is unreachable.
-                break;
-            }
-            StmtKind::Expr(e) => {
-                b.call(e);
-            }
-        }
-    }
-    if !returned {
+    b.stmts(&f.body);
+    // Sema guarantees that only a void function can fall off the end.
+    if b.current.is_some() {
         b.finish(Term::Ret(None));
     }
     Func {
@@ -77,23 +51,35 @@ fn lower_func(f: &ast::Func) -> Func {
 struct Builder<'a> {
     temps: Vec<Type>,
     blocks: Vec<(Vec<Inst>, Option<Term>)>,
-    current: usize,
-    /// Each local's temporary. Names are unique per function because shadowing is banned.
+    /// The block being filled, or `None` after a terminator, where code is unreachable.
+    current: Option<usize>,
+    /// Each local's temporary. Shadowing is banned, so the visible binding of a name is always
+    /// its latest declaration in source order, and a later one may replace an earlier entry.
     locals: HashMap<&'a str, Temp>,
+    loops: Vec<Loop>,
 }
 
-impl Builder<'_> {
+struct Loop {
+    /// Where `continue` jumps: the step block, or the header if there is no step.
+    cont: BlockId,
+    /// Created at the first `break`, or up front if the condition can be false.
+    exit: Option<BlockId>,
+}
+
+impl<'a> Builder<'a> {
     fn temp(&mut self, ty: Type) -> Temp {
         self.temps.push(ty);
         Temp(self.temps.len() - 1)
     }
 
     fn push(&mut self, inst: Inst) {
-        self.blocks[self.current].0.push(inst);
+        let current = self.current.expect("reachable code has a block");
+        self.blocks[current].0.push(inst);
     }
 
     fn finish(&mut self, term: Term) {
-        self.blocks[self.current].1 = Some(term);
+        let current = self.current.take().expect("reachable code has a block");
+        self.blocks[current].1 = Some(term);
     }
 
     fn new_block(&mut self) -> BlockId {
@@ -102,7 +88,138 @@ impl Builder<'_> {
     }
 
     fn switch_to(&mut self, block: BlockId) {
-        self.current = block.0;
+        self.current = Some(block.0);
+    }
+
+    /// Ends the current block with a jump to `target`, creating `target` if needed.
+    fn jump_to(&mut self, target: &mut Option<BlockId>) {
+        let block = match *target {
+            Some(block) => block,
+            None => *target.insert(self.new_block()),
+        };
+        self.finish(Term::Jmp(block));
+    }
+
+    fn stmts(&mut self, stmts: &'a [Stmt]) {
+        for stmt in stmts {
+            if self.current.is_none() {
+                // Sema warned about the rest; it generates no code.
+                return;
+            }
+            self.stmt(stmt);
+        }
+    }
+
+    fn stmt(&mut self, stmt: &'a Stmt) {
+        match &stmt.kind {
+            StmtKind::Local { name, ty, init, .. } => {
+                let src = match init {
+                    Some(e) => self.expr(e),
+                    None => self.constant(*ty, 0),
+                };
+                let dst = self.temp(*ty);
+                self.push(Inst::Copy { dst, src });
+                self.locals.insert(&name.name, dst);
+            }
+            StmtKind::Assign { name, op, value } => {
+                let dst = self.locals[name.name.as_str()];
+                let src = self.expr(value);
+                let src = match op {
+                    Some((op, _)) => self.binary(*op, self.temps[dst.0], dst, src),
+                    None => src,
+                };
+                self.push(Inst::Copy { dst, src });
+            }
+            StmtKind::Return(value) => {
+                let t = value.as_ref().map(|e| self.expr(e));
+                self.finish(Term::Ret(t));
+            }
+            StmtKind::Expr(e) => {
+                self.call(e);
+            }
+            StmtKind::If { branches, els } => {
+                let mut end = None;
+                for (cond, body) in branches {
+                    let c = self.expr(cond);
+                    let then = self.new_block();
+                    let next = self.new_block();
+                    self.finish(Term::Br {
+                        cond: c,
+                        then,
+                        els: next,
+                    });
+                    self.switch_to(then);
+                    self.stmts(body);
+                    if self.current.is_some() {
+                        self.jump_to(&mut end);
+                    }
+                    self.switch_to(next);
+                }
+                if let Some(els) = els {
+                    self.stmts(els);
+                }
+                if self.current.is_some() {
+                    self.jump_to(&mut end);
+                }
+                self.current = end.map(|b| b.0);
+            }
+            StmtKind::While { cond, step, body } => {
+                let header = self.new_block();
+                self.finish(Term::Jmp(header));
+                self.switch_to(header);
+                let body_block = self.new_block();
+                let mut exit = None;
+                // A literal `true` has no exit edge, so code after the loop is unreachable
+                // unless a `break` creates one.
+                if matches!(cond.kind, ExprKind::Bool(true)) {
+                    self.finish(Term::Jmp(body_block));
+                } else {
+                    let c = self.expr(cond);
+                    let block = self.new_block();
+                    exit = Some(block);
+                    self.finish(Term::Br {
+                        cond: c,
+                        then: body_block,
+                        els: block,
+                    });
+                }
+                let cont = if step.is_empty() {
+                    header
+                } else {
+                    self.new_block()
+                };
+                self.loops.push(Loop { cont, exit });
+                self.switch_to(body_block);
+                self.stmts(body);
+                if self.current.is_some() {
+                    self.finish(Term::Jmp(cont));
+                }
+                let lp = self.loops.pop().expect("pushed above");
+                if !step.is_empty() {
+                    self.switch_to(cont);
+                    self.stmts(step);
+                    self.finish(Term::Jmp(header));
+                }
+                self.current = lp.exit.map(|b| b.0);
+            }
+            StmtKind::Break => {
+                let mut exit = self
+                    .loops
+                    .last()
+                    .expect("sema checks break is in a loop")
+                    .exit;
+                self.jump_to(&mut exit);
+                self.loops.last_mut().expect("checked above").exit = exit;
+            }
+            StmtKind::Continue => {
+                let cont = self
+                    .loops
+                    .last()
+                    .expect("sema checks continue is in a loop")
+                    .cont;
+                self.finish(Term::Jmp(cont));
+            }
+        }
     }
 
     fn constant(&mut self, ty: Type, value: i128) -> Temp {
@@ -173,39 +290,64 @@ impl Builder<'_> {
                 self.switch_to(end);
                 result
             }
+            ExprKind::If { cond, then, els } => {
+                let result = self.temp(ty);
+                let c = self.expr(cond);
+                let then_block = self.new_block();
+                let els_block = self.new_block();
+                let end = self.new_block();
+                self.finish(Term::Br {
+                    cond: c,
+                    then: then_block,
+                    els: els_block,
+                });
+                for (block, e) in [(then_block, then), (els_block, els)] {
+                    self.switch_to(block);
+                    let src = self.expr(e);
+                    self.push(Inst::Copy { dst: result, src });
+                    self.finish(Term::Jmp(end));
+                }
+                self.switch_to(end);
+                result
+            }
             ExprKind::Binary { op, lhs, rhs, .. } => {
                 let l = self.expr(lhs);
                 let r = self.expr(rhs);
-                if matches!(op, BinOp::Div | BinOp::Rem) {
-                    let zero = self.constant(ty, 0);
-                    let is_zero = self.temp(Type::Bool);
-                    self.push(Inst::Binary {
-                        op: ir::BinOp::Eq,
-                        dst: is_zero,
-                        lhs: r,
-                        rhs: zero,
-                    });
-                    let trap = self.new_block();
-                    let ok = self.new_block();
-                    self.finish(Term::Br {
-                        cond: is_zero,
-                        then: trap,
-                        els: ok,
-                    });
-                    self.switch_to(trap);
-                    self.finish(Term::Trap);
-                    self.switch_to(ok);
-                }
-                let dst = self.temp(ty);
-                self.push(Inst::Binary {
-                    op: ir_op(*op),
-                    dst,
-                    lhs: l,
-                    rhs: r,
-                });
-                dst
+                self.binary(*op, ty, l, r)
             }
         }
+    }
+
+    /// `ty` is the result type. Division and `%` trap on a zero divisor.
+    fn binary(&mut self, op: BinOp, ty: Type, l: Temp, r: Temp) -> Temp {
+        if matches!(op, BinOp::Div | BinOp::Rem) {
+            let zero = self.constant(ty, 0);
+            let is_zero = self.temp(Type::Bool);
+            self.push(Inst::Binary {
+                op: ir::BinOp::Eq,
+                dst: is_zero,
+                lhs: r,
+                rhs: zero,
+            });
+            let trap = self.new_block();
+            let ok = self.new_block();
+            self.finish(Term::Br {
+                cond: is_zero,
+                then: trap,
+                els: ok,
+            });
+            self.switch_to(trap);
+            self.finish(Term::Trap);
+            self.switch_to(ok);
+        }
+        let dst = self.temp(ty);
+        self.push(Inst::Binary {
+            op: ir_op(op),
+            dst,
+            lhs: l,
+            rhs: r,
+        });
+        dst
     }
 }
 

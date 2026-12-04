@@ -1,0 +1,16 @@
+// error: 8:33
+// error: 9:33
+// error: 10:30
+// error: 16:22
+// A left side that doesn't decide the result leaves the right side folded.
+const ZERO: i32 = 0;
+const MIN: i8 = -128;
+const A: bool = ZERO == 0 && 10 / ZERO > 1;
+const B: bool = ZERO != 0 || 10 % ZERO > 1;
+const C: bool = ZERO == 0 && -MIN > 0;
+
+run main() -> u8 { return 0; }
+
+// A global first reached from a skipped right side still gets its own errors.
+const D: bool = ZERO != 0 && LATER > 0;
+const LATER: i32 = 1 / ZERO;

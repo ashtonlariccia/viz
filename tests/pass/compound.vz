@@ -1,0 +1,90 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(add_u8(250, 10) == 4)
+        && check(sub_u16(1, 2) == 65535)
+        && check(mul_i8(64, 2) == -128)
+        && check(add_i32(2147483647, 1) == -2147483648)
+        && check(sub_i64(-9223372036854775808, 1) == 9223372036854775807)
+        && check(div_i8(-128, -1) == -128)
+        && check(rem_i8(-128, -1) == 0)
+        && check(div_i32(-7, 2) == -3)
+        && check(rem_i32(-7, 2) == -1)
+        && check(literals() == 48);
+    return 0;
+}
+
+fn add_u8(a: u8, b: u8) -> u8 {
+    var x: u8 = a;
+    x += b;
+    return x;
+}
+
+fn sub_u16(a: u16, b: u16) -> u16 {
+    var x: u16 = a;
+    x -= b;
+    return x;
+}
+
+fn mul_i8(a: i8, b: i8) -> i8 {
+    var x: i8 = a;
+    x *= b;
+    return x;
+}
+
+fn add_i32(a: i32, b: i32) -> i32 {
+    var x: i32 = a;
+    x += b;
+    return x;
+}
+
+fn sub_i64(a: i64, b: i64) -> i64 {
+    var x: i64 = a;
+    x -= b;
+    return x;
+}
+
+fn div_i8(a: i8, b: i8) -> i8 {
+    var x: i8 = a;
+    x /= b;
+    return x;
+}
+
+fn rem_i8(a: i8, b: i8) -> i8 {
+    var x: i8 = a;
+    x %= b;
+    return x;
+}
+
+fn div_i32(a: i32, b: i32) -> i32 {
+    var x: i32 = a;
+    x /= b;
+    return x;
+}
+
+fn rem_i32(a: i32, b: i32) -> i32 {
+    var x: i32 = a;
+    x %= b;
+    return x;
+}
+
+// Literals take the variable's type.
+fn literals() -> usize {
+    var x: usize = 10;
+    x *= 4;
+    x -= 8;
+    x /= 2;
+    x %= 17;
+    x += 32;
+    return x;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

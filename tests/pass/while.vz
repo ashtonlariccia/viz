@@ -1,0 +1,124 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(sum_to(10) == 45)
+        && check(skip_and_stop() == 33)
+        && check(two_steps(0, 10) == 5)
+        && check(zero_times() == 0)
+        && check(rezeroed() == 5)
+        && check(nested() == 12)
+        && check(forever(7) == 7)
+        && check(wrap_loop() == 0)
+        && check(continue_without_step() == 4);
+    return 0;
+}
+
+fn sum_to(n: i32) -> i32 {
+    var i: i32;
+    var total: i32;
+    while (i < n) : (i += 1) {
+        total += i;
+    }
+    return total;
+}
+
+// `continue` runs the step; `break` skips it.
+fn skip_and_stop() -> i32 {
+    var i: i32;
+    var total: i32;
+    while (i < 10) : (i += 1) {
+        if (i == 2) {
+            continue;
+        }
+        if (i == 8) {
+            break;
+        }
+        total += i;
+    }
+    // 0+1+3+4+5+6+7 = 26, and i stopped at 8 without stepping to 9.
+    return total + i - 1;
+}
+
+fn two_steps(lo: u8, hi: u8) -> u8 {
+    var a: u8 = lo;
+    var b: u8 = hi;
+    while (a < b) : (a += 1, b -= 1) {}
+    return a;
+}
+
+fn zero_times() -> u8 {
+    var n: u8;
+    while (false) {
+        n += 1;
+    }
+    return n;
+}
+
+// Body variables start at zero on every iteration.
+fn rezeroed() -> u8 {
+    var i: u8;
+    var total: u8;
+    while (i < 5) : (i += 1) {
+        var fresh: u8;
+        fresh += 1;
+        total += fresh;
+    }
+    return total;
+}
+
+// `break` and `continue` act on the innermost loop.
+fn nested() -> u8 {
+    var i: u8;
+    var count: u8;
+    while (i < 4) : (i += 1) {
+        var j: u8;
+        while (true) : (j += 1) {
+            if (j == 3) {
+                break;
+            }
+            count += 1;
+            continue;
+        }
+    }
+    return count;
+}
+
+// The only path is a `while (true)` with no `break`; no fallback return is needed.
+fn forever(n: u8) -> u8 {
+    var i: u8;
+    while (true) : (i += 1) {
+        if (i == n) {
+            return i;
+        }
+    }
+}
+
+fn wrap_loop() -> u8 {
+    var x: u8 = 250;
+    var steps: u8;
+    while (x != 0) : (x += 1, steps += 1) {}
+    return steps - 6;
+}
+
+fn continue_without_step() -> u8 {
+    var i: u8;
+    var odd: u8;
+    while (i < 8) {
+        i += 1;
+        if (i % 2 == 0) {
+            continue;
+        }
+        odd += 1;
+    }
+    return odd;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

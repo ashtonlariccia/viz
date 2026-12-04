@@ -1,0 +1,103 @@
+// expect: 0
+// warning: 19:9
+// warning: 30:5
+// warning: 36:9
+// warning: 40:9
+// warning: 46:5
+// warning: 51:5
+// warning: 60:16
+// warning: 74:12
+// warning: 88:19
+// warning: 97:9
+run main() -> u8 {
+    return 0;
+}
+
+fn after_return(c: bool) -> u8 {
+    if (c) {
+        return 1;
+        c_never();
+    }
+    return 2;
+}
+
+fn after_if_else(c: bool) -> u8 {
+    if (c) {
+        return 1;
+    } else {
+        return 2;
+    }
+    return 3;
+}
+
+fn after_break_continue() -> void {
+    while (true) {
+        break;
+        c_never();
+    }
+    while (false) {
+        continue;
+        c_never();
+    }
+}
+
+fn after_forever() -> u8 {
+    while (true) {}
+    return 0;
+}
+
+fn dead_nested() -> u8 {
+    return 0;
+    if (true) {
+        c_never();
+    }
+}
+
+fn c_never() -> void {}
+
+fn both_branches(c: bool) -> u8 {
+    if (c) {
+        return both_branches(!c);
+    } else {
+        return both_branches(c);
+    }
+}
+
+fn one_branch(c: bool) -> u8 {
+    if (c) {
+        return one_branch(!c);
+    }
+    return 0;
+}
+
+fn in_condition_value(n: u8) -> u8 {
+    while (in_condition_value(n) == 0) {
+        return n;
+    }
+    return n;
+}
+
+fn in_body(n: u8) -> u8 {
+    while (n > 0) {
+        return in_body(n - 1);
+    }
+    return 0;
+}
+
+fn in_if_expr(c: bool) -> u8 {
+    return if (c) in_if_expr(!c) else in_if_expr(c);
+}
+
+fn half_if_expr(c: bool) -> u8 {
+    return if (c) half_if_expr(!c) else 0;
+}
+
+fn forever_recursing() -> void {
+    while (true) {
+        forever_recursing();
+    }
+}
+
+fn after_call_in_and(c: bool) -> bool {
+    return c && after_call_in_and(c);
+}

@@ -1,0 +1,85 @@
+// expect: 0
+// warning: 4:11
+run main() -> u8 {
+    const ok: bool = check(classify(5) == 1)
+        && check(classify(15) == 2)
+        && check(classify(25) == 3)
+        && check(no_else(true) == 10)
+        && check(no_else(false) == 20)
+        && check(nested(3, 4) == 7)
+        && check(nested(3, 0) == 3)
+        && check(nested(0, 4) == 4)
+        && check(nested(0, 0) == 0)
+        && check(reuse(true) == 1)
+        && check(reuse(false) == 2)
+        && check(else_if_no_else(2) == 20)
+        && check(else_if_no_else(9) == 0);
+    return 0;
+}
+
+fn classify(x: i32) -> u8 {
+    if (x < 10) {
+        return 1;
+    } else if (x < 20) {
+        return 2;
+    } else {
+        return 3;
+    }
+}
+
+fn no_else(c: bool) -> u8 {
+    var y: u8 = 20;
+    if (c) {
+        y = 10;
+    }
+    return y;
+}
+
+fn nested(a: u8, b: u8) -> u8 {
+    if (a != 0) {
+        if (b != 0) {
+            return a + b;
+        }
+        return a;
+    } else {
+        if (b != 0) {
+            return b;
+        } else {
+            return 0;
+        }
+    }
+}
+
+// Sibling branches may reuse a name, and so may code after the `if`.
+fn reuse(c: bool) -> u8 {
+    if (c) {
+        const t: u8 = 1;
+        return t;
+    } else {
+        const t: u8 = 2;
+        return t;
+    }
+}
+
+fn else_if_no_else(x: u8) -> u8 {
+    var r: u8;
+    if (x == 1) {
+        const t: u8 = 10;
+        r = t;
+    } else if (x == 2) {
+        const t: u8 = 20;
+        r = t;
+    }
+    const t: u8 = r;
+    return t;
+}
+
+// Traps unless `cond` holds, so a failed check aborts the test.
+fn check(cond: bool) -> bool {
+    return cond || boom();
+}
+
+fn boom() -> bool {
+    var zero: u8;
+    return 1 / zero == 0;
+}

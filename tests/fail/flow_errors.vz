@@ -1,0 +1,106 @@
+// error: 42:1
+// error: 50:1
+// error: 56:1
+// error: 62:1
+// error: 68:1
+// error: 71:9
+// error: 72:12
+// warning: 73:9
+// error: 73:21
+// warning: 77:11
+// error: 77:33
+// warning: 78:11
+// error: 78:28
+// warning: 79:11
+// error: 79:26
+// error: 83:5
+// warning: 84:5
+// error: 84:5
+// warning: 87:11
+// warning: 88:9
+// error: 90:13
+// error: 91:13
+// error: 94:15
+// warning: 98:16
+// warning: 99:11
+// warning: 100:9
+// error: 101:22
+// error: 101:30
+// error: 101:39
+// warning: 105:11
+// error: 105:39
+const ONE: u8 = 1;
+
+run main() -> u8 {
+    return 0;
+}
+
+fn no_fallback(c: bool) -> u8 {
+    if (c) {
+        return 1;
+    }
+}
+
+fn else_if_no_else(x: u8) -> u8 {
+    if (x == 1) {
+        return 1;
+    } else if (x == 2) {
+        return 2;
+    }
+}
+
+fn plain_while(n: u8) -> u8 {
+    while (n > 0) {
+        return n;
+    }
+}
+
+fn not_literal_true() -> u8 {
+    while (ONE == 1) {
+        return 1;
+    }
+}
+
+fn true_with_break() -> u8 {
+    while (true) {
+        break;
+    }
+}
+
+fn conditions(n: u8) -> void {
+    if (n) {}
+    while (n) {}
+    var y: u8 = if (n) 1 else 2;
+}
+
+fn branch_types(c: bool, a: u8, b: i32) -> void {
+    const x: u8 = if (c) a else b;
+    const y: bool = if (c) 1 else 2;
+    const z: u8 = if (c) 1 else true;
+}
+
+fn loose() -> void {
+    break;
+    continue;
+}
+
+fn shadow(p: u8) -> void {
+    var outer: u8;
+    if (true) {
+        var outer: u8;
+        var p: u8;
+    }
+    while (false) {
+        const outer: u8 = 1;
+    }
+}
+
+fn step_errors(p: u8) -> void {
+    const c: u8 = 0;
+    var b: bool;
+    while (false) : (c += 1, p = 2, b += true) {}
+}
+
+fn else_reach(c: bool) -> void {
+    const ok: bool = if (c) true else 2 < 3;
+}
