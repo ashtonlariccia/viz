@@ -263,8 +263,11 @@ const KINDS: [Kind; 9] = [
     },
 ];
 
-const BINARY: [&str; 10] = ["+", "-", "*", "/", "%", "==", "!=", "<", "&&", "||"];
+const BINARY: [&str; 13] = [
+    "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||",
+];
 const UNARY: [&str; 4] = ["-", "!", "*", "&"];
+const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
 const CASTS: [&str; 2] = ["as", "as!"];
 const TARGETS: [&str; 8] = [
     "i32",
@@ -306,7 +309,8 @@ const MATRIX_LOCALS: &str = "\
 ";
 
 /// Every operator against every type kind, in four contexts: runtime operands, folded local
-/// consts, an initializer whose declared type is a hint, and a global const initializer. Each
+/// consts, an initializer whose declared type is a hint, and a global const initializer
+/// (compound assignment uses the first and second, plus global consts as targets). Each
 /// case must compile and run, or be rejected with diagnostics. Never a panic, a `cc` failure,
 /// or a crash. Returns the number of cases and a description of each bug.
 fn matrix(dir: &Path) -> (usize, Vec<String>) {
@@ -314,7 +318,7 @@ fn matrix(dir: &Path) -> (usize, Vec<String>) {
     // receives its value.
     let mut exprs: Vec<(String, Vec<&Kind>, &str)> = Vec::new();
     for op in BINARY {
-        let logical = ["==", "!=", "<", "&&", "||"].contains(&op);
+        let logical = ["==", "!=", "<", "<=", ">", ">=", "&&", "||"].contains(&op);
         for l in &KINDS {
             for r in &KINDS {
                 let ty = if logical { "bool" } else { l.ty };
@@ -341,18 +345,30 @@ fn matrix(dir: &Path) -> (usize, Vec<String>) {
         }
         e
     };
+    let body = |line: &str| {
+        let src = format!(
+            "{MATRIX_DECLS}run main() -> u8 {{\n{MATRIX_LOCALS}    {line}\n    return 0;\n}}\n"
+        );
+        (src, line.to_string())
+    };
     // Each program, and the line that shows the case.
     let mut programs = Vec::new();
+    // Compound assignment is a statement, so its target and value come from one context.
+    let contexts: [fn(&Kind) -> &str; 3] = [|k| k.var, |k| k.local, |k| k.global];
+    for op in COMPOUND {
+        for l in &KINDS {
+            for r in &KINDS {
+                for at in contexts {
+                    let (t, v) = (at(l), at(r));
+                    programs.push(body(&format!("{t} {op} {v}; @debug({t});")));
+                }
+            }
+        }
+    }
     for (template, operands, ty) in &exprs {
         let runtime = fill(template, operands, |k| k.var);
         let folded = fill(template, operands, |k| k.local);
         let global = fill(template, operands, |k| k.global);
-        let body = |line: &str| {
-            let src = format!(
-                "{MATRIX_DECLS}run main() -> u8 {{\n{MATRIX_LOCALS}    {line}\n    return 0;\n}}\n"
-            );
-            (src, line.to_string())
-        };
         programs.push(body(&format!("@debug({runtime});")));
         programs.push(body(&format!("@debug({folded});")));
         programs.push(body(&format!("var r: {ty} = {runtime}; @debug(r);")));

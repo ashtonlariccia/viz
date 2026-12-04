@@ -135,6 +135,7 @@ Every feature lands with tests. Each test is a `.vz` file with a header comment:
 - Cover the edges the spec names: wrap at every width, `MIN / -1`, divide by zero, out-of-range
   literals, shadowing, naming rules, missing returns, const cycles, const overflow.
 - The example program in `v0.md` (exit code 42) is the first acceptance test.
+- Every new type kind (arrays, slices, ...) gets added to the operator matrix in the same change.
 
 ## Build order
 
