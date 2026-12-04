@@ -129,7 +129,3 @@ Get each step green before starting the next:
 6. Global consts: compile-time evaluation, cycle and overflow detection.
 7. Static checks: shadowing ban, naming rules, return on every path, all warnings.
 8. Diagnostics pass: every error has a precise span and a clear message.
-
-## Open decisions (ask before implementing)
-
-- **Target:** assumed Linux x86_64, where `usize` is 64-bit.
