@@ -1,0 +1,65 @@
+// expect: 0
+// stdout: 0
+// stdout: 1
+// stdout: 2
+// stdout: 10
+// stdout: 11
+// stdout: 255
+// stdout: Red
+// stdout: Green
+// stdout: Blue
+// stdout: 6
+// stdout: 6
+// stdout: 600
+// stdout: true
+// stdout: false
+// stdout: true
+// stdout: Red
+// stdout: Read
+// Auto-counting, explicit values, counting after an explicit value, and the full u8 range.
+enum Level: u8 {
+    Low,
+    Mid,
+    High,
+    Max = 10,
+    Over,
+    Top = 255,
+}
+
+enum Color: u8 {
+    Red,
+    Green = 5,
+    Blue,
+    default Red,
+}
+
+enum Mode: u16 { Read, Write }
+
+enum Wide: u64 { Big = 600 }
+
+run main() -> u8 {
+    @debug(Level::Low as u8);
+    @debug(Level::Mid as u8);
+    @debug(Level::High as u8);
+    @debug(Level::Max as u8);
+    @debug(Level::Over as u8);
+    @debug(Level::Top as u8);
+    var c: Color;
+    @debug(c);
+    c = Color::Green;
+    @debug(c);
+    @debug(Color::Blue);
+    // `as` to the backing type and wider, `as!` narrower.
+    @debug(Color::Blue as u8);
+    @debug(Color::Blue as i64);
+    @debug(Wide::Big as! u16);
+    @debug(c == Color::Green);
+    @debug(c != Color::Green);
+    @debug(c != Color::Red);
+    // `default` is a keyword only inside an enum body.
+    var default: Color;
+    @debug(default);
+    var m: Mode = Mode::Read;
+    @debug(m);
+    return 0;
+}

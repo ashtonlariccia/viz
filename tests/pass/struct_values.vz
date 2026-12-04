@@ -1,0 +1,64 @@
+// expect: 42
+// stdout: Point { x: 1, y: 7 }
+// stdout: Point { x: 1, y: 2 }
+// stdout: Point { x: 0, y: 7 }
+// stdout: Shape { origin: Point { x: 0, y: 7 }, color: Blue, scale: 1.5, ratio: 0.0, on: false }
+// stdout: Server { port: 8080, id: 1, mode: Read, origin: Point { x: 0, y: 7 } }
+// stdout: 10
+// stdout: 12
+// stdout: 2
+// stdout: Point { x: 3, y: 7 }
+// stdout: 3
+enum Color: u8 { Red, Blue, default Blue }
+
+enum Mode: u8 { Read, Write }
+
+struct Point {
+    x: i32,
+    y: i32 = 7,
+}
+
+struct Shape {
+    origin: Point,
+    color: Color,
+    scale: f64 = 1.5,
+    ratio: f32,
+    on: bool,
+}
+
+struct Server {
+    port: const u16 = 8080,
+    id: const u32,
+    mode: Mode,
+    origin: Point,
+}
+
+struct Line {
+    from: Point,
+    to: Point = Point { x: 2, y: 2 },
+}
+
+const ORIGIN: Point = Point { x: 3 };
+const ORIGIN_X: i32 = ORIGIN.x;
+
+run main() -> u8 {
+    // Fields in any order, defaults, zero-fill and nested defaults.
+    @debug(Point { x: 1 });
+    @debug(Point { y: 2, x: 1, });
+    var p: Point;
+    @debug(p);
+    var s: Shape;
+    @debug(s);
+    const server: Server = Server { mode: Mode::Read, id: 1 };
+    @debug(server);
+    // Field writes, compound assignment on a field, and chained access.
+    p.x = 10;
+    @debug(p.x);
+    var line: Line = Line { from: p };
+    line.from.x += 2;
+    @debug(line.from.x);
+    @debug(line.to.y);
+    @debug(ORIGIN);
+    @debug(ORIGIN_X);
+    return line.from.x as! u8 + 30;
+}

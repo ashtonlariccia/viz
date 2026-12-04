@@ -1,0 +1,29 @@
+// error: 8:6
+// error: 10:6
+// error: 12:8
+// error: 14:17
+// error: 14:20
+// error: 16:20
+// error: 18:4
+enum A: u8 { One }
+
+enum V2: u8 { One }
+
+struct My_Type { x: u8 }
+
+enum Fine: u8 { B, BAD, Good2 }
+
+struct Ok { x: u8, Y: u8 }
+
+fn Upper() -> void {
+}
+
+struct Good {
+    x: u8,
+}
+
+const BAD: Good = Good { x: 1 };
+
+run main() -> u8 {
+    return 0;
+}

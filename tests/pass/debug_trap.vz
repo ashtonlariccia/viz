@@ -1,5 +1,6 @@
 // trap
-// stdout: 1 2
+// stdout: 1
+// stdout: 2
 run main() -> u8 {
     var d: u8;
     @debug(d + 1);

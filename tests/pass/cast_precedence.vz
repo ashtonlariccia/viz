@@ -1,8 +1,21 @@
 // expect: 0
-// stdout: 4294967296 4294967296 0 5 5 300 true true true 5 true -5 true -5
-// warning: 27:17
-// warning: 28:14
-// warning: 29:14
+// stdout: 4294967296
+// stdout: 4294967296
+// stdout: 0
+// stdout: 5
+// stdout: 5
+// stdout: 300
+// stdout: true
+// stdout: true
+// stdout: true
+// stdout: 5
+// stdout: true
+// stdout: -5
+// stdout: true
+// stdout: -5
+// warning: 40:17
+// warning: 41:14
+// warning: 42:14
 run main() -> u8 {
     prec(4294967295, 1, 4294967295, -5, 300);
     same(-5, true);

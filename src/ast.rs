@@ -5,6 +5,62 @@ use crate::diag::Span;
 pub struct Program {
     pub funcs: Vec<Func>,
     pub globals: Vec<Global>,
+    pub enums: Vec<Enum>,
+    pub structs: Vec<Struct>,
+    /// The type names the source writes, indexed by `Type::Named`.
+    pub type_names: Vec<String>,
+    /// Every struct index, each after the structs it contains by value. Set by sema.
+    pub struct_order: Vec<usize>,
+}
+
+pub struct Enum {
+    pub name: Ident,
+    pub backing: Type,
+    pub backing_span: Span,
+    pub variants: Vec<Variant>,
+    pub default: Option<Ident>,
+    /// The default variant's value. Set by sema.
+    pub fill: Option<i128>,
+}
+
+pub struct Variant {
+    pub name: Ident,
+    pub init: Option<Expr>,
+    /// Set by sema.
+    pub value: i128,
+}
+
+pub struct Struct {
+    pub name: Ident,
+    pub fields: Vec<Field>,
+}
+
+pub struct Field {
+    pub name: Ident,
+    pub is_const: bool,
+    pub ty: Type,
+    pub ty_span: Span,
+    pub default: Option<Expr>,
+    /// The value the field gets when a literal omits it, or `None` if it must be written.
+    /// Set by sema.
+    pub fill: Option<Value>,
+}
+
+/// The value an uninitialized `var` or omitted field of type `ty` starts with, or `None` if it
+/// must be initialized. Reads the fills sema sets.
+pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct]) -> Option<Value> {
+    match ty {
+        Type::Enum(i) => enums[i].fill.map(Value::Int),
+        Type::Struct(i) => structs[i]
+            .fields
+            .iter()
+            .map(|f| f.fill.clone())
+            .collect::<Option<Vec<Value>>>()
+            .map(Value::Struct),
+        Type::F32 | Type::F64 => Some(Value::Float(0.0)),
+        Type::Void | Type::Named(_) => None,
+        _ => Some(Value::Int(0)),
+    }
 }
 
 pub struct Global {
@@ -53,6 +109,10 @@ pub enum StmtKind {
     /// `op` is set for compound assignment: `x op= value`.
     Assign {
         name: Ident,
+        /// The field path after the name: `p.origin.x = ...`.
+        fields: Vec<Ident>,
+        /// Each field's index in its struct. Set by sema.
+        path: Vec<usize>,
         op: Option<(BinOp, Span)>,
         value: Expr,
     },
@@ -124,18 +184,20 @@ impl Expr {
     }
 }
 
-/// A compile-time value. Bools are `Int` 0 or 1. An `f32` is stored exactly as an `f64`.
-#[derive(Clone, Copy)]
+/// A compile-time value. Bools and enums are `Int`, bools 0 or 1. An `f32` is stored exactly as
+/// an `f64`. A struct holds its fields in declared order.
+#[derive(Clone)]
 pub enum Value {
     Int(i128),
     Float(f64),
+    Struct(Vec<Value>),
 }
 
 impl Value {
-    pub fn int(self) -> i128 {
+    pub fn int(&self) -> i128 {
         match self {
-            Value::Int(v) => v,
-            Value::Float(_) => unreachable!("not an integer value"),
+            Value::Int(v) => *v,
+            Value::Float(_) | Value::Struct(_) => unreachable!("not an integer value"),
         }
     }
 }
@@ -179,9 +241,36 @@ pub enum ExprKind {
     Cast {
         operand: Box<Expr>,
         ty: Type,
+        ty_span: Span,
         lossy: bool,
         op_span: Span,
     },
+    /// `Enum::Variant`. `ty` is the `Type::Named` the parser read.
+    Variant {
+        ty: Type,
+        ty_span: Span,
+        name: Ident,
+    },
+    /// `Name { field: value, ... }`. `ty` is the `Type::Named` the parser read.
+    StructLit {
+        ty: Type,
+        ty_span: Span,
+        fields: Vec<FieldInit>,
+    },
+    /// `base.name`.
+    Field {
+        base: Box<Expr>,
+        name: Ident,
+        /// The field's index in its struct. Set by sema.
+        index: Option<usize>,
+    },
+}
+
+pub struct FieldInit {
+    pub name: Ident,
+    pub value: Expr,
+    /// The field's index in its struct. Set by sema.
+    pub index: Option<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -258,6 +347,13 @@ pub enum Type {
     F64,
     Bool,
     Void,
+    /// A type name the parser read, an index into `Program::type_names`. Sema resolves it to
+    /// `Enum` or `Struct`, and one that stays `Named` was already reported as unknown.
+    Named(usize),
+    /// An index into `Program::enums`.
+    Enum(usize),
+    /// An index into `Program::structs`.
+    Struct(usize),
 }
 
 impl Type {
@@ -273,7 +369,13 @@ impl Type {
             Type::U16 => (0, u16::MAX.into()),
             Type::U32 => (0, u32::MAX.into()),
             Type::U64 | Type::Usize => (0, u64::MAX.into()),
-            Type::F32 | Type::F64 | Type::Bool | Type::Void => return None,
+            Type::F32
+            | Type::F64
+            | Type::Bool
+            | Type::Void
+            | Type::Named(_)
+            | Type::Enum(_)
+            | Type::Struct(_) => return None,
         })
     }
 
@@ -306,6 +408,9 @@ impl fmt::Display for Type {
             Type::F64 => "f64",
             Type::Bool => "bool",
             Type::Void => "void",
+            Type::Named(_) | Type::Enum(_) | Type::Struct(_) => {
+                unreachable!("sema names user types itself")
+            }
         })
     }
 }

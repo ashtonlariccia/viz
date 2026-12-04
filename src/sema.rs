@@ -4,8 +4,8 @@ use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
-    Arm, BinOp, Expr, ExprKind, Func, Ident, Pattern, PatternKind, Program, Stmt, StmtKind, Type,
-    UnaryOp, Value,
+    self, Arm, BinOp, Enum, Expr, ExprKind, FieldInit, Func, Ident, Pattern, PatternKind, Program,
+    Stmt, StmtKind, Struct, Type, UnaryOp, Value,
 };
 use crate::diag::{Diagnostic, Span};
 
@@ -13,7 +13,13 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
     let mut s = Sema {
         diags,
         names: HashMap::new(),
+        sigs: Vec::new(),
         globals: Vec::new(),
+        enums: mem::take(&mut program.enums),
+        structs: mem::take(&mut program.structs),
+        enum_eval: Vec::new(),
+        struct_eval: Vec::new(),
+        type_names: mem::take(&mut program.type_names),
         locals: HashMap::new(),
         scopes: Vec::new(),
         func: String::new(),
@@ -24,24 +30,42 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         self_call: None,
         loops: Vec::new(),
         untaken: 0,
-        in_global: false,
+        const_ctx: None,
     };
     s.declare_items(program);
-    s.in_global = true;
+    program.struct_order = s.containment();
+    // Enum values, field defaults and global consts may refer to each other in any order, so each
+    // is evaluated on first use.
+    for i in 0..s.enums.len() {
+        s.enum_values(i, s.enums[i].name.span);
+    }
+    for i in 0..s.structs.len() {
+        s.struct_fills(i, s.structs[i].name.span);
+    }
     for i in 0..s.globals.len() {
         s.check_global(i);
     }
-    s.in_global = false;
     for f in &mut program.funcs {
         s.func(f);
     }
+    program.enums = s.enums;
+    program.structs = s.structs;
+    program.type_names = s.type_names;
 }
 
 struct Sema<'a> {
     diags: &'a mut Vec<Diagnostic>,
-    /// Functions and global consts, which share one namespace.
+    /// Functions, global consts, enums and structs, which share one namespace.
     names: HashMap<String, Name>,
+    /// Each function's signature, indexed like `Program::funcs`.
+    sigs: Vec<Sig>,
     globals: Vec<GlobalSlot>,
+    enums: Vec<Enum>,
+    structs: Vec<Struct>,
+    enum_eval: Vec<Eval>,
+    /// Whether each struct's field fills are computed.
+    struct_eval: Vec<Eval>,
+    type_names: Vec<String>,
     locals: HashMap<String, Local>,
     /// Names declared in each open scope, innermost last.
     scopes: Vec<Vec<String>>,
@@ -60,7 +84,16 @@ struct Sema<'a> {
     /// Number of branches around the current expression that a constant condition skips. Nothing
     /// inside one is folded, so it raises no constant-expression errors.
     untaken: usize,
-    in_global: bool,
+    /// What a constant being evaluated outside a function is, for messages: a global const
+    /// initializer, an enum value or a field default.
+    const_ctx: Option<&'static str>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Eval {
+    Unchecked,
+    InProgress,
+    Done,
 }
 
 #[derive(Default)]
@@ -71,8 +104,10 @@ struct Loop {
 }
 
 enum Name {
-    Func(Sig),
+    Func(usize),
     Const(usize),
+    Enum(usize),
+    Struct(usize),
 }
 
 #[derive(Clone)]
@@ -85,6 +120,7 @@ struct Sig {
 struct GlobalSlot {
     name: String,
     ty: Type,
+    ty_span: Span,
     state: GlobalState,
 }
 
@@ -123,8 +159,15 @@ impl Sema<'_> {
 
     fn declare_items(&mut self, program: &mut Program) {
         let mut items = Vec::new();
-        for f in &program.funcs {
-            self.reserved(&f.name);
+        for (i, f) in program.funcs.iter().enumerate() {
+            if !self.reserved(&f.name) && !f.name.name.starts_with(|c: char| c.is_ascii_lowercase())
+            {
+                let message = format!(
+                    "function '{}' must start with a lowercase letter",
+                    f.name.name
+                );
+                self.error(f.name.span, message);
+            }
             if f.is_run {
                 if let Some(p) = f.params.first() {
                     self.error(p.name.span, "'run' takes no parameters");
@@ -133,12 +176,7 @@ impl Sema<'_> {
                     self.error(f.ret_span, "'run' must return u8");
                 }
             }
-            let sig = Sig {
-                params: f.params.iter().map(|p| p.ty).collect(),
-                ret: f.ret,
-                is_run: f.is_run,
-            };
-            items.push((f.name.clone(), Name::Func(sig)));
+            items.push((f.name.clone(), Name::Func(i)));
         }
         let runs: Vec<Span> = program
             .funcs
@@ -165,8 +203,15 @@ impl Sema<'_> {
             self.globals.push(GlobalSlot {
                 name: g.name.name,
                 ty: g.ty,
+                ty_span: g.ty_span,
                 state: GlobalState::Unchecked(g.init),
             });
+        }
+        for (i, e) in self.enums.iter().enumerate() {
+            items.push((e.name.clone(), Name::Enum(i)));
+        }
+        for (i, s) in self.structs.iter().enumerate() {
+            items.push((s.name.clone(), Name::Struct(i)));
         }
         items.sort_by_key(|(name, _)| name.span.start);
         for (name, item) in items {
@@ -180,6 +225,359 @@ impl Sema<'_> {
                 }
             }
         }
+        // Type names resolve once every name is known.
+        for f in &mut program.funcs {
+            for p in &mut f.params {
+                self.resolve(&mut p.ty, p.ty_span);
+            }
+            self.resolve(&mut f.ret, f.ret_span);
+            self.sigs.push(Sig {
+                params: f.params.iter().map(|p| p.ty).collect(),
+                ret: f.ret,
+                is_run: f.is_run,
+            });
+        }
+        for i in 0..self.globals.len() {
+            let mut ty = self.globals[i].ty;
+            self.resolve(&mut ty, self.globals[i].ty_span);
+            self.globals[i].ty = ty;
+        }
+        for i in 0..self.enums.len() {
+            self.declare_enum(i);
+        }
+        for i in 0..self.structs.len() {
+            self.declare_struct(i);
+        }
+        self.enum_eval = vec![Eval::Unchecked; self.enums.len()];
+        self.struct_eval = vec![Eval::Unchecked; self.structs.len()];
+    }
+
+    /// Turns a `Type::Named` into the enum or struct it names. An unknown name is reported and
+    /// stays `Named`, which later checks skip.
+    fn resolve(&mut self, ty: &mut Type, span: Span) {
+        let Type::Named(id) = *ty else {
+            return;
+        };
+        let name = &self.type_names[id];
+        let message = match self.names.get(name) {
+            Some(&Name::Enum(i)) => {
+                *ty = Type::Enum(i);
+                return;
+            }
+            Some(&Name::Struct(i)) => {
+                *ty = Type::Struct(i);
+                return;
+            }
+            Some(_) => format!("'{name}' is not a type"),
+            None => format!("unknown type '{name}'"),
+        };
+        self.error(span, message);
+    }
+
+    /// A matched value as a diagnostic shows it.
+    fn show(&self, v: i128, ty: Type) -> String {
+        match ty {
+            Type::Bool if v == 0 => "false".to_string(),
+            Type::Bool => "true".to_string(),
+            Type::Enum(i) => {
+                let e = &self.enums[i];
+                let variant = e
+                    .variants
+                    .iter()
+                    .find(|w| w.value == v)
+                    .expect("patterns are variants");
+                format!("{}::{}", e.name.name, variant.name.name)
+            }
+            _ => v.to_string(),
+        }
+    }
+
+    /// A type as messages show it.
+    fn type_name(&self, ty: Type) -> String {
+        match ty {
+            Type::Named(id) => self.type_names[id].clone(),
+            Type::Enum(i) => self.enums[i].name.name.clone(),
+            Type::Struct(i) => self.structs[i].name.name.clone(),
+            _ => ty.to_string(),
+        }
+    }
+
+    /// Checks an enum's own rules. Its values are computed on first use, by `enum_values`.
+    fn declare_enum(&mut self, i: usize) {
+        let name = self.enums[i].name.clone();
+        self.type_naming("enum", &name);
+        let mut backing = self.enums[i].backing;
+        let span = self.enums[i].backing_span;
+        self.resolve(&mut backing, span);
+        self.enums[i].backing = backing;
+        if !is_unsigned(backing) && !matches!(backing, Type::Named(_)) {
+            let message = format!(
+                "enum backing type must be an unsigned integer, found {}",
+                self.type_name(backing)
+            );
+            self.error(span, message);
+        }
+        let variants: Vec<Ident> = self.enums[i]
+            .variants
+            .iter()
+            .map(|v| v.name.clone())
+            .collect();
+        if variants.is_empty() {
+            self.error(name.span, format!("enum '{}' has no variants", name.name));
+        }
+        for (k, v) in variants.iter().enumerate() {
+            self.type_naming("variant", v);
+            if variants[..k].iter().any(|w| w.name == v.name) {
+                self.error(v.span, format!("variant '{}' is already defined", v.name));
+            }
+        }
+        if let Some(d) = self.enums[i].default.clone()
+            && !variants.iter().any(|v| v.name == d.name)
+        {
+            let message = format!("enum '{}' has no variant '{}'", name.name, d.name);
+            self.error(d.span, message);
+        }
+    }
+
+    /// Checks a struct's own rules. Its field fills are computed on first use, by `struct_fills`.
+    fn declare_struct(&mut self, i: usize) {
+        let name = self.structs[i].name.clone();
+        self.type_naming("struct", &name);
+        if self.structs[i].fields.is_empty() {
+            self.error(name.span, format!("struct '{}' has no fields", name.name));
+        }
+        for k in 0..self.structs[i].fields.len() {
+            let field = &self.structs[i].fields[k];
+            let (field_name, mut ty, ty_span) = (field.name.clone(), field.ty, field.ty_span);
+            if !self.reserved(&field_name)
+                && !field_name
+                    .name
+                    .starts_with(|c: char| c.is_ascii_lowercase())
+            {
+                let message = format!(
+                    "field '{}' must start with a lowercase letter",
+                    field_name.name
+                );
+                self.error(field_name.span, message);
+            }
+            if self.structs[i].fields[..k]
+                .iter()
+                .any(|f| f.name.name == field_name.name)
+            {
+                let message = format!("field '{}' is already defined", field_name.name);
+                self.error(field_name.span, message);
+            }
+            self.resolve(&mut ty, ty_span);
+            if ty == Type::Void {
+                self.error(ty_span, "field cannot have type void");
+            }
+            self.structs[i].fields[k].ty = ty;
+        }
+    }
+
+    /// Enums, structs and variants are named like `HttpRequest` or `Vec2`.
+    fn type_naming(&mut self, what: &str, name: &Ident) {
+        let b = name.name.as_bytes();
+        let ok = b.len() >= 2
+            && b[0].is_ascii_uppercase()
+            && b[1].is_ascii_lowercase()
+            && b.iter().all(u8::is_ascii_alphanumeric);
+        if !self.reserved(name) && !ok {
+            let message = format!("{what} '{}' must match [A-Z][a-z][A-Za-z0-9]*", name.name);
+            self.error(name.span, message);
+        }
+    }
+
+    /// Finds the structs that contain themselves by value, and returns every struct after the
+    /// structs it contains.
+    fn containment(&mut self) -> Vec<usize> {
+        let mut state = vec![Eval::Unchecked; self.structs.len()];
+        let mut order = Vec::new();
+        for i in 0..self.structs.len() {
+            self.visit(i, &mut state, &mut Vec::new(), &mut order);
+        }
+        order
+    }
+
+    /// Depth-first search over by-value struct fields. `InProgress` structs are on `stack`. A
+    /// field that closes a cycle is reported and turned back into an unresolved name, so every
+    /// later walk over fields terminates.
+    fn visit(
+        &mut self,
+        i: usize,
+        state: &mut [Eval],
+        stack: &mut Vec<usize>,
+        order: &mut Vec<usize>,
+    ) {
+        if state[i] != Eval::Unchecked {
+            return;
+        }
+        state[i] = Eval::InProgress;
+        stack.push(i);
+        for k in 0..self.structs[i].fields.len() {
+            let Type::Struct(j) = self.structs[i].fields[k].ty else {
+                continue;
+            };
+            if state[j] != Eval::InProgress {
+                self.visit(j, state, stack, order);
+                continue;
+            }
+            let start = stack
+                .iter()
+                .position(|&s| s == j)
+                .expect("j is on the stack");
+            let path: Vec<&str> = stack[start..]
+                .iter()
+                .chain([&j])
+                .map(|&s| self.structs[s].name.name.as_str())
+                .collect();
+            let name = &self.structs[j].name;
+            let message = format!(
+                "struct '{}' contains itself: {}",
+                name.name,
+                path.join(" -> ")
+            );
+            let span = name.span;
+            let id = self
+                .type_names
+                .iter()
+                .position(|n| *n == name.name)
+                .expect("the field's type was written as this name");
+            self.error(span, message);
+            self.structs[i].fields[k].ty = Type::Named(id);
+        }
+        stack.pop();
+        state[i] = Eval::Done;
+        order.push(i);
+    }
+
+    /// Computes enum `i`'s variant values and default on first use. A use while they are being
+    /// computed is a cycle, reported at `span`.
+    fn enum_values(&mut self, i: usize, span: Span) -> bool {
+        match self.enum_eval[i] {
+            Eval::Done => return true,
+            Eval::InProgress => {
+                let message = format!("enum '{}' depends on itself", self.enums[i].name.name);
+                self.error(span, message);
+                return false;
+            }
+            Eval::Unchecked => {}
+        }
+        self.enum_eval[i] = Eval::InProgress;
+        let saved = (
+            mem::take(&mut self.untaken),
+            self.const_ctx.replace("enum value"),
+        );
+        let backing = self.enums[i].backing;
+        if is_unsigned(backing) {
+            let (_, mut max) = backing.range().expect("unsigned types are integers");
+            if backing == Type::Usize {
+                max = USIZE32_MAX;
+            }
+            // The next automatic value, or `None` after an error.
+            let mut next = Some(0);
+            for k in 0..self.enums[i].variants.len() {
+                let name = self.enums[i].variants[k].name.clone();
+                let value = match self.enums[i].variants[k].init.take() {
+                    Some(mut init) => {
+                        self.check(&mut init, backing);
+                        let v = init.value.as_ref().map(Value::int);
+                        self.enums[i].variants[k].init = Some(init);
+                        v
+                    }
+                    None if next.is_some_and(|v| v > max) => {
+                        let v = next.expect("checked above");
+                        let message = format!(
+                            "variant '{}' value {v} out of range for {backing}",
+                            name.name
+                        );
+                        self.error(name.span, message);
+                        None
+                    }
+                    None => next,
+                };
+                if let Some(v) = value {
+                    self.enums[i].variants[k].value = v;
+                    if let Some(first) = self.enums[i].variants[..k]
+                        .iter()
+                        .find(|w| w.value == v && w.name.name != name.name)
+                    {
+                        let message = format!(
+                            "variant '{}' has the same value as '{}'",
+                            name.name, first.name.name
+                        );
+                        self.error(name.span, message);
+                    }
+                }
+                next = value.map(|v| v + 1);
+            }
+            let e = &self.enums[i];
+            let fill = e.default.as_ref().and_then(|d| {
+                e.variants
+                    .iter()
+                    .find(|v| v.name.name == d.name)
+                    .map(|v| v.value)
+            });
+            self.enums[i].fill = fill;
+        }
+        (self.untaken, self.const_ctx) = saved;
+        self.enum_eval[i] = Eval::Done;
+        true
+    }
+
+    /// Computes the fill of each field of struct `i` on first use. A use while they are being
+    /// computed is a cycle, reported at `span`.
+    fn struct_fills(&mut self, i: usize, span: Span) -> bool {
+        match self.struct_eval[i] {
+            Eval::Done => return true,
+            Eval::InProgress => {
+                let message = format!(
+                    "defaults of struct '{}' depend on themselves",
+                    self.structs[i].name.name
+                );
+                self.error(span, message);
+                return false;
+            }
+            Eval::Unchecked => {}
+        }
+        self.struct_eval[i] = Eval::InProgress;
+        let saved = (
+            mem::take(&mut self.untaken),
+            self.const_ctx.replace("field default"),
+        );
+        for k in 0..self.structs[i].fields.len() {
+            let field = &self.structs[i].fields[k];
+            let (ty, ty_span, is_const) = (field.ty, field.ty_span, field.is_const);
+            let fill = match self.structs[i].fields[k].default.take() {
+                Some(mut default) => {
+                    if ty != Type::Void {
+                        self.check(&mut default, ty);
+                    }
+                    let v = default.value.clone();
+                    self.structs[i].fields[k].default = Some(default);
+                    v
+                }
+                None if is_const => None,
+                None => self.zero(ty, ty_span),
+            };
+            self.structs[i].fields[k].fill = fill;
+        }
+        (self.untaken, self.const_ctx) = saved;
+        self.struct_eval[i] = Eval::Done;
+        true
+    }
+
+    /// The value something of type `ty` starts with when nothing sets it, or `None` if it must be
+    /// set. `span` is where a cycle is reported.
+    fn zero(&mut self, ty: Type, span: Span) -> Option<Value> {
+        let ready = match ty {
+            Type::Enum(j) => self.enum_values(j, span),
+            Type::Struct(j) => self.struct_fills(j, span),
+            _ => true,
+        };
+        ready
+            .then(|| ast::fill(ty, &self.enums, &self.structs))
+            .flatten()
     }
 
     fn reserved(&mut self, name: &Ident) -> bool {
@@ -202,6 +600,7 @@ impl Sema<'_> {
         // A global first reached from a skipped branch is still evaluated in full.
         let untaken = mem::take(&mut self.untaken);
         let ty = self.globals[i].ty;
+        let ctx = self.const_ctx.replace("global const initializer");
         let value = if ty == Type::Void {
             None
         } else {
@@ -209,6 +608,7 @@ impl Sema<'_> {
             init.value
         };
         self.untaken = untaken;
+        self.const_ctx = ctx;
         self.globals[i].state = GlobalState::Done(value);
     }
 
@@ -300,6 +700,7 @@ impl Sema<'_> {
                 ty_span,
                 init,
             } => {
+                self.resolve(ty, *ty_span);
                 let ty = *ty;
                 if ty == Type::Void {
                     self.error(*ty_span, "variable cannot have type void");
@@ -309,7 +710,9 @@ impl Sema<'_> {
                     && ty != Type::Void
                 {
                     self.check(init, ty);
-                    value = init.value;
+                    value = init.value.clone();
+                } else if init.is_none() {
+                    self.uninitialized(name, ty);
                 }
                 let kind = if *mutable {
                     value = None;
@@ -326,7 +729,13 @@ impl Sema<'_> {
                 };
                 self.declare_local(name, "variable", local);
             }
-            StmtKind::Assign { name, op, value } => self.assign(name, *op, value),
+            StmtKind::Assign {
+                name,
+                fields,
+                path,
+                op,
+                value,
+            } => self.assign(name, fields, path, *op, value),
             StmtKind::Return(value) => {
                 self.return_value(value.as_mut(), stmt.span);
                 self.escapes |= self.live && !self.recursed;
@@ -361,10 +770,17 @@ impl Sema<'_> {
                 let lp = self.loops.pop().expect("pushed above");
                 self.live |= lp.continues;
                 for s in step {
-                    let StmtKind::Assign { name, op, value } = &mut s.kind else {
+                    let StmtKind::Assign {
+                        name,
+                        fields,
+                        path,
+                        op,
+                        value,
+                    } = &mut s.kind
+                    else {
                         unreachable!("the parser only accepts assignments in a step")
                     };
-                    self.assign(name, *op, value);
+                    self.assign(name, fields, path, *op, value);
                 }
                 let mut exits = lp.breaks;
                 if live && !matches!(cond.kind, ExprKind::Bool(true)) {
@@ -421,10 +837,71 @@ impl Sema<'_> {
             .push(name.name.clone());
     }
 
-    fn assign(&mut self, name: &Ident, op: Option<(BinOp, Span)>, value: &mut Expr) {
+    /// Reports a `var` without an initializer whose type has no value to start with.
+    fn uninitialized(&mut self, name: &Ident, ty: Type) {
+        if ast::fill(ty, &self.enums, &self.structs).is_some() {
+            return;
+        }
+        let reason = match ty {
+            Type::Enum(i) => format!("enum '{}' has no default", self.enums[i].name.name),
+            Type::Struct(i) => {
+                let field = self.structs[i]
+                    .fields
+                    .iter()
+                    .find(|f| f.fill.is_none())
+                    .expect("a struct without a fill has a field without one");
+                format!("field '{}' is required", field.name.name)
+            }
+            // Void and unknown types were already reported.
+            _ => return,
+        };
+        let message = format!("variable '{}' must be initialized: {reason}", name.name);
+        self.error(name.span, message);
+    }
+
+    /// Checks `name.fields = value`, or `op=`, and records the field indices in `path`.
+    fn assign(
+        &mut self,
+        name: &Ident,
+        fields: &[Ident],
+        path: &mut Vec<usize>,
+        op: Option<(BinOp, Span)>,
+        value: &mut Expr,
+    ) {
         let local = self.locals.get(&name.name).map(|l| (l.kind, l.ty));
         let problem = match local {
-            Some((LocalKind::Var, ty)) => {
+            Some((LocalKind::Var, mut ty)) => {
+                for f in fields {
+                    let Some(k) = self.field_index(ty, f) else {
+                        return;
+                    };
+                    let Type::Struct(i) = ty else {
+                        unreachable!("only structs have fields")
+                    };
+                    let field = &self.structs[i].fields[k];
+                    if field.is_const {
+                        let message = format!("cannot assign to const field '{}'", f.name);
+                        self.error(f.span, message);
+                        return;
+                    }
+                    ty = field.ty;
+                    path.push(k);
+                }
+                if matches!(ty, Type::Named(_)) {
+                    return;
+                }
+                if op.is_none()
+                    && let Some(field) = self.const_field(ty)
+                {
+                    let target = fields.last().unwrap_or(name);
+                    let message = format!(
+                        "cannot assign to '{}': {} has const field '{field}'",
+                        target.name,
+                        self.type_name(ty)
+                    );
+                    self.error(target.span, message);
+                    return;
+                }
                 self.check(value, ty);
                 if let Some((op, op_span)) = op
                     && !arithmetic(op, ty)
@@ -439,10 +916,42 @@ impl Sema<'_> {
             None => match self.names.get(&name.name) {
                 Some(Name::Const(_)) => "cannot assign to const",
                 Some(Name::Func(_)) => "cannot assign to function",
+                Some(Name::Enum(_) | Name::Struct(_)) => "cannot assign to type",
                 None => "unknown name",
             },
         };
         self.error(name.span, format!("{problem} '{}'", name.name));
+    }
+
+    /// The index of field `name` in struct type `ty`, or `None` after reporting why there is none.
+    fn field_index(&mut self, ty: Type, name: &Ident) -> Option<usize> {
+        let message = match ty {
+            Type::Struct(i) => {
+                let s = &self.structs[i];
+                if let Some(k) = s.fields.iter().position(|f| f.name.name == name.name) {
+                    return Some(k);
+                }
+                format!("struct '{}' has no field '{}'", s.name.name, name.name)
+            }
+            Type::Named(_) => return None,
+            _ => format!("{} has no fields", self.type_name(ty)),
+        };
+        self.error(name.span, message);
+        None
+    }
+
+    /// The name of a `const` field anywhere inside `ty`, including in nested structs.
+    fn const_field(&self, ty: Type) -> Option<String> {
+        let Type::Struct(i) = ty else {
+            return None;
+        };
+        self.structs[i].fields.iter().find_map(|f| {
+            if f.is_const {
+                Some(f.name.name.clone())
+            } else {
+                self.const_field(f.ty)
+            }
+        })
     }
 
     fn return_value(&mut self, value: Option<&mut Expr>, span: Span) {
@@ -454,7 +963,8 @@ impl Sema<'_> {
             }
             Some(e) => self.check(e, ret),
             None if ret != Type::Void => {
-                self.error(span, format!("missing return value of type {ret}"))
+                let message = format!("missing return value of type {}", self.type_name(ret));
+                self.error(span, message);
             }
             None => {}
         }
@@ -480,12 +990,12 @@ impl Sema<'_> {
     }
 
     fn call(&mut self, name: &Ident, args: &mut [Expr]) -> Option<Type> {
-        if self.in_global {
-            self.error(name.span, "global const initializer cannot call functions");
+        if let Some(ctx) = self.const_ctx {
+            self.error(name.span, format!("{ctx} cannot call functions"));
             return None;
         }
         let sig = match self.names.get(&name.name) {
-            Some(Name::Func(sig)) => sig.clone(),
+            Some(&Name::Func(i)) => self.sigs[i].clone(),
             found => {
                 let message = if found.is_some() || self.locals.contains_key(&name.name) {
                     format!("'{}' is not a function", name.name)
@@ -517,6 +1027,9 @@ impl Sema<'_> {
             self.recursed = true;
             self.self_call.get_or_insert(name.span);
         }
+        if matches!(sig.ret, Type::Named(_)) {
+            return None;
+        }
         Some(sig.ret)
     }
 
@@ -527,7 +1040,7 @@ impl Sema<'_> {
                     let message = format!("'@debug' takes 1 argument, found {}", args.len());
                     self.error(name.span, message);
                 }
-                // Every number type and bool can be printed; a void call is rejected as a value.
+                // Every type but void can be printed, and a void call is rejected as a value.
                 for arg in args {
                     self.expr(arg, None);
                 }
@@ -542,10 +1055,19 @@ impl Sema<'_> {
 
     /// Checks `e` against the type it must have.
     fn check(&mut self, e: &mut Expr, want: Type) {
+        // An unknown type was already reported.
+        if matches!(want, Type::Named(_)) {
+            return;
+        }
         if let Some(got) = self.expr(e, Some(want))
             && got != want
         {
-            self.error(e.span, format!("expected {want}, found {got}"));
+            let message = format!(
+                "expected {}, found {}",
+                self.type_name(want),
+                self.type_name(got)
+            );
+            self.error(e.span, message);
         }
     }
 
@@ -610,10 +1132,11 @@ impl Sema<'_> {
             } => {
                 let ty = self.expr(operand, Some(Type::Bool))?;
                 if ty != Type::Bool {
-                    self.error(span, format!("cannot apply '!' to {ty}"));
+                    self.error(span, format!("cannot apply '!' to {}", self.type_name(ty)));
                     return None;
                 }
-                (Type::Bool, operand.value.map(|v| Value::Int(1 - v.int())))
+                let value = operand.value.as_ref().map(|v| Value::Int(1 - v.int()));
+                (Type::Bool, value)
             }
             ExprKind::Binary {
                 op,
@@ -626,9 +1149,36 @@ impl Sema<'_> {
             ExprKind::Cast {
                 operand,
                 ty,
+                ty_span,
                 lossy,
                 op_span,
-            } => self.cast(operand, *ty, *lossy, *op_span)?,
+            } => {
+                self.resolve(ty, *ty_span);
+                self.cast(operand, *ty, *lossy, *op_span)?
+            }
+            ExprKind::Variant { ty, ty_span, name } => self.variant(*ty, *ty_span, name)?,
+            ExprKind::StructLit {
+                ty,
+                ty_span,
+                fields,
+            } => self.struct_lit(*ty, *ty_span, fields)?,
+            ExprKind::Field { base, name, index } => {
+                let base_ty = self.expr(base, None)?;
+                let k = self.field_index(base_ty, name)?;
+                *index = Some(k);
+                let Type::Struct(i) = base_ty else {
+                    unreachable!("only structs have fields")
+                };
+                let ty = self.structs[i].fields[k].ty;
+                if matches!(ty, Type::Named(_)) {
+                    return None;
+                }
+                let value = match &base.value {
+                    Some(Value::Struct(fields)) => Some(fields[k].clone()),
+                    _ => None,
+                };
+                (ty, value)
+            }
         };
         e.ty = Some(ty);
         e.value = value;
@@ -638,12 +1188,20 @@ impl Sema<'_> {
     fn name(&mut self, name: &str, span: Span) -> Typed {
         if let Some(local) = self.locals.get_mut(name) {
             local.used = true;
-            return Some((local.ty, local.value));
+            // An unknown type was already reported.
+            if matches!(local.ty, Type::Named(_)) {
+                return None;
+            }
+            return Some((local.ty, local.value.clone()));
         }
         match self.names.get(name) {
             Some(&Name::Const(i)) => self.global(i, span),
             Some(Name::Func(_)) => {
                 self.error(span, format!("function '{name}' used as a value"));
+                None
+            }
+            Some(Name::Enum(_) | Name::Struct(_)) => {
+                self.error(span, format!("type '{name}' used as a value"));
                 None
             }
             None => {
@@ -653,11 +1211,91 @@ impl Sema<'_> {
         }
     }
 
+    /// `Enum::Variant`, where `ty` is the name the parser read.
+    fn variant(&mut self, mut ty: Type, ty_span: Span, name: &Ident) -> Typed {
+        self.resolve(&mut ty, ty_span);
+        let i = match ty {
+            Type::Enum(i) => i,
+            Type::Named(_) => return None,
+            _ => {
+                let message = format!("'{}' is not an enum", self.type_name(ty));
+                self.error(ty_span, message);
+                return None;
+            }
+        };
+        if !self.enum_values(i, ty_span) {
+            return None;
+        }
+        let e = &self.enums[i];
+        let Some(v) = e.variants.iter().find(|v| v.name.name == name.name) else {
+            let message = format!("enum '{}' has no variant '{}'", e.name.name, name.name);
+            self.error(name.span, message);
+            return None;
+        };
+        Some((ty, Some(Value::Int(v.value))))
+    }
+
+    /// `Name { field: value, ... }`, where `ty` is the name the parser read. Fields are checked in
+    /// the order written; omitted ones take their fills.
+    fn struct_lit(&mut self, mut ty: Type, ty_span: Span, inits: &mut [FieldInit]) -> Typed {
+        self.resolve(&mut ty, ty_span);
+        let i = match ty {
+            Type::Struct(i) => i,
+            Type::Named(_) => return None,
+            _ => {
+                let message = format!("'{}' is not a struct", self.type_name(ty));
+                self.error(ty_span, message);
+                return None;
+            }
+        };
+        if !self.struct_fills(i, ty_span) {
+            return None;
+        }
+        let count = self.structs[i].fields.len();
+        let mut values: Vec<Option<Value>> = vec![None; count];
+        let mut set = vec![false; count];
+        for init in inits {
+            let Some(k) = self.field_index(ty, &init.name) else {
+                continue;
+            };
+            if set[k] {
+                let message = format!("field '{}' is already set", init.name.name);
+                self.error(init.name.span, message);
+                continue;
+            }
+            set[k] = true;
+            init.index = Some(k);
+            self.check(&mut init.value, self.structs[i].fields[k].ty);
+            values[k] = init.value.value.clone();
+        }
+        for k in 0..count {
+            if set[k] {
+                continue;
+            }
+            let field = &self.structs[i].fields[k];
+            match &field.fill {
+                Some(fill) => values[k] = Some(fill.clone()),
+                None => {
+                    let message = format!(
+                        "missing field '{}' in '{}' literal",
+                        field.name.name, self.structs[i].name.name
+                    );
+                    self.error(ty_span, message);
+                }
+            }
+        }
+        let value = values
+            .into_iter()
+            .collect::<Option<Vec<Value>>>()
+            .map(Value::Struct);
+        Some((ty, value))
+    }
+
     fn global(&mut self, i: usize, span: Span) -> Typed {
         self.check_global(i);
         let slot = &self.globals[i];
-        match slot.state {
-            GlobalState::Done(value) => value.map(|v| (slot.ty, Some(v))),
+        match &slot.state {
+            GlobalState::Done(value) => value.clone().map(|v| (slot.ty, Some(v))),
             GlobalState::InProgress => {
                 let message = format!("global const '{}' depends on itself", slot.name);
                 self.error(span, message);
@@ -686,7 +1324,7 @@ impl Sema<'_> {
         }
         let ty = self.expr(operand, hint)?;
         if !ty.is_signed() && !ty.is_float() {
-            self.error(span, format!("cannot apply '-' to {ty}"));
+            self.error(span, format!("cannot apply '-' to {}", self.type_name(ty)));
             return None;
         }
         let value = match operand.value {
@@ -698,6 +1336,7 @@ impl Sema<'_> {
                 span,
             )?)),
             Some(Value::Float(v)) => Some(Value::Float(-v)),
+            Some(Value::Struct(_)) => unreachable!("structs are not signed"),
             None => None,
         };
         Some((ty, value))
@@ -711,7 +1350,7 @@ impl Sema<'_> {
         hint: Option<Type>,
     ) -> Typed {
         self.check(cond, Type::Bool);
-        let taken = cond.value.map(Value::int);
+        let taken = cond.value.as_ref().map(Value::int);
         let recursed = self.recursed;
         let skip_then = taken == Some(0);
         let skip_els = taken == Some(1);
@@ -736,14 +1375,18 @@ impl Sema<'_> {
         self.recursed = then_rec && els_rec;
         let (tt, et) = (tt?, et?);
         if tt != et {
-            let message = format!("'if' branches have different types: {tt} and {et}");
+            let message = format!(
+                "'if' branches have different types: {} and {}",
+                self.type_name(tt),
+                self.type_name(et)
+            );
             self.error(els.span, message);
             return None;
         }
         let value = match taken {
             _ if self.untaken > 0 => None,
-            Some(1) => then.value,
-            Some(_) => els.value,
+            Some(1) => then.value.clone(),
+            Some(_) => els.value.clone(),
             None => None,
         };
         Some((tt, value))
@@ -782,7 +1425,11 @@ impl Sema<'_> {
             if let (Some(ty), Some(t)) = (ty, t)
                 && t != ty
             {
-                let message = format!("'match' arms have different types: {ty} and {t}");
+                let message = format!(
+                    "'match' arms have different types: {} and {}",
+                    self.type_name(ty),
+                    self.type_name(t)
+                );
                 self.error(arm.body.span, message);
                 mismatch = true;
             }
@@ -794,7 +1441,7 @@ impl Sema<'_> {
         }
         let value = match selected {
             _ if self.untaken > 0 => None,
-            Some(i) => arms[i].body.value,
+            Some(i) => arms[i].body.value.clone(),
             None => None,
         };
         Some((ty, value))
@@ -820,8 +1467,9 @@ impl Sema<'_> {
             }
         }
         let ty = ty?;
-        if ty.is_float() {
-            self.error(scrutinee.span, format!("cannot match on {ty}"));
+        if ty.is_float() || matches!(ty, Type::Struct(_)) {
+            let message = format!("cannot match on {}", self.type_name(ty));
+            self.error(scrutinee.span, message);
             return None;
         }
         let mut intervals = Vec::new();
@@ -844,7 +1492,7 @@ impl Sema<'_> {
             if let Some((end, prev)) = covered {
                 if lo <= end {
                     let later = if at.start > prev.start { at } else { prev };
-                    let message = format!("value {} is already covered", show(lo, ty));
+                    let message = format!("value {} is already covered", self.show(lo, ty));
                     self.error(later, message);
                 }
                 if hi <= end {
@@ -854,7 +1502,26 @@ impl Sema<'_> {
             covered = Some((hi, at));
         }
         let has_else = arms[last].patterns.is_empty();
-        if ty == Type::Usize {
+        if let Type::Enum(i) = ty {
+            // An enum's possible values are its variants, not its backing type's whole range.
+            let e = &self.enums[i];
+            let missing = e.variants.iter().find(|v| {
+                !intervals
+                    .iter()
+                    .any(|&(lo, hi, _)| (lo..=hi).contains(&v.value))
+            });
+            match missing {
+                Some(v) if !has_else => {
+                    let message = format!(
+                        "match is not exhaustive: {}::{} not covered",
+                        e.name.name, v.name.name
+                    );
+                    self.error(span, message);
+                }
+                None if has_else => self.warning(arms[last].span, "unreachable code"),
+                _ => {}
+            }
+        } else if ty == Type::Usize {
             if !has_else {
                 self.error(span, "match on usize needs an 'else' arm");
             }
@@ -868,14 +1535,17 @@ impl Sema<'_> {
                 next = next.max(hi + 1);
             }
             if next <= max && !has_else {
-                let message = format!("match is not exhaustive: {} not covered", show(next, ty));
+                let message = format!(
+                    "match is not exhaustive: {} not covered",
+                    self.show(next, ty)
+                );
                 self.error(span, message);
             }
             if next > max && has_else {
                 self.warning(arms[last].span, "unreachable code");
             }
         }
-        let v = scrutinee.value?.int();
+        let v = scrutinee.value.as_ref()?.int();
         arms.iter().position(|a| {
             a.patterns.is_empty()
                 || a.patterns.iter().any(|p| {
@@ -897,8 +1567,9 @@ impl Sema<'_> {
                 Some((v, v))
             }
             PatternKind::Range { lo, hi, inclusive } => {
-                if ty == Type::Bool {
-                    self.error(p.span, "range pattern on bool");
+                if ty == Type::Bool || matches!(ty, Type::Enum(_)) {
+                    let message = format!("range pattern on {}", self.type_name(ty));
+                    self.error(p.span, message);
                     return None;
                 }
                 let (lo, hi) = (self.pattern_end(lo, ty), self.pattern_end(hi, ty));
@@ -932,10 +1603,15 @@ impl Sema<'_> {
         }
         let got = self.expr(e, Some(ty))?;
         if got != ty {
-            self.error(e.span, format!("expected {ty}, found {got}"));
+            let message = format!(
+                "expected {}, found {}",
+                self.type_name(ty),
+                self.type_name(got)
+            );
+            self.error(e.span, message);
             return None;
         }
-        Some(e.value?.int())
+        Some(e.value.as_ref()?.int())
     }
 
     /// Checks one branch of an `if` or `match` expression, starting from the path state before it.
@@ -967,7 +1643,10 @@ impl Sema<'_> {
         let (ty, operand_ty) = if matches!(op, BinOp::And | BinOp::Or) {
             let lt = self.expr(lhs, Some(Type::Bool));
             // `false && x` is false and `true || x` is true, whatever `x` is.
-            let decided = lhs.value.filter(|l| (l.int() == 1) == (op == BinOp::Or));
+            let decided = lhs
+                .value
+                .clone()
+                .filter(|l| (l.int() == 1) == (op == BinOp::Or));
             let skipped = usize::from(decided.is_some());
             // The right side may not run, so a self-call there doesn't count.
             let recursed = self.recursed;
@@ -986,7 +1665,9 @@ impl Sema<'_> {
             (Type::Bool, Type::Bool)
         } else if op.is_comparison() {
             let (lt, rt) = self.operands(lhs, rhs, None)?;
-            let allowed = lt.is_integer() || lt.is_float() || matches!(op, BinOp::Eq | BinOp::Ne);
+            let allowed = lt.is_integer()
+                || lt.is_float()
+                || (matches!(op, BinOp::Eq | BinOp::Ne) && !matches!(lt, Type::Struct(_)));
             if lt != rt || !allowed {
                 self.op_error(op, op_span, lt, rt);
                 return None;
@@ -1000,9 +1681,9 @@ impl Sema<'_> {
             }
             (lt, lt)
         };
-        let value = match (lhs.value, rhs.value) {
+        let value = match (&lhs.value, &rhs.value) {
             (Some(l), Some(r)) if self.untaken == 0 => {
-                Some(self.fold(op, l, r, operand_ty, op_span)?)
+                Some(self.fold(op, l.clone(), r.clone(), operand_ty, op_span)?)
             }
             _ => None,
         };
@@ -1032,10 +1713,11 @@ impl Sema<'_> {
     }
 
     fn op_error(&mut self, op: BinOp, span: Span, lt: Type, rt: Type) {
+        let (l, r) = (self.type_name(lt), self.type_name(rt));
         let message = if lt == rt {
-            format!("cannot apply '{op}' to {lt}")
+            format!("cannot apply '{op}' to {l}")
         } else {
-            format!("cannot apply '{op}' to {lt} and {rt}")
+            format!("cannot apply '{op}' to {l} and {r}")
         };
         self.error(span, message);
     }
@@ -1170,13 +1852,26 @@ impl Sema<'_> {
             Some(Type::U64)
         };
         let from = self.expr(operand, hint)?;
-        match conversion(from, to) {
+        // An enum converts to integers as its backing type does. Nothing converts to an enum.
+        let source = match from {
+            Type::Enum(i) if to.is_integer() => self.enums[i].backing,
+            _ => from,
+        };
+        match conversion(source, to) {
             None => {
-                self.error(op_span, format!("cannot cast {from} to {to}"));
+                let message = format!(
+                    "cannot cast {} to {}",
+                    self.type_name(from),
+                    self.type_name(to)
+                );
+                self.error(op_span, message);
                 return None;
             }
             Some(Conversion::Lossy) if !lossy => {
-                let message = format!("cast from {from} to {to} can lose information; use 'as!'");
+                let message = format!(
+                    "cast from {} to {to} can lose information; use 'as!'",
+                    self.type_name(from)
+                );
                 self.error(op_span, message);
                 return None;
             }
@@ -1185,8 +1880,8 @@ impl Sema<'_> {
         if from == to && !literal {
             self.warning(op_span, format!("redundant cast to {to}"));
         }
-        let value = match operand.value {
-            Some(v) if self.untaken == 0 => Some(self.convert(v, from, to, op_span)),
+        let value = match &operand.value {
+            Some(v) if self.untaken == 0 => Some(self.convert(v.clone(), source, to, op_span)),
             _ => None,
         };
         Some((to, value))
@@ -1234,6 +1929,7 @@ impl Sema<'_> {
                 }
                 Value::Int(r)
             }
+            (Value::Struct(_), _) => unreachable!("structs don't convert"),
         }
     }
 }
@@ -1269,7 +1965,7 @@ fn class(ty: Type) -> Option<Class> {
         Type::F32 => Class::Float(24),
         Type::F64 => Class::Float(53),
         Type::Bool => Class::Bool,
-        Type::Void => return None,
+        Type::Void | Type::Named(_) | Type::Enum(_) | Type::Struct(_) => return None,
     })
 }
 
@@ -1333,13 +2029,11 @@ fn untyped(e: &Expr) -> bool {
     }
 }
 
-/// A matched value as a diagnostic shows it.
-fn show(v: i128, ty: Type) -> String {
-    match (ty, v) {
-        (Type::Bool, 0) => "false".to_string(),
-        (Type::Bool, _) => "true".to_string(),
-        _ => v.to_string(),
-    }
+fn is_unsigned(ty: Type) -> bool {
+    matches!(
+        ty,
+        Type::U8 | Type::U16 | Type::U32 | Type::U64 | Type::Usize
+    )
 }
 
 fn is_all_caps(name: &str) -> bool {

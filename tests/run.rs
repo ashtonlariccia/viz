@@ -55,9 +55,10 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
             exit_code = Some(code.map_err(|e| format!("bad 'expect:' header: {e}"))?);
         } else if header == "trap" {
             trap = true;
-        } else if let Some(lines) = header.strip_prefix("stdout:") {
-            let lines = lines.split_whitespace().map(|l| format!("{l}\n"));
-            stdout = Some(lines.collect::<String>());
+        } else if let Some(line) = header.strip_prefix("stdout:") {
+            let out: &mut String = stdout.get_or_insert_default();
+            out.push_str(line.trim());
+            out.push('\n');
         } else if let Some(at) = header.strip_prefix("error:") {
             want.push(format!("error {}", at.trim()));
         } else if let Some(at) = header.strip_prefix("warning:") {

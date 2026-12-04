@@ -1,5 +1,15 @@
 // expect: 0
-// stdout: 0 1 2 true 65 0 false 2 true 4 -42
+// stdout: 0
+// stdout: 1
+// stdout: 2
+// stdout: true
+// stdout: 65
+// stdout: 0
+// stdout: false
+// stdout: 2
+// stdout: true
+// stdout: 4
+// stdout: -42
 run main() -> u8 {
     var i: i32;
     while (i < 3) : (i += 1) {

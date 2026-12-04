@@ -1,0 +1,13 @@
+// error: 3:11
+// error: 7:5
+enum Mode { Read, Write }
+
+enum Color: u8 {
+    Red,
+    default Red,
+    Green,
+}
+
+run main() -> u8 {
+    return 0;
+}

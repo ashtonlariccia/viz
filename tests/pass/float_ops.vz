@@ -1,5 +1,36 @@
 // expect: 0
-// stdout: 1.5 1500.0 0.0002 300000000.0 1e+20 2000.0 5.0 16777216.0 -16777216.0 3.5 1.75 1.25 0.375 6.0 -1.5 0.3 0.30000000000000004 inf nan false true false false false false false true true true 2.5 inf 1.5
+// stdout: 1.5
+// stdout: 1500.0
+// stdout: 0.0002
+// stdout: 300000000.0
+// stdout: 1e+20
+// stdout: 2000.0
+// stdout: 5.0
+// stdout: 16777216.0
+// stdout: -16777216.0
+// stdout: 3.5
+// stdout: 1.75
+// stdout: 1.25
+// stdout: 0.375
+// stdout: 6.0
+// stdout: -1.5
+// stdout: 0.3
+// stdout: 0.30000000000000004
+// stdout: inf
+// stdout: nan
+// stdout: false
+// stdout: true
+// stdout: false
+// stdout: false
+// stdout: false
+// stdout: false
+// stdout: false
+// stdout: true
+// stdout: true
+// stdout: true
+// stdout: 2.5
+// stdout: inf
+// stdout: 1.5
 run main() -> u8 {
     @debug(1.5 as f64);
     @debug(1.5e3 as f64);

@@ -1,5 +1,37 @@
 // expect: 0
-// stdout: 0.1 0.1 0.10000000149011612 1.0 1.0 100.0 -2.5 1e+20 1e+20 1e+16 1e+17 100000000.0 1000000000.0 1e-05 0.0001 -0.0 inf -inf nan inf -inf nan 3.4028235e+38 1.7976931348623157e+308 5e-324 1e-45 9999999999999998.0 1.5e+16 1000000000000000.0 -2500.0 10000000000.0 100000010.0 1e+16
+// stdout: 0.1
+// stdout: 0.1
+// stdout: 0.10000000149011612
+// stdout: 1.0
+// stdout: 1.0
+// stdout: 100.0
+// stdout: -2.5
+// stdout: 1e+20
+// stdout: 1e+20
+// stdout: 1e+16
+// stdout: 1e+17
+// stdout: 100000000.0
+// stdout: 1000000000.0
+// stdout: 1e-05
+// stdout: 0.0001
+// stdout: -0.0
+// stdout: inf
+// stdout: -inf
+// stdout: nan
+// stdout: inf
+// stdout: -inf
+// stdout: nan
+// stdout: 3.4028235e+38
+// stdout: 1.7976931348623157e+308
+// stdout: 5e-324
+// stdout: 1e-45
+// stdout: 9999999999999998.0
+// stdout: 1.5e+16
+// stdout: 1000000000000000.0
+// stdout: -2500.0
+// stdout: 10000000000.0
+// stdout: 100000010.0
+// stdout: 1e+16
 run main() -> u8 {
     const tenth: f32 = 0.1;
     @debug(0.1 as f64);

@@ -1,0 +1,93 @@
+// error: 19:5
+// error: 24:5
+// error: 27:14
+// error: 29:35
+// error: 38:9
+// error: 43:14
+// error: 47:14
+// error: 51:14
+// error: 55:14
+// error: 59:12
+// error: 67:9
+// error: 74:9
+// error: 80:19
+// error: 84:14
+// error: 88:14
+enum Overflow: u8 {
+    Near = 254,
+    Last,
+    Past,
+}
+
+enum Same: u8 {
+    One = 1,
+    Uno = 1,
+}
+
+enum Signed: i32 { Neg }
+
+enum Unknown: u8 { First, default Second }
+
+enum Color: u8 { Red, Green, Blue }
+
+enum Mode: u8 { Read, Write, default Read }
+
+const READ: Mode = Mode::Read;
+
+fn uninitialized() -> void {
+    var c: Color;
+    @debug(c);
+}
+
+fn arithmetic(c: Color) -> Color {
+    return c + Color::Red;
+}
+
+fn different(c: Color, m: Mode) -> bool {
+    return c == m;
+}
+
+fn ordering(c: Color) -> bool {
+    return c < Color::Blue;
+}
+
+fn to_enum(n: u8) -> Mode {
+    return n as Mode;
+}
+
+fn missing(c: Color) -> u8 {
+    return match (c) {
+        Color::Red => 1,
+        Color::Green => 2,
+    };
+}
+
+fn ranged(c: Color) -> u8 {
+    return match (c) {
+        Color::Red..=Color::Blue => 1,
+    };
+}
+
+fn duplicate(m: Mode) -> u8 {
+    return match (m) {
+        Mode::Read => 1,
+        READ => 2,
+        Mode::Write => 3,
+    };
+}
+
+fn unknown_variant() -> Color {
+    return Color::Purple;
+}
+
+fn lossy(c: Color) -> i8 {
+    return c as i8;
+}
+
+fn to_float(c: Color) -> f32 {
+    return c as! f32;
+}
+
+run main() -> u8 {
+    return 0;
+}

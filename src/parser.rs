@@ -1,6 +1,6 @@
 use crate::ast::{
-    Arm, BinOp, Expr, ExprKind, Func, Global, Ident, Param, Pattern, PatternKind, Program, Stmt,
-    StmtKind, Type, UnaryOp,
+    Arm, BinOp, Enum, Expr, ExprKind, Field, FieldInit, Func, Global, Ident, Param, Pattern,
+    PatternKind, Program, Stmt, StmtKind, Struct, Type, UnaryOp, Variant,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -11,22 +11,30 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         tokens,
         pos: 0,
         diags,
+        type_names: Vec::new(),
     };
     let mut program = Program {
         funcs: Vec::new(),
         globals: Vec::new(),
+        enums: Vec::new(),
+        structs: Vec::new(),
+        type_names: Vec::new(),
+        struct_order: Vec::new(),
     };
     while p.peek() != TokenKind::Eof {
         let item = match p.peek() {
             TokenKind::Fn | TokenKind::Run => p.func().map(|f| program.funcs.push(f)),
             TokenKind::Const => p.global().map(|g| program.globals.push(g)),
-            _ => Err(p.error_here("expected 'fn', 'run' or 'const'")),
+            TokenKind::Enum => p.enum_decl().map(|e| program.enums.push(e)),
+            TokenKind::Struct => p.struct_decl().map(|s| program.structs.push(s)),
+            _ => Err(p.error_here("expected 'fn', 'run', 'const', 'enum' or 'struct'")),
         };
         if let Err(e) = item {
             p.diags.push(e);
             p.skip_item();
         }
     }
+    program.type_names = p.type_names;
     program
 }
 
@@ -35,6 +43,15 @@ struct Parser<'a> {
     tokens: &'a [Token],
     pos: usize,
     diags: &'a mut Vec<Diagnostic>,
+    type_names: Vec<String>,
+}
+
+/// Whether a token starts a top-level item, where error recovery stops.
+fn starts_item(kind: TokenKind) -> bool {
+    matches!(
+        kind,
+        TokenKind::Fn | TokenKind::Run | TokenKind::Enum | TokenKind::Struct
+    )
 }
 
 impl Parser<'_> {
@@ -76,7 +93,7 @@ impl Parser<'_> {
         loop {
             match self.peek() {
                 TokenKind::Eof => return,
-                TokenKind::Fn | TokenKind::Run | TokenKind::Const if depth == 0 => return,
+                kind if depth == 0 && (starts_item(kind) || kind == TokenKind::Const) => return,
                 TokenKind::LBrace => depth += 1,
                 TokenKind::RBrace => depth = depth.saturating_sub(1),
                 _ => {}
@@ -96,7 +113,7 @@ impl Parser<'_> {
                     return;
                 }
                 TokenKind::RBrace if depth == 0 => return,
-                TokenKind::Eof | TokenKind::Fn | TokenKind::Run => return,
+                kind if kind == TokenKind::Eof || starts_item(kind) => return,
                 TokenKind::LBrace => {
                     depth += 1;
                     self.next();
@@ -151,10 +168,9 @@ impl Parser<'_> {
     fn block(&mut self) -> Result<(Vec<Stmt>, Span), Diagnostic> {
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut stmts = Vec::new();
-        while !matches!(
-            self.peek(),
-            TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run
-        ) {
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
+            && !starts_item(self.peek())
+        {
             match self.stmt() {
                 Ok(s) => stmts.push(s),
                 Err(e) => {
@@ -234,10 +250,110 @@ impl Parser<'_> {
             TokenKind::F64 => Type::F64,
             TokenKind::Bool => Type::Bool,
             TokenKind::Void => Type::Void,
+            TokenKind::Ident => self.type_name(t.span),
             _ => return Err(Diagnostic::error(t.span, "expected type")),
         };
         self.next();
         Ok((ty, t.span))
+    }
+
+    /// The `Type::Named` for the type name at `span`.
+    fn type_name(&mut self, span: Span) -> Type {
+        let name = &self.src[span.start..span.end];
+        let id = match self.type_names.iter().position(|n| n == name) {
+            Some(id) => id,
+            None => {
+                self.type_names.push(name.to_string());
+                self.type_names.len() - 1
+            }
+        };
+        Type::Named(id)
+    }
+
+    /// `enum Name: T { Variant, Variant = value, default Variant }`.
+    fn enum_decl(&mut self) -> Result<Enum, Diagnostic> {
+        self.next();
+        let name = self.ident("enum name")?;
+        self.expect(TokenKind::Colon, "':' and a backing type")?;
+        let (backing, backing_span) = self.ty()?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut variants = Vec::new();
+        let mut default = None;
+        // Each `default` keyword, and whether an entry follows it.
+        let mut defaults: Vec<(Span, bool)> = Vec::new();
+        while self.peek() != TokenKind::RBrace {
+            let first = self.ident("variant name")?;
+            if let Some(last) = defaults.last_mut() {
+                last.1 = true;
+            }
+            // `default` is a keyword only here, as the first word of an entry.
+            if first.name == "default" && self.peek() == TokenKind::Ident {
+                defaults.push((first.span, false));
+                default = Some(self.ident("variant name")?);
+            } else {
+                let init = if self.peek() == TokenKind::Eq {
+                    self.next();
+                    Some(self.expr()?)
+                } else {
+                    None
+                };
+                variants.push(Variant {
+                    name: first,
+                    init,
+                    value: 0,
+                });
+            }
+            self.arm_separator()?;
+        }
+        self.next();
+        for (span, followed) in defaults {
+            if followed {
+                let error = Diagnostic::error(span, "'default' must be the last entry");
+                self.diags.push(error);
+            }
+        }
+        Ok(Enum {
+            name,
+            backing,
+            backing_span,
+            variants,
+            default,
+            fill: None,
+        })
+    }
+
+    /// `struct Name { field: T, field: const T = default }`.
+    fn struct_decl(&mut self) -> Result<Struct, Diagnostic> {
+        self.next();
+        let name = self.ident("struct name")?;
+        self.expect(TokenKind::LBrace, "'{'")?;
+        let mut fields = Vec::new();
+        while self.peek() != TokenKind::RBrace {
+            let name = self.ident("field name")?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let is_const = self.peek() == TokenKind::Const;
+            if is_const {
+                self.next();
+            }
+            let (ty, ty_span) = self.ty()?;
+            let default = if self.peek() == TokenKind::Eq {
+                self.next();
+                Some(self.expr()?)
+            } else {
+                None
+            };
+            fields.push(Field {
+                name,
+                is_const,
+                ty,
+                ty_span,
+                default,
+                fill: None,
+            });
+            self.arm_separator()?;
+        }
+        self.next();
+        Ok(Struct { name, fields })
     }
 
     fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -309,23 +425,41 @@ impl Parser<'_> {
         })
     }
 
+    /// Whether a name and optional field path come next, followed by `=` or `op=`.
     fn at_assignment(&self) -> bool {
-        self.peek() == TokenKind::Ident && {
-            let next = self.tokens[self.pos + 1].kind;
-            next == TokenKind::Eq || compound_op(next).is_some()
+        if self.peek() != TokenKind::Ident {
+            return false;
         }
+        let mut i = self.pos + 1;
+        while self.tokens[i].kind == TokenKind::Dot && self.tokens[i + 1].kind == TokenKind::Ident {
+            i += 2;
+        }
+        let next = self.tokens[i].kind;
+        next == TokenKind::Eq || compound_op(next).is_some()
     }
 
-    /// `name = value` or `name op= value`, without the `;`.
+    /// `target = value` or `target op= value`, without the `;`. The target is a name, then
+    /// optional `.field`s.
     fn assignment(&mut self) -> Result<StmtKind, Diagnostic> {
         if !self.at_assignment() {
             return Err(self.error_here("expected assignment"));
         }
         let name = self.ident("name")?;
+        let mut fields = Vec::new();
+        while self.peek() == TokenKind::Dot {
+            self.next();
+            fields.push(self.ident("field name")?);
+        }
         let t = self.next();
         let op = compound_op(t.kind).map(|op| (op, t.span));
         let value = self.expr()?;
-        Ok(StmtKind::Assign { name, op, value })
+        Ok(StmtKind::Assign {
+            name,
+            fields,
+            path: Vec::new(),
+            op,
+            value,
+        })
     }
 
     fn if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -384,10 +518,9 @@ impl Parser<'_> {
         let scrutinee = self.condition()?;
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut arms = Vec::new();
-        while !matches!(
-            self.peek(),
-            TokenKind::RBrace | TokenKind::Eof | TokenKind::Fn | TokenKind::Run
-        ) {
+        while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
+            && !starts_item(self.peek())
+        {
             match self.stmt_arm() {
                 Ok(arm) => arms.push(arm),
                 Err(e) => {
@@ -435,7 +568,7 @@ impl Parser<'_> {
         })
     }
 
-    /// Consumes the `,` after an arm, which is optional after the last one.
+    /// Consumes the `,` after a match arm or an entry in braces, which is optional after the last one.
     fn arm_separator(&mut self) -> Result<(), Diagnostic> {
         if self.peek() != TokenKind::RBrace {
             self.expect(TokenKind::Comma, "',' or '}'")?;
@@ -448,7 +581,7 @@ impl Parser<'_> {
         let mut depth = 0usize;
         loop {
             match self.peek() {
-                TokenKind::Eof | TokenKind::Fn | TokenKind::Run => return,
+                kind if kind == TokenKind::Eof || starts_item(kind) => return,
                 TokenKind::RBrace if depth == 0 => return,
                 TokenKind::Comma if depth == 0 => {
                     self.next();
@@ -551,6 +684,9 @@ impl Parser<'_> {
             | TokenKind::Char
             | TokenKind::True
             | TokenKind::False => self.primary(),
+            TokenKind::Ident if self.tokens[self.pos + 1].kind == TokenKind::ColonColon => {
+                self.primary()
+            }
             TokenKind::Ident => {
                 let name = self.ident("name")?;
                 Ok(Expr::new(ExprKind::Name(name.name), name.span))
@@ -610,6 +746,7 @@ impl Parser<'_> {
             let kind = ExprKind::Cast {
                 operand: Box::new(e),
                 ty,
+                ty_span,
                 lossy: op.kind == TokenKind::AsBang,
                 op_span: op.span,
             };
@@ -622,7 +759,7 @@ impl Parser<'_> {
         let op = match self.peek() {
             TokenKind::Minus => UnaryOp::Neg,
             TokenKind::Bang => UnaryOp::Not,
-            _ => return self.primary(),
+            _ => return self.postfix(),
         };
         let start = self.next().span.start;
         let operand = self.unary()?;
@@ -633,6 +770,54 @@ impl Parser<'_> {
         let kind = ExprKind::Unary {
             op,
             operand: Box::new(operand),
+        };
+        Ok(Expr::new(kind, span))
+    }
+
+    /// A primary expression and any `.field`s after it, which bind tighter than unary operators.
+    fn postfix(&mut self) -> Result<Expr, Diagnostic> {
+        let mut e = self.primary()?;
+        while self.peek() == TokenKind::Dot {
+            self.next();
+            let name = self.ident("field name")?;
+            let span = Span {
+                start: e.span.start,
+                end: name.span.end,
+            };
+            let kind = ExprKind::Field {
+                base: Box::new(e),
+                name,
+                index: None,
+            };
+            e = Expr::new(kind, span);
+        }
+        Ok(e)
+    }
+
+    /// `Name { field: value, ... }`, after the name at `ty_span`.
+    fn struct_lit(&mut self, ty_span: Span) -> Result<Expr, Diagnostic> {
+        self.next();
+        let mut fields = Vec::new();
+        while self.peek() != TokenKind::RBrace {
+            let name = self.ident("field name")?;
+            self.expect(TokenKind::Colon, "':'")?;
+            let value = self.expr()?;
+            fields.push(FieldInit {
+                name,
+                value,
+                index: None,
+            });
+            self.arm_separator()?;
+        }
+        let end = self.next().span.end;
+        let kind = ExprKind::StructLit {
+            ty: self.type_name(ty_span),
+            ty_span,
+            fields,
+        };
+        let span = Span {
+            start: ty_span.start,
+            end,
         };
         Ok(Expr::new(kind, span))
     }
@@ -661,8 +846,25 @@ impl Parser<'_> {
             }
             TokenKind::Ident => {
                 let name = self.ident("name")?;
-                if self.peek() != TokenKind::LParen {
-                    return Ok(Expr::new(ExprKind::Name(name.name), t.span));
+                match self.peek() {
+                    TokenKind::ColonColon => {
+                        self.next();
+                        let variant = self.ident("variant name")?;
+                        let span = Span {
+                            start: t.span.start,
+                            end: variant.span.end,
+                        };
+                        let kind = ExprKind::Variant {
+                            ty: self.type_name(t.span),
+                            ty_span: t.span,
+                            name: variant,
+                        };
+                        return Ok(Expr::new(kind, span));
+                    }
+                    // Conditions are always in parentheses, so a name before `{` is a literal.
+                    TokenKind::LBrace => return self.struct_lit(t.span),
+                    TokenKind::LParen => {}
+                    _ => return Ok(Expr::new(ExprKind::Name(name.name), t.span)),
                 }
                 let args = self.args()?;
                 let span = Span {

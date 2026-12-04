@@ -3,13 +3,19 @@
 Viz is a low-level, general-purpose language aiming for a middle ground between C, Rust and Zig.
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a native binary.
 
-**Current version: v0.4** (`match`). The long-term priority is runtime speed; for now the
+**Current version: v0.4.1** (enums and structs). The long-term priority is runtime speed; for now the
 priority is a small, precise spec.
 
 ## Example
 
 ```
-const SCALE: f64 = 2.5;
+enum Shape: u8 { Circle, Square, default Circle }
+
+struct Item {
+    shape: Shape,
+    size: f64 = 2.5,
+    count: i64,
+}
 
 run main() -> u8 {
     var total: i64;
@@ -17,15 +23,17 @@ run main() -> u8 {
     while (i < 4) : (i += 1) {
         total += i as i64 * 10;
     }
-    @debug(total);                  // 60
-    @debug(total as! f64 * SCALE);  // 150.0
-    const size: u8 = match (total) {
-        0 => 0,
-        1..=99 => 1,
-        else => 2,
+    @debug(total);                           // 60
+    var item: Item = Item { count: total };
+    item.shape = Shape::Square;
+    @debug(item);                            // Item { shape: Square, size: 2.5, count: 60 }
+    @debug(item.count as! f64 * item.size);  // 150.0
+    const label: u8 = match (item.shape) {
+        Shape::Circle => 0,
+        Shape::Square => 4,
     };
-    @debug(size);                   // 1
-    return total as! u8;            // exit code 60
+    @debug(label);                           // 4
+    return total as! u8;                     // exit code 60
 }
 ```
 
@@ -42,15 +50,20 @@ run main() -> u8 {
   cast that wraps integers, rounds floats, and saturates float to integer.
 - **Control flow:** `if`/`else`, `if` expressions, `while` with an optional step, `break`/`continue`,
   and compound assignment (`+=` and friends).
-- **`match`** on integers, chars and `bool`, as a statement or an expression. Patterns are literals,
-  global consts, ranges (`1..=9`, `10..20`) and alternatives (`1 | 2`). Every match must be exhaustive,
-  and patterns may not overlap.
+- **`match`** on integers, chars, `bool` and enums, as a statement or an expression. Patterns are
+  literals, global consts, enum variants, ranges (`1..=9`, `10..20`) and alternatives (`1 | 2`). Every
+  match must be exhaustive, and patterns may not overlap.
+- **Enums** with an unsigned backing type, explicit or counted values, and an optional `default`.
+  Variants are written qualified (`Color::Red`), compare with `==`/`!=`, and cast to integers.
+- **Structs** with field defaults and `const` fields. Literals name their fields (`Point { x: 1 }`), and
+  omitted fields take their default or zero. Structs copy whole on assignment, as arguments, and as
+  return values.
 - **Static checks:** shadowing is banned, naming rules are enforced, and every path of a non-void
   function must return. Warnings cover unused variables, ignored return values, unreachable code,
   unconditional recursion and lossy constants.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: strings, structs, enums, pointers, arrays, and calling C. See the specs for what's planned.
+Not yet: strings, pointers, arrays, and calling C. See the specs for what's planned.
 
 ## Specs
 
@@ -63,6 +76,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.2.1.md`](v0.2.1.md) | The temporary `@debug` builtin |
 | [`v0.3.md`](v0.3.md) | Casts (`as`, `as!`) and floats |
 | [`v0.4.md`](v0.4.md) | `match` |
+| [`v0.4.1.md`](v0.4.1.md) | Enums and structs |
 
 ## Building
 

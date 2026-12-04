@@ -1,0 +1,50 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 2
+// stdout: 3
+// stdout: 7
+// stdout: 9
+// warning: 46:9
+enum Color: u8 {
+    Red,
+    Green = 5,
+    Blue,
+}
+
+enum Mode: u8 { Read, Write }
+
+const FAVORITE: Color = Color::Blue;
+const MODE: Mode = Mode::Write;
+const SIZE: u8 = Color::Blue as u8 + 1;
+
+fn code(c: Color) -> u8 {
+    return match (c) {
+        Color::Red => 1,
+        Color::Green | FAVORITE => 2,
+    };
+}
+
+fn describe(c: Color) -> void {
+    match (c) {
+        Color::Red => @debug(1 as u8),
+        Color::Green => @debug(2 as u8),
+        Color::Blue => @debug(3 as u8),
+    }
+}
+
+run main() -> u8 {
+    @debug(code(Color::Red));
+    @debug(code(Color::Green));
+    @debug(code(FAVORITE));
+    describe(Color::Blue);
+    @debug(SIZE);
+    const n: u8 = match (MODE) {
+        Mode::Read => 8,
+        Mode::Write => 9,
+        // Every variant is listed, so this arm can never run.
+        else => 0,
+    };
+    @debug(n);
+    return 0;
+}

@@ -20,6 +20,8 @@ pub enum TokenKind {
     Continue,
     Const,
     Var,
+    Enum,
+    Struct,
     True,
     False,
     Void,
@@ -45,6 +47,9 @@ pub enum TokenKind {
     RBrace,
     Comma,
     Colon,
+    /// `::`
+    ColonColon,
+    Dot,
     Semi,
     Arrow,
     /// `=>`

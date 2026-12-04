@@ -131,6 +131,17 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                         (TokenKind::DotDotEq, 3)
                     }
                     (b'.', Some(b'.')) => (TokenKind::DotDot, 2),
+                    // A `.` touching a number is a malformed float (`.5`, `5.`), never a field.
+                    (b'.', _)
+                        if !next.is_some_and(|c| c.is_ascii_digit())
+                            && !tokens.last().is_some_and(|t: &Token| {
+                                matches!(t.kind, TokenKind::Int | TokenKind::Float)
+                                    && t.span.end == i
+                            }) =>
+                    {
+                        (TokenKind::Dot, 1)
+                    }
+                    (b':', Some(b':')) => (TokenKind::ColonColon, 2),
                     (b'!', Some(b'=')) => (TokenKind::BangEq, 2),
                     (b'<', Some(b'=')) => (TokenKind::Le, 2),
                     (b'>', Some(b'=')) => (TokenKind::Ge, 2),
@@ -206,6 +217,8 @@ fn keyword(s: &str) -> TokenKind {
         "continue" => TokenKind::Continue,
         "const" => TokenKind::Const,
         "var" => TokenKind::Var,
+        "enum" => TokenKind::Enum,
+        "struct" => TokenKind::Struct,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "void" => TokenKind::Void,

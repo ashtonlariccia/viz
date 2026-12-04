@@ -1,0 +1,22 @@
+// expect: 0
+// stdout: 2
+// stdout: 1
+// stdout: 3
+// stdout: Triple { a: 1, b: 2, c: 3 }
+// A literal evaluates its fields in the order written, not the declared order.
+struct Triple {
+    a: u8,
+    b: u8,
+    c: u8,
+}
+
+fn note(n: u8) -> u8 {
+    @debug(n);
+    return n;
+}
+
+run main() -> u8 {
+    const t: Triple = Triple { b: note(2), a: note(1), c: note(3) };
+    @debug(t);
+    return 0;
+}

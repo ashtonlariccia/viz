@@ -3,6 +3,32 @@ use crate::ast::{Type, UnaryOp, Value};
 pub struct Program {
     pub funcs: Vec<Func>,
     pub run: String,
+    /// Indexed by `Type::Enum`.
+    pub enums: Vec<Enum>,
+    /// Indexed by `Type::Struct`.
+    pub structs: Vec<Struct>,
+    /// Every struct index, each after the structs it contains by value.
+    pub struct_order: Vec<usize>,
+}
+
+pub struct Enum {
+    pub name: String,
+    pub backing: Type,
+    /// Each variant's name and value.
+    pub variants: Vec<(String, i128)>,
+}
+
+pub struct Struct {
+    pub name: String,
+    /// Each field's name and type, in declared order.
+    pub fields: Vec<(String, Type)>,
+}
+
+/// A temporary, or a field inside it through nested structs: `fields` holds the field index at
+/// each level. Loads and stores go through places, so a place can later start at a pointer.
+pub struct Place {
+    pub root: Temp,
+    pub fields: Vec<usize>,
 }
 
 pub struct Func {
@@ -32,8 +58,21 @@ pub enum Inst {
         dst: Temp,
         value: Value,
     },
+    /// Copies the whole value, structs included.
     Copy {
         dst: Temp,
+        src: Temp,
+    },
+    /// Sets every byte of a struct temporary to zero, padding included.
+    Zero {
+        dst: Temp,
+    },
+    Load {
+        dst: Temp,
+        src: Place,
+    },
+    Store {
+        dst: Place,
         src: Temp,
     },
     Unary {

@@ -1,14 +1,43 @@
 // expect: 0
-// stdout: 44 200 255 inf nan 2147483647 0 1 -1 0.1 inf inf 5000000001 4000000000 16777216.0 0.0 0.3 0.03333333333333333 16777216.0 2147483647 0.10000000149011612 -0.1 16777216.0 0.0 0.3 0.03333333333333333 16777216.0 2147483647 0.10000000149011612 -0.1
-// warning: 16:31
-// warning: 18:28
-// warning: 19:28
-// warning: 20:26
-// warning: 21:33
-// warning: 22:31
-// warning: 26:36
-// warning: 27:31
-// warning: 51:26
+// stdout: 44
+// stdout: 200
+// stdout: 255
+// stdout: inf
+// stdout: nan
+// stdout: 2147483647
+// stdout: 0
+// stdout: 1
+// stdout: -1
+// stdout: 0.1
+// stdout: inf
+// stdout: inf
+// stdout: 5000000001
+// stdout: 4000000000
+// stdout: 16777216.0
+// stdout: 0.0
+// stdout: 0.3
+// stdout: 0.03333333333333333
+// stdout: 16777216.0
+// stdout: 2147483647
+// stdout: 0.10000000149011612
+// stdout: -0.1
+// stdout: 16777216.0
+// stdout: 0.0
+// stdout: 0.3
+// stdout: 0.03333333333333333
+// stdout: 16777216.0
+// stdout: 2147483647
+// stdout: 0.10000000149011612
+// stdout: -0.1
+// warning: 45:31
+// warning: 47:28
+// warning: 48:28
+// warning: 49:26
+// warning: 50:33
+// warning: 51:31
+// warning: 55:36
+// warning: 56:31
+// warning: 80:26
 const WIDE: i64 = LIMIT as i64 * 1000;
 const LIMIT: u32 = 4000000;
 

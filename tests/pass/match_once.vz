@@ -1,5 +1,6 @@
 // expect: 7
-// stdout: 7 7
+// stdout: 7
+// stdout: 7
 // The scrutinee is evaluated once, before any pattern is checked.
 run main() -> u8 {
     var hit: u8;

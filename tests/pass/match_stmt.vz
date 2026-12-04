@@ -1,6 +1,12 @@
 // expect: 0
-// stdout: 10 15 15 3 1 2 0
-// warning: 9:11
+// stdout: 10
+// stdout: 15
+// stdout: 15
+// stdout: 3
+// stdout: 1
+// stdout: 2
+// stdout: 0
+// warning: 15:11
 const MAX_RETRIES: u8 = 3;
 const LOW: i32 = -10;
 const HIGH: i32 = 10;

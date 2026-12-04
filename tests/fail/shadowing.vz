@@ -1,9 +1,10 @@
-// error: 9:10
-// error: 13:13
-// error: 15:11
-// error: 20:9
-// error: 24:4
-// error: 28:4
+// error: 10:10
+// error: 14:13
+// error: 16:11
+// error: 21:9
+// error: 25:4
+// error: 25:4
+// error: 29:4
 const LIMIT: u8 = 1;
 
 fn total(total: u8) -> u8 {

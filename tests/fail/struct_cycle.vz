@@ -1,0 +1,29 @@
+// error: 4:8
+// error: 8:8
+// error: 21:19
+struct Node {
+    next: Node,
+}
+
+struct Left {
+    right: Right,
+}
+
+struct Right {
+    value: u8,
+    left: Left,
+}
+
+struct Outer {
+    left: Left,
+}
+
+const LIMIT: u8 = Loop {}.value;
+
+struct Loop {
+    value: u8 = LIMIT,
+}
+
+run main() -> u8 {
+    return 0;
+}

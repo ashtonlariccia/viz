@@ -1,0 +1,42 @@
+// expect: 0
+// stdout: 1
+// stdout: 5
+// stdout: 1
+// stdout: 9
+// stdout: 1
+// stdout: 7
+// stdout: 1
+// Assignment, arguments and return values copy the whole struct.
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn bump(p: Point) -> Point {
+    var q: Point = p;
+    q.x = 9;
+    return q;
+}
+
+fn keep() -> Point {
+    var p: Point = Point { x: 1, y: 1 };
+    const result: Point = p;
+    p.x = 7;
+    @debug(p.x);
+    return result;
+}
+
+run main() -> u8 {
+    var a: Point = Point { x: 1, y: 2 };
+    var b: Point = a;
+    b.x = 5;
+    @debug(a.x);
+    @debug(b.x);
+    const c: Point = bump(a);
+    @debug(a.x);
+    @debug(c.x);
+    b = a;
+    @debug(b.x);
+    @debug(keep().x);
+    return 0;
+}

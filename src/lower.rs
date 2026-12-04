@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{self, Arm, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value};
-use crate::ir::{self, Block, BlockId, Func, Inst, Program, Temp, Term};
+use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Temp, Term};
 
 pub fn lower(program: &ast::Program) -> Program {
     let run = program
@@ -9,14 +9,47 @@ pub fn lower(program: &ast::Program) -> Program {
         .iter()
         .find(|f| f.is_run)
         .expect("sema requires a run function");
+    let enums = program
+        .enums
+        .iter()
+        .map(|e| ir::Enum {
+            name: e.name.name.clone(),
+            backing: e.backing,
+            variants: e
+                .variants
+                .iter()
+                .map(|v| (v.name.name.clone(), v.value))
+                .collect(),
+        })
+        .collect();
+    let structs = program
+        .structs
+        .iter()
+        .map(|s| ir::Struct {
+            name: s.name.name.clone(),
+            fields: s
+                .fields
+                .iter()
+                .map(|f| (f.name.name.clone(), f.ty))
+                .collect(),
+        })
+        .collect();
     Program {
-        funcs: program.funcs.iter().map(lower_func).collect(),
+        funcs: program
+            .funcs
+            .iter()
+            .map(|f| lower_func(program, f))
+            .collect(),
         run: run.name.name.clone(),
+        enums,
+        structs,
+        struct_order: program.struct_order.clone(),
     }
 }
 
-fn lower_func(f: &ast::Func) -> Func {
+fn lower_func(program: &ast::Program, f: &ast::Func) -> Func {
     let mut b = Builder {
+        program,
         temps: Vec::new(),
         blocks: vec![(Vec::new(), None)],
         current: Some(0),
@@ -49,6 +82,7 @@ fn lower_func(f: &ast::Func) -> Func {
 }
 
 struct Builder<'a> {
+    program: &'a ast::Program,
     temps: Vec<Type>,
     blocks: Vec<(Vec<Inst>, Option<Term>)>,
     /// The block being filled, or `None` after a terminator, where code is unreachable.
@@ -115,21 +149,51 @@ impl<'a> Builder<'a> {
             StmtKind::Local { name, ty, init, .. } => {
                 let src = match init {
                     Some(e) => self.expr(e),
-                    None if ty.is_float() => self.constant(*ty, Value::Float(0.0)),
-                    None => self.constant(*ty, Value::Int(0)),
+                    None => {
+                        let p = self.program;
+                        let value = ast::fill(*ty, &p.enums, &p.structs)
+                            .expect("sema requires an initializer when there is no fill");
+                        self.constant(*ty, value)
+                    }
                 };
                 let dst = self.temp(*ty);
                 self.push(Inst::Copy { dst, src });
                 self.locals.insert(&name.name, dst);
             }
-            StmtKind::Assign { name, op, value } => {
-                let dst = self.locals[name.name.as_str()];
+            StmtKind::Assign {
+                name,
+                path,
+                op,
+                value,
+                ..
+            } => {
+                let local = self.locals[name.name.as_str()];
                 let src = self.expr(value);
+                if path.is_empty() {
+                    let src = match op {
+                        Some((op, _)) => self.binary(*op, self.temps[local.0], local, src),
+                        None => src,
+                    };
+                    self.push(Inst::Copy { dst: local, src });
+                    return;
+                }
+                let place = || Place {
+                    root: local,
+                    fields: path.clone(),
+                };
                 let src = match op {
-                    Some((op, _)) => self.binary(*op, self.temps[dst.0], dst, src),
+                    Some((op, _)) => {
+                        let ty = self.temps[src.0];
+                        let old = self.temp(ty);
+                        self.push(Inst::Load {
+                            dst: old,
+                            src: place(),
+                        });
+                        self.binary(*op, ty, old, src)
+                    }
                     None => src,
                 };
-                self.push(Inst::Copy { dst, src });
+                self.push(Inst::Store { dst: place(), src });
             }
             StmtKind::Return(value) => {
                 let t = value.as_ref().map(|e| self.expr(e));
@@ -271,10 +335,68 @@ impl<'a> Builder<'a> {
 
     fn expr(&mut self, e: &Expr) -> Temp {
         let ty = e.ty.expect("sema types every expression");
-        if let Some(value) = e.value {
-            return self.constant(ty, value);
+        if let Some(value) = &e.value {
+            return self.constant(ty, value.clone());
         }
         match &e.kind {
+            ExprKind::Variant { .. } => unreachable!("variants are constant"),
+            ExprKind::StructLit { fields, .. } => {
+                let Type::Struct(i) = ty else {
+                    unreachable!("sema types a literal as its struct")
+                };
+                let dst = self.temp(ty);
+                self.push(Inst::Zero { dst });
+                let decl = &self.program.structs[i];
+                for (k, field) in decl.fields.iter().enumerate() {
+                    if fields.iter().any(|f| f.index == Some(k)) {
+                        continue;
+                    }
+                    let fill = field
+                        .fill
+                        .clone()
+                        .expect("sema requires fields without a fill");
+                    let src = self.constant(field.ty, fill);
+                    self.push(Inst::Store {
+                        dst: Place {
+                            root: dst,
+                            fields: vec![k],
+                        },
+                        src,
+                    });
+                }
+                // In the order written, which is the evaluation order.
+                for f in fields {
+                    let src = self.expr(&f.value);
+                    self.push(Inst::Store {
+                        dst: Place {
+                            root: dst,
+                            fields: vec![f.index.expect("sema sets every field index")],
+                        },
+                        src,
+                    });
+                }
+                dst
+            }
+            ExprKind::Field { .. } => {
+                // `a.b.c` loads once from `a`, through the whole path.
+                let mut path = Vec::new();
+                let mut base = e;
+                while let ExprKind::Field {
+                    base: inner, index, ..
+                } = &base.kind
+                {
+                    path.push(index.expect("sema sets every field index"));
+                    base = inner;
+                }
+                path.reverse();
+                let root = self.expr(base);
+                let dst = self.temp(ty);
+                self.push(Inst::Load {
+                    dst,
+                    src: Place { root, fields: path },
+                });
+                dst
+            }
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Char(_) | ExprKind::Bool(_) => {
                 unreachable!("literals are constant")
             }

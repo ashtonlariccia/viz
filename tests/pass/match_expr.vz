@@ -1,6 +1,10 @@
 // expect: 0
-// stdout: 2 0 -1 7 20
-// warning: 13:11
+// stdout: 2
+// stdout: 0
+// stdout: -1
+// stdout: 7
+// stdout: 20
+// warning: 17:11
 const LIMIT: i64 = 100;
 const PICK: u8 = match (LIMIT) { 0..LIMIT => 1, LIMIT => 2, else => 3 };
 const SAFE: i32 = match (ZERO) { 0 => 7, else => 10 / ZERO };

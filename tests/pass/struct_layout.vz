@@ -1,0 +1,46 @@
+// expect: 0
+// stdout: Mixed { a: 255, b: 18446744073709551615, c: -2, d: 65535, e: true, f: -0.5, g: Nine }
+// stdout: 255
+// stdout: 18446744073709551615
+// stdout: -2
+// stdout: 65535
+// stdout: true
+// stdout: -0.5
+// stdout: 9
+// Mixed field sizes, with padding between them, keep every value.
+enum Small: u8 { Zero, Nine = 9, default Zero }
+
+struct Mixed {
+    a: u8,
+    b: u64,
+    c: i8,
+    d: u16,
+    e: bool,
+    f: f32,
+    g: Small,
+}
+
+fn pass(m: Mixed) -> Mixed {
+    return m;
+}
+
+run main() -> u8 {
+    var m: Mixed;
+    m.a = 255;
+    m.b = 18446744073709551615;
+    m.c = -2;
+    m.d = 65535;
+    m.e = true;
+    m.f = -0.5;
+    m.g = Small::Nine;
+    const back: Mixed = pass(m);
+    @debug(back);
+    @debug(back.a);
+    @debug(back.b);
+    @debug(back.c);
+    @debug(back.d);
+    @debug(back.e);
+    @debug(back.f);
+    @debug(back.g as u8);
+    return 0;
+}
