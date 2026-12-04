@@ -14,6 +14,8 @@ the full pipeline end to end.
   as the code.
 - Implement only what v0, v0.2, v0.2.1 and v0.3 specify. Deferred features (see "Deferred and open items" in `v0.md`)
   get no code, stubs, or keywords. No speculative generality.
+- `README.md` describes the current language. Whenever a version lands, update its current version,
+  feature list, specs table and example in the same change.
 
 ## Working agreement
 
