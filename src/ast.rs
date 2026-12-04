@@ -79,8 +79,8 @@ pub struct Expr {
     pub span: Span,
     /// Set by sema.
     pub ty: Option<Type>,
-    /// Set by sema when the expression is a compile-time constant. Bools are 0 or 1.
-    pub value: Option<i128>,
+    /// Set by sema when the expression is a compile-time constant.
+    pub value: Option<Value>,
 }
 
 impl Expr {
@@ -94,8 +94,26 @@ impl Expr {
     }
 }
 
+/// A compile-time value. Bools are `Int` 0 or 1. An `f32` is stored exactly as an `f64`.
+#[derive(Clone, Copy)]
+pub enum Value {
+    Int(i128),
+    Float(f64),
+}
+
+impl Value {
+    pub fn int(self) -> i128 {
+        match self {
+            Value::Int(v) => v,
+            Value::Float(_) => unreachable!("not an integer value"),
+        }
+    }
+}
+
 pub enum ExprKind {
     Int(u64),
+    /// The literal's text, parsed by sema once the type is known.
+    Float(String),
     Char(u8),
     Bool(bool),
     Name(String),
@@ -122,6 +140,13 @@ pub enum ExprKind {
         cond: Box<Expr>,
         then: Box<Expr>,
         els: Box<Expr>,
+    },
+    /// `operand as ty`, or `operand as! ty` if `lossy`.
+    Cast {
+        operand: Box<Expr>,
+        ty: Type,
+        lossy: bool,
+        op_span: Span,
     },
 }
 
@@ -195,12 +220,15 @@ pub enum Type {
     U32,
     U64,
     Usize,
+    F32,
+    F64,
     Bool,
     Void,
 }
 
 impl Type {
-    /// Smallest and largest value of an integer type, or `None` for `bool` and `void`.
+    /// Smallest and largest value of an integer type, or `None` for other types. `usize` gets
+    /// its widest (64-bit) range.
     pub fn range(self) -> Option<(i128, i128)> {
         Some(match self {
             Type::I8 => (i8::MIN.into(), i8::MAX.into()),
@@ -210,14 +238,21 @@ impl Type {
             Type::U8 => (0, u8::MAX.into()),
             Type::U16 => (0, u16::MAX.into()),
             Type::U32 => (0, u32::MAX.into()),
-            // The target is x86_64, so usize is 64-bit.
             Type::U64 | Type::Usize => (0, u64::MAX.into()),
-            Type::Bool | Type::Void => return None,
+            Type::F32 | Type::F64 | Type::Bool | Type::Void => return None,
         })
     }
 
     pub fn is_signed(self) -> bool {
         matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+    }
+
+    pub fn is_integer(self) -> bool {
+        self.range().is_some()
+    }
+
+    pub fn is_float(self) -> bool {
+        matches!(self, Type::F32 | Type::F64)
     }
 }
 
@@ -233,6 +268,8 @@ impl fmt::Display for Type {
             Type::U32 => "u32",
             Type::U64 => "u64",
             Type::Usize => "usize",
+            Type::F32 => "f32",
+            Type::F64 => "f64",
             Type::Bool => "bool",
             Type::Void => "void",
         })

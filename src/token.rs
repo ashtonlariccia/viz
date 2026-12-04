@@ -6,6 +6,7 @@ pub enum TokenKind {
     /// `@` immediately followed by an identifier.
     Builtin,
     Int,
+    Float,
     Char,
 
     Fn,
@@ -21,6 +22,9 @@ pub enum TokenKind {
     True,
     False,
     Void,
+    As,
+    /// `as!`, with no space before the `!`.
+    AsBang,
     I8,
     I16,
     I32,
@@ -30,6 +34,8 @@ pub enum TokenKind {
     U32,
     U64,
     Usize,
+    F32,
+    F64,
     Bool,
 
     LParen,

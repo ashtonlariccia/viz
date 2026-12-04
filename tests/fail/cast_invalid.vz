@@ -1,0 +1,34 @@
+// error: 34:41
+// error: 15:29
+// error: 18:14
+// error: 19:14
+// error: 20:14
+// error: 21:14
+// error: 22:12
+// error: 23:12
+// error: 24:14
+// error: 25:12
+// error: 26:12
+// error: 27:12
+// error: 28:20
+// error: 29:33
+const S: usize = 4294967295 + 1;
+
+fn invalid(x: i32, b: bool, f: f64, u: u8, a: i32) -> void {
+    @debug(x as bool);
+    @debug(b as f64);
+    @debug(f as! bool);
+    @debug(x as void);
+    @debug(1.5 as i32);
+    @debug(-u as i64);
+    @debug(a + x as i64);
+    @debug(300 as u8);
+    @debug(-1 as u8);
+    @debug(5000000000 as usize);
+    var s: usize = 4294967296;
+    const t: usize = 4000000000 + 1000000000;
+    @debug(s + t);
+}
+
+run main() -> u8 { return 0; }
+const T: usize = (4294967295 as! usize) + 1;

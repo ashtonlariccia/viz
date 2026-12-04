@@ -229,6 +229,8 @@ impl Parser<'_> {
             TokenKind::U32 => Type::U32,
             TokenKind::U64 => Type::U64,
             TokenKind::Usize => Type::Usize,
+            TokenKind::F32 => Type::F32,
+            TokenKind::F64 => Type::F64,
             TokenKind::Bool => Type::Bool,
             TokenKind::Void => Type::Void,
             _ => return Err(Diagnostic::error(t.span, "expected type")),
@@ -377,9 +379,9 @@ impl Parser<'_> {
         self.binary(1)
     }
 
-    /// Precedence climbing over the binary levels; `unary` handles the tightest one.
+    /// Precedence climbing over the binary levels; `cast` handles the tighter ones.
     fn binary(&mut self, min_prec: u8) -> Result<Expr, Diagnostic> {
-        let mut lhs = self.unary()?;
+        let mut lhs = self.cast()?;
         while let Some((op, prec)) = binop(self.peek())
             && prec >= min_prec
         {
@@ -401,6 +403,27 @@ impl Parser<'_> {
             }
         }
         Ok(lhs)
+    }
+
+    /// `as` and `as!` bind tighter than every binary operator and looser than unary ones.
+    fn cast(&mut self) -> Result<Expr, Diagnostic> {
+        let mut e = self.unary()?;
+        while matches!(self.peek(), TokenKind::As | TokenKind::AsBang) {
+            let op = self.next();
+            let (ty, ty_span) = self.ty()?;
+            let span = Span {
+                start: e.span.start,
+                end: ty_span.end,
+            };
+            let kind = ExprKind::Cast {
+                operand: Box::new(e),
+                ty,
+                lossy: op.kind == TokenKind::AsBang,
+                op_span: op.span,
+            };
+            e = Expr::new(kind, span);
+        }
+        Ok(e)
     }
 
     fn unary(&mut self) -> Result<Expr, Diagnostic> {
@@ -431,6 +454,10 @@ impl Parser<'_> {
                     .parse()
                     .map_err(|_| Diagnostic::error(t.span, "integer literal too large"))?;
                 ExprKind::Int(value)
+            }
+            TokenKind::Float => {
+                self.next();
+                ExprKind::Float(self.src[t.span.start..t.span.end].to_string())
             }
             TokenKind::Char => {
                 self.next();

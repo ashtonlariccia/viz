@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::ast::{self, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type};
+use crate::ast::{self, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value};
 use crate::ir::{self, Block, BlockId, Func, Inst, Program, Temp, Term};
 
 pub fn lower(program: &ast::Program) -> Program {
@@ -115,7 +115,8 @@ impl<'a> Builder<'a> {
             StmtKind::Local { name, ty, init, .. } => {
                 let src = match init {
                     Some(e) => self.expr(e),
-                    None => self.constant(*ty, 0),
+                    None if ty.is_float() => self.constant(*ty, Value::Float(0.0)),
+                    None => self.constant(*ty, Value::Int(0)),
                 };
                 let dst = self.temp(*ty);
                 self.push(Inst::Copy { dst, src });
@@ -225,7 +226,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn constant(&mut self, ty: Type, value: i128) -> Temp {
+    fn constant(&mut self, ty: Type, value: Value) -> Temp {
         let dst = self.temp(ty);
         self.push(Inst::Const { dst, value });
         dst
@@ -262,7 +263,7 @@ impl<'a> Builder<'a> {
             return self.constant(ty, value);
         }
         match &e.kind {
-            ExprKind::Int(_) | ExprKind::Char(_) | ExprKind::Bool(_) => {
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Char(_) | ExprKind::Bool(_) => {
                 unreachable!("literals are constant")
             }
             ExprKind::Name(name) => self.locals[name.as_str()],
@@ -324,6 +325,15 @@ impl<'a> Builder<'a> {
                 self.switch_to(end);
                 result
             }
+            ExprKind::Cast { operand, .. } => {
+                let src = self.expr(operand);
+                if operand.ty == Some(ty) {
+                    return src;
+                }
+                let dst = self.temp(ty);
+                self.push(Inst::Cast { dst, src });
+                dst
+            }
             ExprKind::Binary { op, lhs, rhs, .. } => {
                 let l = self.expr(lhs);
                 let r = self.expr(rhs);
@@ -332,10 +342,10 @@ impl<'a> Builder<'a> {
         }
     }
 
-    /// `ty` is the result type. Division and `%` trap on a zero divisor.
+    /// `ty` is the result type. Integer division and `%` trap on a zero divisor.
     fn binary(&mut self, op: BinOp, ty: Type, l: Temp, r: Temp) -> Temp {
-        if matches!(op, BinOp::Div | BinOp::Rem) {
-            let zero = self.constant(ty, 0);
+        if matches!(op, BinOp::Div | BinOp::Rem) && ty.is_integer() {
+            let zero = self.constant(ty, Value::Int(0));
             let is_zero = self.temp(Type::Bool);
             self.push(Inst::Binary {
                 op: ir::BinOp::Eq,

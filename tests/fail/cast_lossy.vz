@@ -1,0 +1,46 @@
+// error: 23:14
+// error: 24:14
+// error: 25:14
+// error: 26:14
+// error: 27:14
+// error: 28:14
+// error: 29:14
+// error: 30:14
+// error: 31:14
+// error: 32:14
+// error: 33:14
+// error: 34:14
+// error: 35:16
+// error: 36:14
+// error: 37:14
+// error: 38:14
+// error: 39:14
+// error: 40:14
+// error: 41:14
+// error: 42:14
+// error: 43:14
+fn rows(x: i8, y: i32, u: u16, w: u64, s: usize, big: u32, f: f64, g: f32, i: i64) -> void {
+    @debug(x as u8);
+    @debug(x as u64);
+    @debug(u as u8);
+    @debug(y as i16);
+    @debug(u as i16);
+    @debug(y as u32);
+    @debug(w as i64);
+    @debug(w as usize);
+    @debug(y as usize);
+    @debug(s as u32);
+    @debug(s as i64);
+    @debug(s as i8);
+    @debug(big as f32);
+    @debug(y as f32);
+    @debug(i as f64);
+    @debug(w as f64);
+    @debug(s as f64);
+    @debug(f as f32);
+    @debug(f as i64);
+    @debug(g as u8);
+    @debug(g as usize);
+}
+
+run main() -> u8 { return 0; }

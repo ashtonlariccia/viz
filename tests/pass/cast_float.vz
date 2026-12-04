@@ -1,0 +1,54 @@
+// expect: 0
+// stdout: 0.10000000149011612 0.1 inf -inf -32768.0 65535.0 255.0 -32768.0 65535.0 16777217.0 4294967295.0 -2147483520.0 16777216.0 9007199254740992.0 1.8446744073709552e+19 1.8446744e+19 1.8446744073709552e+19 1.0 2147483647 -2147483648 0 0 255 0 0 1 -1 32767 -32768 18446744073709551615 9223372036854775807 -9223372036854775808 9223372036854774784 9223372036854775808 18446744073709551615 2147483647 -2147483648 3000000000 0
+run main() -> u8 {
+    var zero: f64;
+    to_float(0.1, 0.1, -32768, 65535, 16777217, 9007199254740993, 18446744073709551615);
+    to_int(1e20, zero / zero, -0.9, 1.9, 9223372036854775808.0, 3e9, 2147483648.0);
+    return 0;
+}
+
+fn to_float(f: f32, d: f64, i: i16, u: u16, w: i32, l: i64, ul: u64) -> void {
+    @debug(f as f64);
+    @debug(d as! f32);
+    @debug((d * 1e300 * 1e10) as! f32);
+    @debug((d * -1e300 * 1e10) as! f32);
+    @debug(i as f32);
+    @debug(u as f32);
+    @debug(u as! u8 as f32);
+    @debug(i as f64);
+    @debug(u as f64);
+    @debug(w as f64);
+    @debug((u as u32 * 65537) as f64);
+    @debug((w * 128) as f64);
+    @debug(w as! f32);
+    @debug(l as! f64);
+    @debug(ul as! f64);
+    @debug(ul as! f32);
+    @debug(ul as! usize as! f64);
+    @debug(i as! i8 as f32 + 1.0);
+}
+
+// Float to integer truncates toward zero and saturates; NaN becomes 0.
+fn to_int(big: f64, nan: f64, small: f64, frac: f64, two63: f64, f: f32, two31: f32) -> void {
+    @debug(big as! i32);
+    @debug(-big as! i32);
+    @debug(nan as! i32);
+    @debug(nan as! u64);
+    @debug(big as! u8);
+    @debug(-big as! u8);
+    @debug(small as! u8);
+    @debug(frac as! i32);
+    @debug(-frac as! i64);
+    @debug((big * big * big * big) as! i16);
+    @debug((-big * big * big * big) as! i16);
+    @debug(big as! usize);
+    @debug(two63 as! i64);
+    @debug(-two63 as! i64);
+    @debug((two63 - 1024.0) as! i64);
+    @debug(two63 as! u64);
+    @debug((two63 * 2.0) as! u64);
+    @debug(two31 as! i32);
+    @debug(-two31 as! i32);
+    @debug(f as! u32);
+    @debug(-f as! u32);
+}

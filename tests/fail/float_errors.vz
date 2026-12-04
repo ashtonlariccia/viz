@@ -1,0 +1,36 @@
+// error: 17:14
+// error: 19:7
+// error: 20:14
+// error: 21:14
+// error: 22:18
+// error: 23:12
+// error: 24:18
+// error: 25:19
+// error: 26:18
+// error: 27:18
+// error: 28:24
+// error: 29:24
+// error: 30:12
+// error: 31:9
+// error: 32:18
+fn errors(f: f32, g: f32, d: f64, i: i32) -> void {
+    @debug(f % g);
+    var x: f64 = 1.0;
+    x %= 1.0;
+    @debug(f + d);
+    @debug(d + i);
+    var n: i32 = 1.5;
+    @debug(1.5);
+    var a: f32 = 16777217;
+    var b: f32 = -16777217;
+    var c: f32 = 1e39;
+    var e: f64 = 1e400;
+    const z: f64 = 1.0 / 0.0;
+    const q: f64 = 0.0 / 0.0;
+    @debug(!d);
+    if (d) { }
+    var h: f64 = 'A';
+    @debug(x); @debug(n); @debug(a); @debug(b); @debug(c); @debug(e); @debug(z); @debug(q); @debug(h);
+}
+
+run main() -> u8 { return 0; }

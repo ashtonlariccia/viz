@@ -46,7 +46,13 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                 while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
                     i += 1;
                 }
-                keyword(&src[start..i])
+                let kind = keyword(&src[start..i]);
+                if kind == TokenKind::As && bytes.get(i) == Some(&b'!') {
+                    i += 1;
+                    TokenKind::AsBang
+                } else {
+                    kind
+                }
             }
             b'@' if next.is_some_and(|c| c.is_ascii_alphabetic() || c == b'_') => {
                 i += 1;
@@ -56,10 +62,28 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                 TokenKind::Builtin
             }
             b'0'..=b'9' => {
-                while i < bytes.len() && bytes[i].is_ascii_digit() {
-                    i += 1;
+                i = digits(bytes, i);
+                let mut kind = TokenKind::Int;
+                // A `.` counts only with a digit after it, which keeps `0..x` free for ranges.
+                if bytes.get(i) == Some(&b'.') && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+                    i = digits(bytes, i + 1);
+                    kind = TokenKind::Float;
                 }
-                TokenKind::Int
+                if matches!(bytes.get(i), Some(b'e' | b'E')) {
+                    let mut j = i + 1;
+                    if matches!(bytes.get(j), Some(b'+' | b'-')) {
+                        j += 1;
+                    }
+                    if !bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                        let span = Span { start, end: j };
+                        errors.push(Diagnostic::error(span, "missing digits in float exponent"));
+                        i = j;
+                        continue;
+                    }
+                    i = digits(bytes, j);
+                    kind = TokenKind::Float;
+                }
+                kind
             }
             b'\'' => {
                 i += 1;
@@ -155,6 +179,14 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
     tokens
 }
 
+/// Returns the index just past the run of digits starting at `i`.
+fn digits(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
 fn keyword(s: &str) -> TokenKind {
     match s {
         "fn" => TokenKind::Fn,
@@ -170,6 +202,7 @@ fn keyword(s: &str) -> TokenKind {
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "void" => TokenKind::Void,
+        "as" => TokenKind::As,
         "i8" => TokenKind::I8,
         "i16" => TokenKind::I16,
         "i32" => TokenKind::I32,
@@ -179,6 +212,8 @@ fn keyword(s: &str) -> TokenKind {
         "u32" => TokenKind::U32,
         "u64" => TokenKind::U64,
         "usize" => TokenKind::Usize,
+        "f32" => TokenKind::F32,
+        "f64" => TokenKind::F64,
         "bool" => TokenKind::Bool,
         _ => TokenKind::Ident,
     }

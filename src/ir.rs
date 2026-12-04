@@ -1,4 +1,4 @@
-use crate::ast::{Type, UnaryOp};
+use crate::ast::{Type, UnaryOp, Value};
 
 pub struct Program {
     pub funcs: Vec<Func>,
@@ -30,7 +30,7 @@ pub struct Block {
 pub enum Inst {
     Const {
         dst: Temp,
-        value: i128,
+        value: Value,
     },
     Copy {
         dst: Temp,
@@ -41,12 +41,18 @@ pub enum Inst {
         dst: Temp,
         src: Temp,
     },
-    /// Operands have the same type. Arithmetic wraps; division never sees a zero divisor.
+    /// Operands have the same type. Arithmetic wraps; division never sees a zero divisor. Float
+    /// operations follow IEEE 754.
     Binary {
         op: BinOp,
         dst: Temp,
         lhs: Temp,
         rhs: Temp,
+    },
+    /// Converts `src` to the type of `dst`. Integer targets wrap; float to integer saturates.
+    Cast {
+        dst: Temp,
+        src: Temp,
     },
     Call {
         dst: Option<Temp>,

@@ -13,7 +13,7 @@ run main() -> u8 {
     const u16_max: u16 = 65535;
     const u32_max: u32 = 4294967295;
     const u64_max: u64 = 18446744073709551615;
-    const usize_max: usize = 18446744073709551615;
+    const usize_max: usize = 18446744073709551615 as! usize;
     var u8_min: u8;
     var u16_min: u16;
     var u32_min: u32;

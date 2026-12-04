@@ -6,13 +6,13 @@ the full pipeline end to end.
 
 ## Source of truth
 
-- `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, and `v0.2.1.md` adds the
-  temporary `@debug` builtin on top of that. They win over this file,
+- `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, `v0.2.1.md` adds the
+  temporary `@debug` builtin on top of that, and `v0.3.md` adds casts and floats. They win over this file,
   over comments, and over your own ideas.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
   Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
   as the code.
-- Implement only what v0, v0.2 and v0.2.1 specify. Deferred features (see "Deferred and open items" in `v0.md`)
+- Implement only what v0, v0.2, v0.2.1 and v0.3 specify. Deferred features (see "Deferred and open items" in `v0.md`)
   get no code, stubs, or keywords. No speculative generality.
 
 ## Working agreement
@@ -91,8 +91,10 @@ C silently breaks several v0 rules. The generated code must work around each one
   or libc symbol.
 - **Entry point:** emit `int main(void) { return (int)vz_<run-name>(); }`.
 - **Global consts** are folded at compile time; emit literals (or `static const`).
-- Invoke `cc -std=c11 -O2` from PATH on `<name>.vz.c` in the current directory, and keep it. These are internal flags;
-  `vzc` itself takes none in v0.
+- Invoke `cc -std=c11 -O2 -ffp-contract=off` from PATH on `<name>.vz.c` in the current directory, and keep it.
+  These are internal flags; `vzc` itself takes none in v0. Never use `-ffast-math`. When targeting 32-bit x86,
+  `-msse2 -mfpmath=sse` are also required, so float math doesn't run at 80-bit x87 precision.
+  Tests only run on x86_64, so vzc doesn't pass them yet.
 
 ## Diagnostics
 

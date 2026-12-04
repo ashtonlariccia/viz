@@ -1,0 +1,6 @@
+// error: 3:16
+fn checked(x: i32) -> u8 {
+    return x as? u8;
+}
+
+run main() -> u8 { return 0; }

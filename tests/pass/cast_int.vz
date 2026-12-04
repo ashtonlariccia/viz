@@ -1,0 +1,66 @@
+// expect: 0
+// stdout: 200 200 200 200 200 -100 200 200 4000000000 true true true 1 0 1 4294967295 255 65535 4294967295 18446744073709551615 -1 -1 -1 true 18446744073709551615 4294967295 -1 4294967295 -1 18446744073709551615 -128 -32768 -2147483648 -9223372036854775808 0 0 0 0 4294967295 -1 4294967295 18446744073709551615 -1 65535 44
+run main() -> u8 {
+    widen(200, -100, 4000000000);
+    @debug(true as u8);
+    @debug(false as i64);
+    @debug(true as usize);
+    narrow(-1, 4294967295);
+    wrap(4294967296);
+    return 0;
+}
+
+// Every row that `as` allows.
+fn widen(small: u8, neg: i8, big: u32) -> void {
+    @debug(small as u16);
+    @debug(small as u32);
+    @debug(small as u64);
+    @debug(small as usize);
+    @debug(small as i16);
+    @debug(neg as i64);
+    @debug(small as u16 as i32);
+    @debug(small as u32 as usize);
+    @debug(big as i64);
+    @debug(neg as i16 == -100);
+    @debug(big as usize as u64 == 4000000000);
+    @debug((neg as i32 + 1000) as i64 == 900);
+}
+
+// Rows that need `as!`: signed to unsigned, narrowing, same width with the other sign,
+// and usize to and from types that may not hold it.
+fn narrow(m: i32, u: u32) -> void {
+    @debug(m as! u32);
+    @debug(m as! u8);
+    @debug(m as! u16);
+    @debug(u as i64);
+    @debug(m as! u64);
+    @debug(u as! i8);
+    @debug(u as! i16);
+    @debug(u as! i32);
+    @debug(m as! u8 as! i8 == -1);
+    @debug(m as! usize);
+    @debug(m as! usize as! u32);
+    @debug(m as! usize as! i64);
+    @debug(u as usize);
+    @debug(m as! usize as! i8);
+    @debug(m as! usize as u64);
+}
+
+// Wrapping keeps the low bits at every width. `x` is 2^32.
+fn wrap(x: u64) -> void {
+    @debug((x + 128) as! i8);
+    @debug((x + 32768) as! i16);
+    @debug((x * 2 + 2147483648) as! i32);
+    @debug((x * 2147483648) as! i64);
+    @debug(x as! u8);
+    @debug(x as! u16);
+    @debug(x as! u32);
+    @debug(x as! i32);
+    @debug((x - 1) as! u32);
+    @debug((x - 1) as! i32);
+    @debug((x - 1) as! usize);
+    @debug((x * x - 1) as! usize);
+    @debug((x * x - 1) as! i64);
+    @debug((x - 1) as! u16);
+    @debug((x + 300) as! u8);
+}

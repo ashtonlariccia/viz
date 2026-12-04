@@ -1,0 +1,54 @@
+// expect: 0
+// stdout: 1.5 1500.0 0.0002 300000000.0 1e+20 2000.0 5.0 16777216.0 -16777216.0 3.5 1.75 1.25 0.375 6.0 -1.5 0.3 0.30000000000000004 inf nan false true false false false false false true true true 2.5 inf 1.5
+run main() -> u8 {
+    @debug(1.5 as f64);
+    @debug(1.5e3 as f64);
+    @debug(2.0e-4 as f64);
+    @debug(3.0E8 as f64);
+    @debug(1e20 as f64);
+    @debug(2E+3 as f32);
+    var five: f64 = 5;
+    const exact: f32 = 16777216;
+    const negative: f32 = -16777216;
+    const half: f64 = 7 / 2;
+    @debug(five);
+    @debug(exact);
+    @debug(negative);
+    @debug(half);
+    arith(1.5, 0.25, 0.1, 0.2, 0.1, 0.2);
+    var zero: f64;
+    ieee(1.0 / zero, zero / zero, 1.0);
+    var x: f64 = 1.0;
+    x += 1.5;
+    @debug(x);
+    x /= zero;
+    @debug(x);
+    @debug((if (x > 0.0) 1.5 else 2.5) as f64);
+    return 0;
+}
+
+fn arith(a: f64, b: f64, f: f32, g: f32, d: f64, e: f64) -> void {
+    @debug(a + b);
+    @debug(a - b);
+    @debug(a * b);
+    @debug(a / b);
+    @debug(-a);
+    @debug(f + g);
+    @debug(d + e);
+}
+
+// Comparisons follow IEEE 754: NaN is unordered, even with itself.
+fn ieee(inf: f64, nan: f64, one: f64) -> void {
+    @debug(inf);
+    @debug(nan);
+    @debug(nan == nan);
+    @debug(nan != nan);
+    @debug(nan < one);
+    @debug(nan <= one);
+    @debug(nan > one);
+    @debug(nan >= one);
+    @debug(nan == one);
+    @debug(inf > one);
+    @debug(one <= one);
+    @debug(-inf < one);
+}

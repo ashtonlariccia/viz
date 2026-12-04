@@ -1,0 +1,12 @@
+// error: 6:18
+// error: 7:19
+// error: 8:18
+// error: 9:18
+fn lexer() -> void {
+    var a: f64 = .5;
+    var b: f64 = 5.;
+    var c: f64 = 1.5e;
+    var d: f64 = 2e+;
+}
+
+run main() -> u8 { return 0; }

@@ -41,7 +41,8 @@ fn compile(path: &Path) -> Result<(), String> {
         format!("vzc: error: cannot write '{name}': {e}\n")
     })?;
     let status = Command::new("cc")
-        .args(["-std=c11", "-O2", "-o"])
+        // No FMA contraction, so runtime float math matches the compile-time folder.
+        .args(["-std=c11", "-O2", "-ffp-contract=off", "-o"])
         .arg(&binary)
         .arg(&c_file)
         .status()

@@ -1,0 +1,31 @@
+// expect: 0
+// stdout: 4294967296 4294967296 0 5 5 300 true true true 5 true -5 true -5
+// warning: 27:17
+// warning: 28:14
+// warning: 29:14
+run main() -> u8 {
+    prec(4294967295, 1, 4294967295, -5, 300);
+    same(-5, true);
+    return 0;
+}
+
+fn prec(wide: i64, b: u32, a: u32, x: i32, w: u16) -> void {
+    // `wide + b as i64` only type-checks as `wide + (b as i64)`.
+    @debug(wide + b as i64);
+    @debug(a as u64 + b as u64);
+    @debug((a + b) as u64);
+    @debug(-x as i64);
+    @debug(-(x as i64));
+    @debug(w as u32 as u64);
+    @debug(w as! u8 as u16 == 44);
+    @debug(x as i64 * 2 as i64 == -10);
+    @debug(1 as i32 == 1);
+    @debug(5 as i32);
+}
+
+fn same(x: i32, flag: bool) -> void {
+    @debug(flag as bool);
+    @debug(x as i32);
+    @debug(x as! i32 == x);
+    @debug(-5 as i64);
+}

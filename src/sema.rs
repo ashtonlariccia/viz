@@ -1,8 +1,11 @@
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::mem;
+use std::ops::{Add, Div, Mul, Sub};
 
-use crate::ast::{BinOp, Expr, ExprKind, Func, Ident, Program, Stmt, StmtKind, Type, UnaryOp};
+use crate::ast::{
+    BinOp, Expr, ExprKind, Func, Ident, Program, Stmt, StmtKind, Type, UnaryOp, Value,
+};
 use crate::diag::{Diagnostic, Span};
 
 pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
@@ -88,13 +91,13 @@ enum GlobalState {
     Unchecked(Expr),
     InProgress,
     /// `None` if the initializer had an error.
-    Done(Option<i128>),
+    Done(Option<Value>),
 }
 
 struct Local {
     ty: Type,
     kind: LocalKind,
-    value: Option<i128>,
+    value: Option<Value>,
     used: bool,
     span: Span,
 }
@@ -106,7 +109,7 @@ enum LocalKind {
     Param,
 }
 
-type Typed = Option<(Type, Option<i128>)>;
+type Typed = Option<(Type, Option<Value>)>;
 
 impl Sema<'_> {
     fn error(&mut self, span: Span, message: impl Into<String>) {
@@ -410,7 +413,7 @@ impl Sema<'_> {
             Some((LocalKind::Var, ty)) => {
                 self.check(value, ty);
                 if let Some((op, op_span)) = op
-                    && ty.range().is_none()
+                    && !arithmetic(op, ty)
                     && value.ty == Some(ty)
                 {
                     self.op_error(op, op_span, ty, ty);
@@ -510,7 +513,7 @@ impl Sema<'_> {
                     let message = format!("'@debug' takes 1 argument, found {}", args.len());
                     self.error(name.span, message);
                 }
-                // Every integer type and bool can be printed; a void call is rejected as a value.
+                // Every number type and bool can be printed; a void call is rejected as a value.
                 for arg in args {
                     self.expr(arg, None);
                 }
@@ -532,7 +535,7 @@ impl Sema<'_> {
         }
     }
 
-    /// Types `e` and folds it if constant. `hint` is the type an integer literal takes when
+    /// Types `e` and folds it if constant. `hint` is the type a literal takes when
     /// nothing else decides it; the caller still checks the result type.
     fn expr(&mut self, e: &mut Expr, hint: Option<Type>) -> Option<Type> {
         if hint.is_none() && untyped(e) {
@@ -543,19 +546,27 @@ impl Sema<'_> {
         let (ty, value) = match &mut e.kind {
             ExprKind::Int(v) => {
                 let ty = hint.expect("untyped literals without a hint are rejected above");
-                let v = i128::from(*v);
-                let Some((_, max)) = ty.range() else {
-                    self.error(span, format!("expected {ty}, found integer literal"));
-                    return None;
-                };
-                if v > max {
-                    self.error(span, format!("integer literal {v} out of range for {ty}"));
+                (ty, Some(self.int_literal(i128::from(*v), ty, span)?))
+            }
+            ExprKind::Float(text) => {
+                let ty = hint.expect("untyped literals without a hint are rejected above");
+                let v = match ty {
+                    Type::F32 => text.parse::<f32>().map(f64::from),
+                    Type::F64 => text.parse::<f64>(),
+                    _ => {
+                        self.error(span, format!("expected {ty}, found float literal"));
+                        return None;
+                    }
+                }
+                .expect("the lexer only accepts valid float literals");
+                if v.is_infinite() {
+                    self.error(span, format!("float literal out of range for {ty}"));
                     return None;
                 }
-                (ty, Some(v))
+                (ty, Some(Value::Float(v)))
             }
-            ExprKind::Char(c) => (Type::U8, Some(i128::from(*c))),
-            ExprKind::Bool(b) => (Type::Bool, Some(i128::from(*b))),
+            ExprKind::Char(c) => (Type::U8, Some(Value::Int(i128::from(*c)))),
+            ExprKind::Bool(b) => (Type::Bool, Some(Value::Int(i128::from(*b)))),
             ExprKind::Name(name) => self.name(name, span)?,
             ExprKind::Call { name, args } => {
                 let ty = self.call(name, args)?;
@@ -588,7 +599,7 @@ impl Sema<'_> {
                     self.error(span, format!("cannot apply '!' to {ty}"));
                     return None;
                 }
-                (Type::Bool, operand.value.map(|v| 1 - v))
+                (Type::Bool, operand.value.map(|v| Value::Int(1 - v.int())))
             }
             ExprKind::Binary {
                 op,
@@ -597,6 +608,12 @@ impl Sema<'_> {
                 rhs,
             } => self.binary(*op, *op_span, lhs, rhs, hint)?,
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els, hint)?,
+            ExprKind::Cast {
+                operand,
+                ty,
+                lossy,
+                op_span,
+            } => self.cast(operand, *ty, *lossy, *op_span)?,
         };
         e.ty = Some(ty);
         e.value = value;
@@ -650,16 +667,23 @@ impl Sema<'_> {
                 );
                 return None;
             }
-            return Some((ty, Some(-v)));
+            return Some((ty, Some(Value::Int(-v))));
         }
         let ty = self.expr(operand, hint)?;
-        if !ty.is_signed() {
+        if !ty.is_signed() && !ty.is_float() {
             self.error(span, format!("cannot apply '-' to {ty}"));
             return None;
         }
         let value = match operand.value {
-            Some(v) if self.untaken == 0 => Some(self.in_range(v.checked_neg(), ty, span)?),
-            _ => None,
+            Some(_) if self.untaken > 0 => None,
+            Some(Value::Int(v)) => Some(Value::Int(self.in_range(
+                v.checked_neg(),
+                ty,
+                false,
+                span,
+            )?)),
+            Some(Value::Float(v)) => Some(Value::Float(-v)),
+            None => None,
         };
         Some((ty, value))
     }
@@ -672,7 +696,7 @@ impl Sema<'_> {
         hint: Option<Type>,
     ) -> Typed {
         self.check(cond, Type::Bool);
-        let taken = cond.value;
+        let taken = cond.value.map(Value::int);
         let recursed = self.recursed;
         let skip_then = taken == Some(0);
         let skip_els = taken == Some(1);
@@ -735,10 +759,11 @@ impl Sema<'_> {
         rhs: &mut Expr,
         hint: Option<Type>,
     ) -> Typed {
-        let ty = if matches!(op, BinOp::And | BinOp::Or) {
+        // The result type, and the operand type that folding works in.
+        let (ty, operand_ty) = if matches!(op, BinOp::And | BinOp::Or) {
             let lt = self.expr(lhs, Some(Type::Bool));
             // `false && x` is false and `true || x` is true, whatever `x` is.
-            let decided = lhs.value.filter(|&l| (l == 1) == (op == BinOp::Or));
+            let decided = lhs.value.filter(|l| (l.int() == 1) == (op == BinOp::Or));
             let skipped = usize::from(decided.is_some());
             // The right side may not run, so a self-call there doesn't count.
             let recursed = self.recursed;
@@ -754,25 +779,27 @@ impl Sema<'_> {
             if decided.is_some() && self.untaken == 0 {
                 return Some((Type::Bool, decided));
             }
-            Type::Bool
+            (Type::Bool, Type::Bool)
         } else if op.is_comparison() {
             let (lt, rt) = self.operands(lhs, rhs, None)?;
-            let allowed = lt.range().is_some() || matches!(op, BinOp::Eq | BinOp::Ne);
+            let allowed = lt.is_integer() || lt.is_float() || matches!(op, BinOp::Eq | BinOp::Ne);
             if lt != rt || !allowed {
                 self.op_error(op, op_span, lt, rt);
                 return None;
             }
-            Type::Bool
+            (Type::Bool, lt)
         } else {
             let (lt, rt) = self.operands(lhs, rhs, hint)?;
-            if lt != rt || lt.range().is_none() {
+            if lt != rt || !arithmetic(op, lt) {
                 self.op_error(op, op_span, lt, rt);
                 return None;
             }
-            lt
+            (lt, lt)
         };
         let value = match (lhs.value, rhs.value) {
-            (Some(l), Some(r)) if self.untaken == 0 => Some(self.fold(op, l, r, ty, op_span)?),
+            (Some(l), Some(r)) if self.untaken == 0 => {
+                Some(self.fold(op, l, r, operand_ty, op_span)?)
+            }
             _ => None,
         };
         Some((ty, value))
@@ -809,7 +836,11 @@ impl Sema<'_> {
         self.error(span, message);
     }
 
-    fn fold(&mut self, op: BinOp, l: i128, r: i128, ty: Type, span: Span) -> Option<i128> {
+    fn fold(&mut self, op: BinOp, l: Value, r: Value, ty: Type, span: Span) -> Option<Value> {
+        let (l, r) = match (l, r) {
+            (Value::Float(l), Value::Float(r)) => return self.fold_float(op, l, r, ty, span),
+            (l, r) => (l.int(), r.int()),
+        };
         let value = match op {
             BinOp::Add => l.checked_add(r),
             BinOp::Sub => l.checked_sub(r),
@@ -820,35 +851,273 @@ impl Sema<'_> {
             }
             BinOp::Div => Some(l / r),
             BinOp::Rem => Some(l % r),
-            BinOp::Eq => return Some((l == r).into()),
-            BinOp::Ne => return Some((l != r).into()),
-            BinOp::Lt => return Some((l < r).into()),
-            BinOp::Le => return Some((l <= r).into()),
-            BinOp::Gt => return Some((l > r).into()),
-            BinOp::Ge => return Some((l >= r).into()),
-            BinOp::And => return Some((l != 0 && r != 0).into()),
-            BinOp::Or => return Some((l != 0 || r != 0).into()),
+            BinOp::Eq => return Some(Value::Int((l == r).into())),
+            BinOp::Ne => return Some(Value::Int((l != r).into())),
+            BinOp::Lt => return Some(Value::Int((l < r).into())),
+            BinOp::Le => return Some(Value::Int((l <= r).into())),
+            BinOp::Gt => return Some(Value::Int((l > r).into())),
+            BinOp::Ge => return Some(Value::Int((l >= r).into())),
+            BinOp::And => return Some(Value::Int((l != 0 && r != 0).into())),
+            BinOp::Or => return Some(Value::Int((l != 0 || r != 0).into())),
         };
-        self.in_range(value, ty, span)
+        let wide = l > USIZE32_MAX || r > USIZE32_MAX;
+        Some(Value::Int(self.in_range(value, ty, wide, span)?))
     }
 
-    /// `value` is `None` if it overflowed i128.
-    fn in_range(&mut self, value: Option<i128>, ty: Type, span: Span) -> Option<i128> {
-        let (min, max) = ty.range().expect("arithmetic is only on integers");
+    /// Folds in `ty`'s own precision, so `f32` math isn't done in `f64` and rounded after.
+    fn fold_float(&mut self, op: BinOp, l: f64, r: f64, ty: Type, span: Span) -> Option<Value> {
+        let v = match op {
+            BinOp::Eq => return Some(Value::Int((l == r).into())),
+            BinOp::Ne => return Some(Value::Int((l != r).into())),
+            BinOp::Lt => return Some(Value::Int((l < r).into())),
+            BinOp::Le => return Some(Value::Int((l <= r).into())),
+            BinOp::Gt => return Some(Value::Int((l > r).into())),
+            BinOp::Ge => return Some(Value::Int((l >= r).into())),
+            BinOp::Div if r == 0.0 => {
+                self.error(span, "division by zero in constant expression");
+                return None;
+            }
+            _ if ty == Type::F32 => f64::from(float_arith(op, l as f32, r as f32)),
+            _ => float_arith(op, l, r),
+        };
+        // Warn where inf or NaN first appears, not again for every use of it.
+        if v.is_infinite() && l.is_finite() && r.is_finite() {
+            self.warning(span, format!("constant overflowed to {v}"));
+        }
+        if v.is_nan() && !l.is_nan() && !r.is_nan() {
+            self.warning(span, "constant is nan");
+        }
+        Some(Value::Float(v))
+    }
+
+    /// `value` is `None` if it overflowed i128. `usize` may be 32-bit, so a usize result above
+    /// u32::MAX is an overflow unless an operand is `wide`: already above it, which only `as!`
+    /// can make.
+    fn in_range(&mut self, value: Option<i128>, ty: Type, wide: bool, span: Span) -> Option<i128> {
+        let (min, mut max) = ty.range().expect("arithmetic is only on integers");
+        if ty == Type::Usize && !wide {
+            max = USIZE32_MAX;
+        }
         match value {
             Some(v) if (min..=max).contains(&v) => Some(v),
+            Some(v) if ty == Type::Usize && v > max && v <= u64::MAX.into() => {
+                let message = "overflow in constant expression: usize may be 32-bit";
+                self.error(span, message);
+                None
+            }
             _ => {
                 self.error(span, "overflow in constant expression");
                 None
             }
         }
     }
+
+    fn int_literal(&mut self, v: i128, ty: Type, span: Span) -> Option<Value> {
+        if ty.is_float() {
+            let f = if ty == Type::F32 {
+                f64::from(v as f32)
+            } else {
+                v as f64
+            };
+            if f as i128 != v {
+                let message = format!("integer literal {v} cannot be represented exactly in {ty}");
+                self.error(span, message);
+                return None;
+            }
+            return Some(Value::Float(f));
+        }
+        let Some((_, max)) = ty.range() else {
+            self.error(span, format!("expected {ty}, found integer literal"));
+            return None;
+        };
+        if ty == Type::Usize && v > USIZE32_MAX {
+            let message =
+                format!("integer literal {v} out of range for usize, which may be 32-bit");
+            self.error(span, message);
+            return None;
+        }
+        if v > max {
+            self.error(span, format!("integer literal {v} out of range for {ty}"));
+            return None;
+        }
+        Some(Value::Int(v))
+    }
+
+    fn cast(&mut self, operand: &mut Expr, to: Type, lossy: bool, op_span: Span) -> Typed {
+        let literal = untyped(operand);
+        // Under `as` a literal takes the target type. Under `as!` it takes the widest type of
+        // its kind, then converts, except that a float literal converts to a float target
+        // directly, so it is rounded only once.
+        let hint = if !literal {
+            None
+        } else if !lossy || (to.is_float() && has_float(operand)) {
+            Some(to)
+        } else if has_float(operand) {
+            Some(Type::F64)
+        } else if matches!(
+            operand.kind,
+            ExprKind::Unary {
+                op: UnaryOp::Neg,
+                ..
+            }
+        ) {
+            Some(Type::I64)
+        } else {
+            Some(Type::U64)
+        };
+        let from = self.expr(operand, hint)?;
+        match conversion(from, to) {
+            None => {
+                self.error(op_span, format!("cannot cast {from} to {to}"));
+                return None;
+            }
+            Some(Conversion::Lossy) if !lossy => {
+                let message = format!("cast from {from} to {to} can lose information; use 'as!'");
+                self.error(op_span, message);
+                return None;
+            }
+            Some(_) => {}
+        }
+        if from == to && !literal {
+            self.warning(op_span, format!("redundant cast to {to}"));
+        }
+        let value = match operand.value {
+            Some(v) if self.untaken == 0 => Some(self.convert(v, from, to, op_span)),
+            _ => None,
+        };
+        Some((to, value))
+    }
+
+    /// Folds a conversion that `conversion` allows, warning where `as!` changes a constant.
+    fn convert(&mut self, v: Value, from: Type, to: Type, span: Span) -> Value {
+        match (v, to) {
+            (Value::Int(v), Type::F32) => Value::Float(f64::from(v as f32)),
+            (Value::Int(v), Type::F64) => Value::Float(v as f64),
+            (Value::Float(v), Type::F32) => {
+                let r = f64::from(v as f32);
+                if r.is_infinite() && v.is_finite() {
+                    self.warning(span, format!("constant overflowed to {r}"));
+                }
+                Value::Float(r)
+            }
+            (Value::Float(v), _) if to.is_float() => Value::Float(v),
+            (Value::Int(v), _) => {
+                let (min, max) = to.range().expect("only numbers convert to an integer");
+                // Keep the low bits.
+                let modulus = max - min + 1;
+                let mut r = v.rem_euclid(modulus);
+                if r > max {
+                    r -= modulus;
+                }
+                if r != v {
+                    self.warning(span, format!("constant truncated from {v} to {r}"));
+                }
+                Value::Int(r)
+            }
+            (Value::Float(v), _) => {
+                let (min, max) = to.range().expect("only numbers convert to an integer");
+                // `as` from a float saturates and turns NaN into 0, as the spec requires.
+                let r = (v as i128).clamp(min, max);
+                if v.is_nan() {
+                    self.warning(span, "constant nan converted to 0");
+                } else if v as i128 != r {
+                    let shown = if from == Type::F32 {
+                        format!("{:?}", v as f32)
+                    } else {
+                        format!("{v:?}")
+                    };
+                    self.warning(span, format!("constant saturated from {shown} to {r}"));
+                }
+                Value::Int(r)
+            }
+        }
+    }
 }
 
-/// Whether `e` is built only from integer literals, so its type must come from context.
+const USIZE32_MAX: i128 = u32::MAX as i128;
+
+#[derive(PartialEq)]
+enum Conversion {
+    Lossless,
+    Lossy,
+}
+
+/// Number types by the values they hold: unsigned types by their smallest and largest width
+/// (`usize` is 32 or 64 bits), signed types by width, floats by mantissa bits.
+enum Class {
+    Bool,
+    Unsigned(u32, u32),
+    Signed(u32),
+    Float(u32),
+}
+
+fn class(ty: Type) -> Option<Class> {
+    Some(match ty {
+        Type::U8 => Class::Unsigned(8, 8),
+        Type::U16 => Class::Unsigned(16, 16),
+        Type::U32 => Class::Unsigned(32, 32),
+        Type::U64 => Class::Unsigned(64, 64),
+        Type::Usize => Class::Unsigned(32, 64),
+        Type::I8 => Class::Signed(8),
+        Type::I16 => Class::Signed(16),
+        Type::I32 => Class::Signed(32),
+        Type::I64 => Class::Signed(64),
+        Type::F32 => Class::Float(24),
+        Type::F64 => Class::Float(53),
+        Type::Bool => Class::Bool,
+        Type::Void => return None,
+    })
+}
+
+/// The conversion-legality table. `None` if `from` can't convert to `to` at all, `Lossless` if
+/// every value of `from` stays the same in `to` on every target, so `as` may do it, and `Lossy`
+/// if it needs `as!`.
+fn conversion(from: Type, to: Type) -> Option<Conversion> {
+    if from == to {
+        return Some(Conversion::Lossless);
+    }
+    let lossless = match (class(from)?, class(to)?) {
+        (Class::Bool, Class::Unsigned(..) | Class::Signed(_)) => true,
+        (Class::Bool, _) | (_, Class::Bool) => return None,
+        (Class::Unsigned(_, from), Class::Unsigned(to, _)) => from <= to,
+        // The sign bit leaves one bit less for the value.
+        (Class::Unsigned(_, from), Class::Signed(to)) => from < to,
+        (Class::Signed(from), Class::Signed(to)) => from <= to,
+        (Class::Signed(_), Class::Unsigned(..)) => false,
+        (Class::Unsigned(_, from), Class::Float(mantissa)) => from <= mantissa,
+        (Class::Signed(from), Class::Float(mantissa)) => from - 1 <= mantissa,
+        (Class::Float(_), Class::Unsigned(..) | Class::Signed(_)) => false,
+        (Class::Float(from), Class::Float(to)) => from <= to,
+    };
+    Some(if lossless {
+        Conversion::Lossless
+    } else {
+        Conversion::Lossy
+    })
+}
+
+fn float_arith<T>(op: BinOp, l: T, r: T) -> T
+where
+    T: Add<Output = T> + Sub<Output = T> + Mul<Output = T> + Div<Output = T>,
+{
+    match op {
+        BinOp::Add => l + r,
+        BinOp::Sub => l - r,
+        BinOp::Mul => l * r,
+        BinOp::Div => l / r,
+        _ => unreachable!("not float arithmetic"),
+    }
+}
+
+/// Whether arithmetic operator `op` applies to `ty`. Floats have no `%`.
+fn arithmetic(op: BinOp, ty: Type) -> bool {
+    ty.is_integer() || (ty.is_float() && op != BinOp::Rem)
+}
+
+/// Whether `e` is built only from number literals, so its type must come from context.
 fn untyped(e: &Expr) -> bool {
     match &e.kind {
-        ExprKind::Int(_) => true,
+        ExprKind::Int(_) | ExprKind::Float(_) => true,
         ExprKind::Unary {
             op: UnaryOp::Neg,
             operand,
@@ -864,4 +1133,15 @@ fn is_all_caps(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_')
+}
+
+/// Whether untyped `e` contains a float literal.
+fn has_float(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Float(_) => true,
+        ExprKind::Unary { operand, .. } => has_float(operand),
+        ExprKind::Binary { lhs, rhs, .. } => has_float(lhs) || has_float(rhs),
+        ExprKind::If { then, els, .. } => has_float(then) || has_float(els),
+        _ => false,
+    }
 }
