@@ -1,0 +1,23 @@
+// error: 17:9
+// error: 18:19
+// error: 19:9
+// error: 20:9
+// A pointer has no zero value, so it must always be written.
+struct Link {
+    value: i32,
+    target: *i32,
+}
+
+struct Outer {
+    link: Link,
+}
+
+run main() -> u8 {
+    var n: i32 = 1;
+    var p: *i32;
+    var l: Link = Link { value: 1 };
+    var s: Link;
+    var o: Outer;
+    @debug(*p + l.value + s.value + o.link.value + n);
+    return 0;
+}

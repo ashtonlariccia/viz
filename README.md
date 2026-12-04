@@ -3,7 +3,7 @@
 Viz is a low-level, general-purpose language aiming for a middle ground between C, Rust and Zig.
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a native binary.
 
-**Current version: v0.4.1** (enums and structs). The long-term priority is runtime speed; for now the
+**Current version: v0.4.2** (pointers). The long-term priority is runtime speed; for now the
 priority is a small, precise spec.
 
 ## Example
@@ -17,6 +17,10 @@ struct Item {
     count: i64,
 }
 
+fn grow(item: *Item, by: f64) -> void {
+    *item.size *= by;                        // (*item).size
+}
+
 run main() -> u8 {
     var total: i64;
     var i: i32;
@@ -26,8 +30,9 @@ run main() -> u8 {
     @debug(total);                           // 60
     var item: Item = Item { count: total };
     item.shape = Shape::Square;
-    @debug(item);                            // Item { shape: Square, size: 2.5, count: 60 }
-    @debug(item.count as! f64 * item.size);  // 150.0
+    grow(&item, 2.0);
+    @debug(item);                            // Item { shape: Square, size: 5.0, count: 60 }
+    @debug(item.count as! f64 * item.size);  // 300.0
     const label: u8 = match (item.shape) {
         Shape::Circle => 0,
         Shape::Square => 4,
@@ -58,12 +63,16 @@ run main() -> u8 {
 - **Structs** with field defaults and `const` fields. Literals name their fields (`Point { x: 1 }`), and
   omitted fields take their default or zero. Structs copy whole on assignment, as arguments, and as
   return values.
+- **Pointers:** `*T` to read and write through, `*const T` to only read. `&x` takes an address and
+  `*p` dereferences, with `*p.x` meaning `(*p).x`. There's no null, so every pointer is initialized,
+  and no pointer arithmetic or casts. `*T` converts to `*const T` implicitly, and returning the
+  address of a local is an error.
 - **Static checks:** shadowing is banned, naming rules are enforced, and every path of a non-void
   function must return. Warnings cover unused variables, ignored return values, unreachable code,
   unconditional recursion and lossy constants.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: strings, pointers, arrays, and calling C. See the specs for what's planned.
+Not yet: strings, arrays, and calling C. See the specs for what's planned.
 
 ## Specs
 
@@ -77,6 +86,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.3.md`](v0.3.md) | Casts (`as`, `as!`) and floats |
 | [`v0.4.md`](v0.4.md) | `match` |
 | [`v0.4.1.md`](v0.4.1.md) | Enums and structs |
+| [`v0.4.2.md`](v0.4.2.md) | Pointers |
 
 ## Building
 

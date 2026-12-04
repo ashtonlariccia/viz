@@ -1,0 +1,29 @@
+// error: 22:29
+// error: 23:29
+// error: 24:29
+// error: 25:31
+// error: 26:29
+// `&` needs a place, not a temporary value.
+struct Point {
+    x: i32,
+}
+
+fn make() -> Point {
+    return Point { x: 1 };
+}
+
+fn f() -> i32 {
+    return 1;
+}
+
+run main() -> u8 {
+    const a: i32 = 1;
+    const b: i32 = 2;
+    const p1: *const i32 = &5;
+    const p2: *const i32 = &f();
+    const p3: *const i32 = &(a + b);
+    const p4: *const Point = &Point { x: 1 };
+    const p5: *const i32 = &make().x;
+    @debug(*p1 + *p2 + *p3 + *p4.x + *p5);
+    return 0;
+}

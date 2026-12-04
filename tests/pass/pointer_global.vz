@@ -1,0 +1,36 @@
+// expect: 0
+// stdout: 5
+// stdout: 2
+// stdout: true
+// stdout: 5
+// stdout: Read
+// The address of a global const is a *const that stays valid after any function returns.
+enum Mode: u8 { Read, Write }
+
+struct Config {
+    mode: Mode,
+    level: i32 = 2,
+    ratio: f64 = 0.5,
+}
+
+const LIMIT: i32 = 5;
+const CONFIG: Config = Config { mode: Mode::Read };
+
+fn limit() -> *const i32 {
+    return &LIMIT;
+}
+
+fn config() -> *const Config {
+    return &CONFIG;
+}
+
+run main() -> u8 {
+    @debug(*limit());
+    @debug(*config().level);
+    @debug(&LIMIT == limit());
+    const p: *const i32 = &LIMIT;
+    @debug(*p);
+    const m: *const Mode = &CONFIG.mode;
+    @debug(*m);
+    return 0;
+}

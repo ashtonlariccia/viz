@@ -30,6 +30,14 @@ fn main() -> ExitCode {
             }
         }
     }
+    total += 1;
+    match debug_pointer(&work.join("debug_pointer")) {
+        Ok(()) => println!("ok   @debug pointer format"),
+        Err(e) => {
+            failed += 1;
+            println!("FAIL @debug pointer format: {e}");
+        }
+    }
     fs::remove_dir_all(&work).unwrap();
     println!("\n{} passed, {failed} failed", total - failed);
     if failed == 0 {
@@ -116,6 +124,53 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
         && run_stdout != want
     {
         return Err(format!("expected stdout {want:?}, got {run_stdout:?}"));
+    }
+    Ok(())
+}
+
+/// Addresses change between runs, so `@debug` of a pointer is checked by its shape: `0x`, then
+/// lowercase hex digits. The same address printed alone and inside a struct must match.
+fn debug_pointer(dir: &Path) -> Result<(), String> {
+    const SRC: &str = "\
+struct Holder {
+    target: *i32,
+}
+
+run main() -> u8 {
+    var x: i32 = 1;
+    @debug(&x);
+    @debug(Holder { target: &x });
+    return 0;
+}
+";
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("debug_pointer.vz");
+    fs::write(&file, SRC).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "vzc failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let run = Command::new(dir.join("debug_pointer")).output().unwrap();
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let lines: Vec<&str> = stdout.lines().collect();
+    let [alone, held] = lines[..] else {
+        return Err(format!("expected two lines, got {stdout:?}"));
+    };
+    let hex = alone.strip_prefix("0x").unwrap_or("");
+    if hex.is_empty() || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return Err(format!("expected 0x and lowercase hex, got {alone:?}"));
+    }
+    if held != format!("Holder {{ target: {alone} }}") {
+        return Err(format!(
+            "expected the same address in the struct, got {held:?}"
+        ));
     }
     Ok(())
 }

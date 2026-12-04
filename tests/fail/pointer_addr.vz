@@ -1,0 +1,45 @@
+// error: 17:21
+// error: 22:21
+// error: 32:21
+// error: 34:21
+// error: 35:21
+// error: 37:15
+// error: 39:9
+// `&` of something read-only gives a *const, which never converts to a *T.
+struct Point {
+    x: i32,
+    id: const u32,
+}
+
+const ORIGIN: Point = Point { x: 0, id: 1 };
+
+fn of_param(n: i32) -> void {
+    const p: *i32 = &n;
+    @debug(*p);
+}
+
+fn through_const(cp: *const Point) -> void {
+    const p: *i32 = &*cp.x;
+    @debug(*p);
+}
+
+fn wants_mut(p: *i32) -> void {
+    *p = 1;
+}
+
+run main() -> u8 {
+    const c: i32 = 1;
+    const a: *i32 = &c;
+    var s: Point = Point { id: 2 };
+    const b: *u32 = &s.id;
+    const g: *i32 = &ORIGIN.x;
+    const ro: *const i32 = &s.x;
+    wants_mut(ro);
+    var w: *i32 = &s.x;
+    w = ro;
+    @debug(*a + *g + *w);
+    @debug(*b);
+    of_param(1);
+    through_const(&s);
+    return 0;
+}

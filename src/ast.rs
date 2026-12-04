@@ -9,6 +9,8 @@ pub struct Program {
     pub structs: Vec<Struct>,
     /// The type names the source writes, indexed by `Type::Named`.
     pub type_names: Vec<String>,
+    /// Every pointer type the program uses, each once, indexed by `Type::Ptr`.
+    pub pointers: Vec<Pointer>,
     /// Every struct index, each after the structs it contains by value. Set by sema.
     pub struct_order: Vec<usize>,
 }
@@ -58,7 +60,7 @@ pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct]) -> Option<Value> {
             .collect::<Option<Vec<Value>>>()
             .map(Value::Struct),
         Type::F32 | Type::F64 => Some(Value::Float(0.0)),
-        Type::Void | Type::Named(_) => None,
+        Type::Void | Type::Named(_) | Type::Ptr(_) => None,
         _ => Some(Value::Int(0)),
     }
 }
@@ -106,13 +108,10 @@ pub enum StmtKind {
         ty_span: Span,
         init: Option<Expr>,
     },
-    /// `op` is set for compound assignment: `x op= value`.
+    /// `op` is set for compound assignment: `target op= value`. The parser only accepts a
+    /// target for which `Expr::is_place` holds.
     Assign {
-        name: Ident,
-        /// The field path after the name: `p.origin.x = ...`.
-        fields: Vec<Ident>,
-        /// Each field's index in its struct. Set by sema.
-        path: Vec<usize>,
+        target: Expr,
         op: Option<(BinOp, Span)>,
         value: Expr,
     },
@@ -180,6 +179,15 @@ impl Expr {
             span,
             ty: None,
             value: None,
+        }
+    }
+
+    /// Whether `e` has the shape of a place: a name, a dereference, or a field of a place.
+    pub fn is_place(&self) -> bool {
+        match &self.kind {
+            ExprKind::Name(_) | ExprKind::Deref { .. } => true,
+            ExprKind::Field { base, .. } => base.is_place(),
+            _ => false,
         }
     }
 }
@@ -263,6 +271,14 @@ pub enum ExprKind {
         name: Ident,
         /// The field's index in its struct. Set by sema.
         index: Option<usize>,
+    },
+    /// `*operand`.
+    Deref {
+        operand: Box<Expr>,
+    },
+    /// `&operand`.
+    Addr {
+        operand: Box<Expr>,
     },
 }
 
@@ -354,6 +370,27 @@ pub enum Type {
     Enum(usize),
     /// An index into `Program::structs`.
     Struct(usize),
+    /// An index into `Program::pointers`.
+    Ptr(usize),
+}
+
+/// `*to`, or `*const to`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Pointer {
+    pub to: Type,
+    pub is_const: bool,
+}
+
+/// The pointer type for `p`, added to `pointers` if it's new. Each pointer type is in `pointers`
+/// once, so two `Type::Ptr`s are the same type exactly when their indices are equal.
+pub fn pointer(pointers: &mut Vec<Pointer>, p: Pointer) -> Type {
+    match pointers.iter().position(|&q| q == p) {
+        Some(k) => Type::Ptr(k),
+        None => {
+            pointers.push(p);
+            Type::Ptr(pointers.len() - 1)
+        }
+    }
 }
 
 impl Type {
@@ -375,7 +412,8 @@ impl Type {
             | Type::Void
             | Type::Named(_)
             | Type::Enum(_)
-            | Type::Struct(_) => return None,
+            | Type::Struct(_)
+            | Type::Ptr(_) => return None,
         })
     }
 
@@ -408,7 +446,7 @@ impl fmt::Display for Type {
             Type::F64 => "f64",
             Type::Bool => "bool",
             Type::Void => "void",
-            Type::Named(_) | Type::Enum(_) | Type::Struct(_) => {
+            Type::Named(_) | Type::Enum(_) | Type::Struct(_) | Type::Ptr(_) => {
                 unreachable!("sema names user types itself")
             }
         })

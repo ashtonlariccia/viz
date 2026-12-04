@@ -59,6 +59,7 @@ pub enum TokenKind {
     /// `..=`
     DotDotEq,
     Pipe,
+    Amp,
     Plus,
     Minus,
     Star,

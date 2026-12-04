@@ -4,8 +4,8 @@ use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
-    self, Arm, BinOp, Enum, Expr, ExprKind, FieldInit, Func, Ident, Pattern, PatternKind, Program,
-    Stmt, StmtKind, Struct, Type, UnaryOp, Value,
+    self, Arm, BinOp, Enum, Expr, ExprKind, FieldInit, Func, Ident, Pattern, PatternKind, Pointer,
+    Program, Stmt, StmtKind, Struct, Type, UnaryOp, Value,
 };
 use crate::diag::{Diagnostic, Span};
 
@@ -20,6 +20,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         enum_eval: Vec::new(),
         struct_eval: Vec::new(),
         type_names: mem::take(&mut program.type_names),
+        pointers: mem::take(&mut program.pointers),
         locals: HashMap::new(),
         scopes: Vec::new(),
         func: String::new(),
@@ -51,6 +52,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
     program.enums = s.enums;
     program.structs = s.structs;
     program.type_names = s.type_names;
+    program.pointers = s.pointers;
 }
 
 struct Sema<'a> {
@@ -66,6 +68,7 @@ struct Sema<'a> {
     /// Whether each struct's field fills are computed.
     struct_eval: Vec<Eval>,
     type_names: Vec<String>,
+    pointers: Vec<Pointer>,
     locals: HashMap<String, Local>,
     /// Names declared in each open scope, innermost last.
     scopes: Vec<Vec<String>>,
@@ -148,6 +151,12 @@ enum LocalKind {
 
 type Typed = Option<(Type, Option<Value>)>;
 
+/// A place's type, and where and why assigning to it is an error, if it is.
+struct Place {
+    ty: Type,
+    readonly: Option<(Span, String)>,
+}
+
 impl Sema<'_> {
     fn error(&mut self, span: Span, message: impl Into<String>) {
         self.diags.push(Diagnostic::error(span, message));
@@ -199,6 +208,9 @@ impl Sema<'_> {
             if g.ty == Type::Void {
                 self.error(g.ty_span, "global const cannot have type void");
             }
+            if let Type::Ptr(_) = g.ty {
+                self.error(g.ty_span, "global const cannot have a pointer type");
+            }
             items.push((g.name.clone(), Name::Const(self.globals.len())));
             self.globals.push(GlobalSlot {
                 name: g.name.name,
@@ -225,7 +237,18 @@ impl Sema<'_> {
                 }
             }
         }
-        // Type names resolve once every name is known.
+        // Type names resolve once every name is known. Pointer types are resolved here, in
+        // place, before sema adds any, so each stays in `pointers` once. Unknown names are
+        // reported where each type is written.
+        for k in 0..self.pointers.len() {
+            if let Type::Named(id) = self.pointers[k].to {
+                match self.names.get(&self.type_names[id]) {
+                    Some(&Name::Enum(i)) => self.pointers[k].to = Type::Enum(i),
+                    Some(&Name::Struct(i)) => self.pointers[k].to = Type::Struct(i),
+                    _ => {}
+                }
+            }
+        }
         for f in &mut program.funcs {
             for p in &mut f.params {
                 self.resolve(&mut p.ty, p.ty_span);
@@ -255,6 +278,11 @@ impl Sema<'_> {
     /// Turns a `Type::Named` into the enum or struct it names. An unknown name is reported and
     /// stays `Named`, which later checks skip.
     fn resolve(&mut self, ty: &mut Type, span: Span) {
+        if let Type::Ptr(k) = *ty {
+            let mut to = self.pointers[k].to;
+            self.resolve(&mut to, span);
+            return;
+        }
         let Type::Named(id) = *ty else {
             return;
         };
@@ -298,6 +326,11 @@ impl Sema<'_> {
             Type::Named(id) => self.type_names[id].clone(),
             Type::Enum(i) => self.enums[i].name.name.clone(),
             Type::Struct(i) => self.structs[i].name.name.clone(),
+            Type::Ptr(k) => {
+                let p = self.pointers[k];
+                let star = if p.is_const { "*const " } else { "*" };
+                format!("{star}{}", self.type_name(p.to))
+            }
             _ => ty.to_string(),
         }
     }
@@ -370,6 +403,10 @@ impl Sema<'_> {
             self.resolve(&mut ty, ty_span);
             if ty == Type::Void {
                 self.error(ty_span, "field cannot have type void");
+            }
+            if let (Type::Ptr(_), Some(default)) = (ty, &self.structs[i].fields[k].default) {
+                let span = default.span;
+                self.error(span, "pointer field cannot have a default");
             }
             self.structs[i].fields[k].ty = ty;
         }
@@ -550,7 +587,8 @@ impl Sema<'_> {
             let (ty, ty_span, is_const) = (field.ty, field.ty_span, field.is_const);
             let fill = match self.structs[i].fields[k].default.take() {
                 Some(mut default) => {
-                    if ty != Type::Void {
+                    // A pointer default was already reported.
+                    if ty != Type::Void && !matches!(ty, Type::Ptr(_)) {
                         self.check(&mut default, ty);
                     }
                     let v = default.value.clone();
@@ -601,7 +639,7 @@ impl Sema<'_> {
         let untaken = mem::take(&mut self.untaken);
         let ty = self.globals[i].ty;
         let ctx = self.const_ctx.replace("global const initializer");
-        let value = if ty == Type::Void {
+        let value = if ty == Type::Void || matches!(ty, Type::Ptr(_)) {
             None
         } else {
             self.check(&mut init, ty);
@@ -729,13 +767,7 @@ impl Sema<'_> {
                 };
                 self.declare_local(name, "variable", local);
             }
-            StmtKind::Assign {
-                name,
-                fields,
-                path,
-                op,
-                value,
-            } => self.assign(name, fields, path, *op, value),
+            StmtKind::Assign { target, op, value } => self.assign(target, *op, value),
             StmtKind::Return(value) => {
                 self.return_value(value.as_mut(), stmt.span);
                 self.escapes |= self.live && !self.recursed;
@@ -770,17 +802,10 @@ impl Sema<'_> {
                 let lp = self.loops.pop().expect("pushed above");
                 self.live |= lp.continues;
                 for s in step {
-                    let StmtKind::Assign {
-                        name,
-                        fields,
-                        path,
-                        op,
-                        value,
-                    } = &mut s.kind
-                    else {
+                    let StmtKind::Assign { target, op, value } = &mut s.kind else {
                         unreachable!("the parser only accepts assignments in a step")
                     };
-                    self.assign(name, fields, path, *op, value);
+                    self.assign(target, *op, value);
                 }
                 let mut exits = lp.breaks;
                 if live && !matches!(cond.kind, ExprKind::Bool(true)) {
@@ -852,6 +877,7 @@ impl Sema<'_> {
                     .expect("a struct without a fill has a field without one");
                 format!("field '{}' is required", field.name.name)
             }
+            Type::Ptr(_) => "a pointer has no zero value".to_string(),
             // Void and unknown types were already reported.
             _ => return,
         };
@@ -859,68 +885,196 @@ impl Sema<'_> {
         self.error(name.span, message);
     }
 
-    /// Checks `name.fields = value`, or `op=`, and records the field indices in `path`.
-    fn assign(
-        &mut self,
-        name: &Ident,
-        fields: &[Ident],
-        path: &mut Vec<usize>,
-        op: Option<(BinOp, Span)>,
-        value: &mut Expr,
-    ) {
-        let local = self.locals.get(&name.name).map(|l| (l.kind, l.ty));
-        let problem = match local {
-            Some((LocalKind::Var, mut ty)) => {
-                for f in fields {
-                    let Some(k) = self.field_index(ty, f) else {
-                        return;
-                    };
-                    let Type::Struct(i) = ty else {
-                        unreachable!("only structs have fields")
-                    };
-                    let field = &self.structs[i].fields[k];
-                    if field.is_const {
-                        let message = format!("cannot assign to const field '{}'", f.name);
-                        self.error(f.span, message);
-                        return;
-                    }
-                    ty = field.ty;
-                    path.push(k);
-                }
-                if matches!(ty, Type::Named(_)) {
-                    return;
-                }
-                if op.is_none()
-                    && let Some(field) = self.const_field(ty)
-                {
-                    let target = fields.last().unwrap_or(name);
-                    let message = format!(
-                        "cannot assign to '{}': {} has const field '{field}'",
-                        target.name,
-                        self.type_name(ty)
-                    );
-                    self.error(target.span, message);
-                    return;
-                }
-                self.check(value, ty);
-                if let Some((op, op_span)) = op
-                    && !arithmetic(op, ty)
-                    && value.ty == Some(ty)
-                {
-                    self.op_error(op, op_span, ty, ty);
-                }
-                return;
-            }
-            Some((LocalKind::Const, _)) => "cannot assign to const",
-            Some((LocalKind::Param, _)) => "cannot assign to parameter",
-            None => match self.names.get(&name.name) {
-                Some(Name::Const(_)) => "cannot assign to const",
-                Some(Name::Func(_)) => "cannot assign to function",
-                Some(Name::Enum(_) | Name::Struct(_)) => "cannot assign to type",
-                None => "unknown name",
-            },
+    /// Checks `target = value`, or `op=`.
+    fn assign(&mut self, target: &mut Expr, op: Option<(BinOp, Span)>, value: &mut Expr) {
+        let Some(place) = self.place(target, true) else {
+            return;
         };
-        self.error(name.span, format!("{problem} '{}'", name.name));
+        if let Some((span, message)) = place.readonly {
+            self.error(span, message);
+            return;
+        }
+        let ty = place.ty;
+        if op.is_none()
+            && let Some(field) = self.const_field(ty)
+        {
+            let (what, span) = match &target.kind {
+                ExprKind::Name(name) => (format!("'{name}'"), target.span),
+                ExprKind::Field { name, .. } => (format!("'{}'", name.name), name.span),
+                _ => ("the pointee".to_string(), target.span),
+            };
+            let message = format!(
+                "cannot assign to {what}: {} has const field '{field}'",
+                self.type_name(ty)
+            );
+            self.error(span, message);
+            return;
+        }
+        self.check(value, ty);
+        if let Some((op, op_span)) = op
+            && !arithmetic(op, ty)
+            && value.ty == Some(ty)
+        {
+            self.op_error(op, op_span, ty, ty);
+        }
+    }
+
+    /// Types `e`, for which `Expr::is_place` holds, as a place: the operand of `&`, or the target
+    /// of an assignment if `assign`, which doesn't count as a use. Returns `None` after an error.
+    fn place(&mut self, e: &mut Expr, assign: bool) -> Option<Place> {
+        let span = e.span;
+        let (place, value) = match &mut e.kind {
+            ExprKind::Name(name) => self.place_name(name, span, assign)?,
+            ExprKind::Field { base, name, index } => {
+                let base_place = self.place(base, assign)?;
+                if let Type::Ptr(_) = base_place.ty {
+                    self.field_of_pointer(base, name);
+                    return None;
+                }
+                let k = self.field_index(base_place.ty, name)?;
+                *index = Some(k);
+                let Type::Struct(i) = base_place.ty else {
+                    unreachable!("only structs have fields")
+                };
+                let field = &self.structs[i].fields[k];
+                if matches!(field.ty, Type::Named(_)) {
+                    return None;
+                }
+                let readonly = base_place.readonly.or_else(|| {
+                    field.is_const.then(|| {
+                        let message = format!("cannot assign to const field '{}'", name.name);
+                        (name.span, message)
+                    })
+                });
+                let place = Place {
+                    ty: field.ty,
+                    readonly,
+                };
+                (place, None)
+            }
+            ExprKind::Deref { operand } => {
+                let (ptr, p) = self.pointee(operand)?;
+                let readonly = p.is_const.then(|| {
+                    (
+                        span,
+                        format!("cannot assign through {}", self.type_name(ptr)),
+                    )
+                });
+                let place = Place { ty: p.to, readonly };
+                (place, None)
+            }
+            _ => unreachable!("not a place"),
+        };
+        e.ty = Some(place.ty);
+        e.value = value;
+        Some(place)
+    }
+
+    /// A name used as a place, and a global const's value.
+    fn place_name(
+        &mut self,
+        name: &str,
+        span: Span,
+        assign: bool,
+    ) -> Option<(Place, Option<Value>)> {
+        if let Some(local) = self.locals.get_mut(name) {
+            local.used |= !assign;
+            // An unknown type was already reported.
+            if matches!(local.ty, Type::Named(_)) {
+                return None;
+            }
+            let readonly = match local.kind {
+                LocalKind::Var => None,
+                LocalKind::Const => Some(format!("cannot assign to const '{name}'")),
+                LocalKind::Param => Some(format!("cannot assign to parameter '{name}'")),
+            };
+            let place = Place {
+                ty: local.ty,
+                readonly: readonly.map(|m| (span, m)),
+            };
+            return Some((place, None));
+        }
+        let problem = match self.names.get(name) {
+            Some(&Name::Const(i)) => {
+                let (ty, value) = self.global(i, span)?;
+                let readonly = Some((span, format!("cannot assign to const '{name}'")));
+                return Some((Place { ty, readonly }, value));
+            }
+            _ if !assign => {
+                // Reports why the name has no address.
+                self.name(name, span);
+                return None;
+            }
+            Some(Name::Func(_)) => "cannot assign to function",
+            Some(Name::Enum(_) | Name::Struct(_)) => "cannot assign to type",
+            None => "unknown name",
+        };
+        self.error(span, format!("{problem} '{name}'"));
+        None
+    }
+
+    /// Types the operand of `*`, which must be a pointer to a known type. Returns its type and
+    /// what it points to.
+    fn pointee(&mut self, operand: &mut Expr) -> Option<(Type, Pointer)> {
+        let ty = self.expr(operand, None)?;
+        let Type::Ptr(k) = ty else {
+            let message = format!("cannot dereference {}", self.type_name(ty));
+            self.error(operand.span, message);
+            return None;
+        };
+        let p = self.pointers[k];
+        // An unknown type was already reported.
+        if matches!(p.to, Type::Named(_)) {
+            return None;
+        }
+        Some((ty, p))
+    }
+
+    /// Types `&operand`: `*T` if the place can be written, `*const T` if not.
+    fn addr(&mut self, operand: &mut Expr) -> Option<Type> {
+        if !operand.is_place() {
+            // Still checked, for its own errors and the names it uses.
+            if !untyped(operand) {
+                self.expr(operand, None);
+            }
+            self.error(operand.span, "cannot take the address of a temporary value");
+            return None;
+        }
+        let place = self.place(operand, false)?;
+        let p = Pointer {
+            to: place.ty,
+            is_const: place.readonly.is_some(),
+        };
+        Some(ast::pointer(&mut self.pointers, p))
+    }
+
+    /// Reports `base.name` where `base` is a pointer. There's no auto-dereference.
+    fn field_of_pointer(&mut self, base: &Expr, name: &Ident) {
+        let ty = self.type_name(base.ty.expect("typed by the caller"));
+        let message = match &base.kind {
+            ExprKind::Name(p) => format!(
+                "{ty} has no fields; to reach the pointee's field, write '*{p}.{}'",
+                name.name
+            ),
+            _ => format!("{ty} has no fields; dereference it with '*' first"),
+        };
+        self.error(name.span, message);
+    }
+
+    /// The local or parameter that place `e` is stored in, if it isn't reached through a
+    /// pointer, and what it is.
+    fn local_root<'e>(&self, e: &'e Expr) -> Option<(&'static str, &'e str)> {
+        match &e.kind {
+            ExprKind::Name(name) => {
+                let what = match self.locals.get(name)?.kind {
+                    LocalKind::Param => "parameter",
+                    LocalKind::Var | LocalKind::Const => "local",
+                };
+                Some((what, name))
+            }
+            ExprKind::Field { base, .. } => self.local_root(base),
+            _ => None,
+        }
     }
 
     /// The index of field `name` in struct type `ty`, or `None` after reporting why there is none.
@@ -961,7 +1115,15 @@ impl Sema<'_> {
                 let message = format!("cannot return a value from void function '{}'", self.func);
                 self.error(e.span, message);
             }
-            Some(e) => self.check(e, ret),
+            Some(e) => {
+                self.check(e, ret);
+                if let ExprKind::Addr { operand } = &e.kind
+                    && let Some((what, name)) = self.local_root(operand)
+                {
+                    let message = format!("cannot return the address of {what} '{name}'");
+                    self.error(e.span, message);
+                }
+            }
             None if ret != Type::Void => {
                 let message = format!("missing return value of type {}", self.type_name(ret));
                 self.error(span, message);
@@ -1061,6 +1223,7 @@ impl Sema<'_> {
         }
         if let Some(got) = self.expr(e, Some(want))
             && got != want
+            && !self.adds_const(got, want)
         {
             let message = format!(
                 "expected {}, found {}",
@@ -1068,6 +1231,16 @@ impl Sema<'_> {
                 self.type_name(got)
             );
             self.error(e.span, message);
+        }
+    }
+
+    /// Whether `from` is `*T` and `to` is `*const T`, the one implicit conversion.
+    fn adds_const(&self, from: Type, to: Type) -> bool {
+        match (from, to) {
+            (Type::Ptr(a), Type::Ptr(b)) => {
+                self.pointers[a].to == self.pointers[b].to && self.pointers[b].is_const
+            }
+            _ => false,
         }
     }
 
@@ -1090,7 +1263,9 @@ impl Sema<'_> {
                     Type::F32 => text.parse::<f32>().map(f64::from),
                     Type::F64 => text.parse::<f64>(),
                     _ => {
-                        self.error(span, format!("expected {ty}, found float literal"));
+                        let message =
+                            format!("expected {}, found float literal", self.type_name(ty));
+                        self.error(span, message);
                         return None;
                     }
                 }
@@ -1164,6 +1339,10 @@ impl Sema<'_> {
             } => self.struct_lit(*ty, *ty_span, fields)?,
             ExprKind::Field { base, name, index } => {
                 let base_ty = self.expr(base, None)?;
+                if let Type::Ptr(_) = base_ty {
+                    self.field_of_pointer(base, name);
+                    return None;
+                }
                 let k = self.field_index(base_ty, name)?;
                 *index = Some(k);
                 let Type::Struct(i) = base_ty else {
@@ -1179,6 +1358,13 @@ impl Sema<'_> {
                 };
                 (ty, value)
             }
+            ExprKind::Deref { .. } | ExprKind::Addr { .. } if self.const_ctx.is_some() => {
+                let ctx = self.const_ctx.expect("checked by the guard");
+                self.error(span, format!("{ctx} cannot use pointers"));
+                return None;
+            }
+            ExprKind::Deref { operand } => (self.pointee(operand)?.1.to, None),
+            ExprKind::Addr { operand } => (self.addr(operand)?, None),
         };
         e.ty = Some(ty);
         e.value = value;
@@ -1467,7 +1653,7 @@ impl Sema<'_> {
             }
         }
         let ty = ty?;
-        if ty.is_float() || matches!(ty, Type::Struct(_)) {
+        if ty.is_float() || matches!(ty, Type::Struct(_) | Type::Ptr(_)) {
             let message = format!("cannot match on {}", self.type_name(ty));
             self.error(scrutinee.span, message);
             return None;
@@ -1665,10 +1851,13 @@ impl Sema<'_> {
             (Type::Bool, Type::Bool)
         } else if op.is_comparison() {
             let (lt, rt) = self.operands(lhs, rhs, None)?;
-            let allowed = lt.is_integer()
-                || lt.is_float()
-                || (matches!(op, BinOp::Eq | BinOp::Ne) && !matches!(lt, Type::Struct(_)));
-            if lt != rt || !allowed {
+            let equality = matches!(op, BinOp::Eq | BinOp::Ne);
+            let allowed =
+                lt.is_integer() || lt.is_float() || (equality && !matches!(lt, Type::Struct(_)));
+            // `*T` and `*const T` compare as addresses.
+            let same =
+                lt == rt || (equality && (self.adds_const(lt, rt) || self.adds_const(rt, lt)));
+            if !same || !allowed {
                 self.op_error(op, op_span, lt, rt);
                 return None;
             }
@@ -1813,7 +2002,8 @@ impl Sema<'_> {
             return Some(Value::Float(f));
         }
         let Some((_, max)) = ty.range() else {
-            self.error(span, format!("expected {ty}, found integer literal"));
+            let message = format!("expected {}, found integer literal", self.type_name(ty));
+            self.error(span, message);
             return None;
         };
         if ty == Type::Usize && v > USIZE32_MAX {
@@ -1878,7 +2068,7 @@ impl Sema<'_> {
             Some(_) => {}
         }
         if from == to && !literal {
-            self.warning(op_span, format!("redundant cast to {to}"));
+            self.warning(op_span, format!("redundant cast to {}", self.type_name(to)));
         }
         let value = match &operand.value {
             Some(v) if self.untaken == 0 => Some(self.convert(v.clone(), source, to, op_span)),
@@ -1965,7 +2155,9 @@ fn class(ty: Type) -> Option<Class> {
         Type::F32 => Class::Float(24),
         Type::F64 => Class::Float(53),
         Type::Bool => Class::Bool,
-        Type::Void | Type::Named(_) | Type::Enum(_) | Type::Struct(_) => return None,
+        Type::Void | Type::Named(_) | Type::Enum(_) | Type::Struct(_) | Type::Ptr(_) => {
+            return None;
+        }
     })
 }
 
@@ -1973,6 +2165,10 @@ fn class(ty: Type) -> Option<Class> {
 /// every value of `from` stays the same in `to` on every target, so `as` may do it, and `Lossy`
 /// if it needs `as!`.
 fn conversion(from: Type, to: Type) -> Option<Conversion> {
+    // Not even to the same type.
+    if matches!(from, Type::Struct(_) | Type::Ptr(_)) {
+        return None;
+    }
     if from == to {
         return Some(Conversion::Lossless);
     }

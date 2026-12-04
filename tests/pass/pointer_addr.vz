@@ -1,0 +1,53 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 3
+// stdout: 4
+// stdout: 5
+// stdout: 6
+// stdout: 7
+// stdout: 70
+// stdout: 77
+// `&` gives *T for something writable and *const T for something read-only.
+struct Point {
+    x: i32,
+    id: const u32 = 4,
+}
+
+const ORIGIN: Point = Point { x: 7 };
+
+fn of_param(n: i32) -> void {
+    const p: *const i32 = &n;
+    @debug(*p);
+}
+
+fn through_mut(p: *Point) -> *i32 {
+    return &*p.x;
+}
+
+fn through_const(p: *const Point) -> *const i32 {
+    return &*p.x;
+}
+
+run main() -> u8 {
+    var v: i32 = 1;
+    const pv: *i32 = &v;
+    @debug(*pv);
+    const c: i32 = 2;
+    const pc: *const i32 = &c;
+    @debug(*pc);
+    of_param(3);
+    var s: Point = Point { x: 5 };
+    const pid: *const u32 = &s.id;
+    @debug(*pid);
+    const px: *i32 = &s.x;
+    @debug(*px);
+    *through_mut(&s) = 6;
+    @debug(*through_const(&s));
+    const pg: *const i32 = &ORIGIN.x;
+    @debug(*pg);
+    *px = 70;
+    @debug(s.x);
+    @debug(*pg + s.x);
+    return 0;
+}

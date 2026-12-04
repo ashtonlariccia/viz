@@ -1,4 +1,4 @@
-use crate::ast::{Type, UnaryOp, Value};
+use crate::ast::{Pointer, Type, UnaryOp, Value};
 
 pub struct Program {
     pub funcs: Vec<Func>,
@@ -9,6 +9,10 @@ pub struct Program {
     pub structs: Vec<Struct>,
     /// Every struct index, each after the structs it contains by value.
     pub struct_order: Vec<usize>,
+    /// Indexed by `Type::Ptr`.
+    pub pointers: Vec<Pointer>,
+    /// Indexed by `Root::Global`.
+    pub globals: Vec<Global>,
 }
 
 pub struct Enum {
@@ -24,11 +28,28 @@ pub struct Struct {
     pub fields: Vec<(String, Type)>,
 }
 
-/// A temporary, or a field inside it through nested structs: `fields` holds the field index at
-/// each level. Loads and stores go through places, so a place can later start at a pointer.
+/// Where a place starts, then a field inside it through nested structs: `fields` holds the field
+/// index at each level.
+#[derive(Clone)]
 pub struct Place {
-    pub root: Temp,
+    pub root: Root,
     pub fields: Vec<usize>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Root {
+    Temp(Temp),
+    /// What the pointer in the temporary points to.
+    Deref(Temp),
+    /// An index into `Program::globals`.
+    Global(usize),
+}
+
+/// A global const whose address is taken, so it needs storage.
+pub struct Global {
+    pub name: String,
+    pub ty: Type,
+    pub value: Value,
 }
 
 pub struct Func {
@@ -74,6 +95,11 @@ pub enum Inst {
     Store {
         dst: Place,
         src: Temp,
+    },
+    /// The address of a place.
+    Addr {
+        dst: Temp,
+        src: Place,
     },
     Unary {
         op: UnaryOp,

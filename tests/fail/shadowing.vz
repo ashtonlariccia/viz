@@ -1,10 +1,8 @@
-// error: 10:10
-// error: 14:13
-// error: 16:11
-// error: 21:9
-// error: 25:4
-// error: 25:4
-// error: 29:4
+// error: 8:10
+// error: 12:13
+// error: 14:11
+// error: 19:9
+// error: 27:4
 const LIMIT: u8 = 1;
 
 fn total(total: u8) -> u8 {
@@ -22,7 +20,7 @@ fn g(x: u8) -> u8 {
     return x;
 }
 
-fn LIMIT() -> u8 {
+fn limit() -> u8 {
     return 0;
 }
 

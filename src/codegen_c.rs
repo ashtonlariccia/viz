@@ -1,7 +1,7 @@
 use std::fmt::Write;
 
 use crate::ast::{Type, UnaryOp, Value};
-use crate::ir::{BinOp, Enum, Func, Inst, Place, Program, Struct, Term};
+use crate::ir::{BinOp, Enum, Func, Inst, Place, Program, Root, Struct, Term};
 
 const PRELUDE: &str = "\
 #include <inttypes.h>
@@ -83,11 +83,25 @@ pub fn emit(program: &Program) -> String {
     for e in &program.enums {
         enum_defs(&mut out, e);
     }
+    // Every struct is declared first, so a struct can point to one defined after it, or to itself.
+    for s in &program.structs {
+        writeln!(out, "typedef struct vz_{0} vz_{0};", s.name).unwrap();
+    }
     for &i in &program.struct_order {
         struct_def(&mut out, program, &program.structs[i]);
     }
     for &i in &program.struct_order {
         struct_debug(&mut out, program, &program.structs[i]);
+    }
+    for g in &program.globals {
+        writeln!(
+            out,
+            "static const {} vz_{} = {};",
+            ctype_of(program, g.ty),
+            g.name,
+            initializer(program, g.ty, &g.value)
+        )
+        .unwrap();
     }
     for f in &program.funcs {
         writeln!(out, "{};", signature(program, f)).unwrap();
@@ -185,6 +199,7 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
         Inst::Zero { dst } => format!("memset(&t{0}, 0, sizeof t{0});", dst.0),
         Inst::Load { dst, src } => format!("t{} = {};", dst.0, place(p, f, src)),
         Inst::Store { dst, src } => format!("{} = t{};", place(p, f, dst), src.0),
+        Inst::Addr { dst, src } => format!("t{} = &{};", dst.0, place(p, f, src)),
         // Signed overflow is UB in C, and narrow types promote to int, so `+ - *` and
         // negation are done in uint64_t and converted back to the Viz type.
         Inst::Unary {
@@ -262,15 +277,25 @@ fn print(p: &Program, ty: Type, value: &str) -> String {
         Type::F64 => format!("vzrt_debug_float({value}, 0);"),
         Type::Enum(i) => format!("fputs(vzrt_name_{}({value}), stdout);", p.enums[i].name),
         Type::Struct(i) => format!("vzrt_debug_{}({value});", p.structs[i].name),
+        // Not `%p`, whose format varies by libc.
+        Type::Ptr(_) => format!("printf(\"0x%\" PRIxPTR, (uintptr_t){value});"),
         ty if ty.is_signed() => format!("printf(\"%\" PRId64, (int64_t){value});"),
         _ => format!("printf(\"%\" PRIu64, (uint64_t){value});"),
     }
 }
 
-/// The C lvalue for a place: the temporary, then each field's member.
+/// The C lvalue for a place: its root, then each field's member.
 fn place(p: &Program, f: &Func, place: &Place) -> String {
-    let mut c = format!("t{}", place.root.0);
-    let mut ty = f.temps[place.root.0];
+    let (mut c, mut ty) = match place.root {
+        Root::Temp(t) => (format!("t{}", t.0), f.temps[t.0]),
+        Root::Deref(t) => {
+            let Type::Ptr(k) = f.temps[t.0] else {
+                unreachable!("only pointers are dereferenced")
+            };
+            (format!("(*t{})", t.0), p.pointers[k].to)
+        }
+        Root::Global(i) => (format!("vz_{}", p.globals[i].name), p.globals[i].ty),
+    };
     for &k in &place.fields {
         let Type::Struct(i) = ty else {
             unreachable!("only structs have fields")
@@ -305,6 +330,24 @@ fn set(p: &Program, stmts: &mut Vec<String>, target: String, ty: Type, value: &V
     }
 }
 
+/// A C initializer for `value`, of type `ty`, made of constant expressions only, as a static
+/// object needs.
+fn initializer(p: &Program, ty: Type, value: &Value) -> String {
+    match (ty, value) {
+        (Type::Struct(i), Value::Struct(fields)) => {
+            let fields: Vec<String> = p.structs[i]
+                .fields
+                .iter()
+                .zip(fields)
+                .map(|((_, field_ty), v)| initializer(p, *field_ty, v))
+                .collect();
+            format!("{{ {} }}", fields.join(", "))
+        }
+        (Type::Enum(i), _) => literal(p.enums[i].backing, value.clone()),
+        _ => literal(ty, value.clone()),
+    }
+}
+
 /// The C constant for enum `i`'s variant with value `v`.
 fn variant(p: &Program, i: usize, v: i128) -> String {
     let e = &p.enums[i];
@@ -321,6 +364,11 @@ fn ctype_of(p: &Program, ty: Type) -> String {
     match ty {
         Type::Enum(i) => format!("vz_{}", p.enums[i].name),
         Type::Struct(i) => format!("vz_{}", p.structs[i].name),
+        Type::Ptr(k) => {
+            let to = p.pointers[k].to;
+            let qualifier = if p.pointers[k].is_const { " const" } else { "" };
+            format!("{}{qualifier} *", ctype_of(p, to))
+        }
         _ => ctype(ty).to_string(),
     }
 }
@@ -361,11 +409,11 @@ fn enum_defs(out: &mut String, e: &Enum) {
 }
 
 fn struct_def(out: &mut String, p: &Program, s: &Struct) {
-    writeln!(out, "typedef struct vz_{0} {{", s.name).unwrap();
+    writeln!(out, "struct vz_{} {{", s.name).unwrap();
     for (name, ty) in &s.fields {
         writeln!(out, "    {} vz_{name};", ctype_of(p, *ty)).unwrap();
     }
-    writeln!(out, "}} vz_{};\n", s.name).unwrap();
+    writeln!(out, "}};\n").unwrap();
 }
 
 /// Prints a struct as `Point { x: 1, y: 2 }`, without a newline.
@@ -437,7 +485,7 @@ fn ctype(ty: Type) -> &'static str {
         Type::F32 => "float",
         Type::F64 => "double",
         Type::Void => "void",
-        Type::Named(_) | Type::Enum(_) | Type::Struct(_) => {
+        Type::Named(_) | Type::Enum(_) | Type::Struct(_) | Type::Ptr(_) => {
             unreachable!("user types go through ctype_of")
         }
     }

@@ -1,0 +1,42 @@
+// error: 26:15
+// error: 27:15
+// error: 28:15
+// error: 29:18
+// error: 30:12
+// error: 31:12
+// error: 32:15
+// error: 33:14
+// error: 34:15
+// error: 35:15
+// error: 36:14
+// error: 37:17
+// error: 38:12
+// Pointers compare for equality with the same pointee type, and support nothing else. The struct
+// casts and comparison at the end used to crash the compiler.
+struct Point {
+    x: i32,
+}
+
+run main() -> u8 {
+    var a: i32 = 1;
+    var b: u8 = 2;
+    var s: Point = Point { x: 1 };
+    const pa: *i32 = &a;
+    const pb: *u8 = &b;
+    @debug(pa == pb);
+    @debug(pa < pa);
+    @debug(pa + pa);
+    @debug(pa == 0);
+    @debug(-pa);
+    @debug(!pa);
+    @debug(pa as u64);
+    @debug(a as *i32);
+    @debug(pa as *i32);
+    @debug(pa as *const i32);
+    @debug(s as Point);
+    @debug(s == 5);
+    match (pa) {
+        else => @debug(a),
+    }
+    return 0;
+}

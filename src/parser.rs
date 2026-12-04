@@ -1,6 +1,6 @@
 use crate::ast::{
     Arm, BinOp, Enum, Expr, ExprKind, Field, FieldInit, Func, Global, Ident, Param, Pattern,
-    PatternKind, Program, Stmt, StmtKind, Struct, Type, UnaryOp, Variant,
+    PatternKind, Pointer, Program, Stmt, StmtKind, Struct, Type, UnaryOp, Variant, pointer,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::token::{Token, TokenKind};
@@ -12,6 +12,7 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         pos: 0,
         diags,
         type_names: Vec::new(),
+        pointers: Vec::new(),
     };
     let mut program = Program {
         funcs: Vec::new(),
@@ -19,6 +20,7 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         enums: Vec::new(),
         structs: Vec::new(),
         type_names: Vec::new(),
+        pointers: Vec::new(),
         struct_order: Vec::new(),
     };
     while p.peek() != TokenKind::Eof {
@@ -35,6 +37,7 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         }
     }
     program.type_names = p.type_names;
+    program.pointers = p.pointers;
     program
 }
 
@@ -44,6 +47,7 @@ struct Parser<'a> {
     pos: usize,
     diags: &'a mut Vec<Diagnostic>,
     type_names: Vec<String>,
+    pointers: Vec<Pointer>,
 }
 
 /// Whether a token starts a top-level item, where error recovery stops.
@@ -236,6 +240,23 @@ impl Parser<'_> {
 
     fn ty(&mut self) -> Result<(Type, Span), Diagnostic> {
         let t = self.tokens[self.pos];
+        if t.kind == TokenKind::Star {
+            self.next();
+            let is_const = self.peek() == TokenKind::Const;
+            if is_const {
+                self.next();
+            }
+            let (to, to_span) = self.ty()?;
+            if to == Type::Void {
+                self.diags
+                    .push(Diagnostic::error(to_span, "cannot point to void"));
+            }
+            let span = Span {
+                start: t.span.start,
+                end: to_span.end,
+            };
+            return Ok((pointer(&mut self.pointers, Pointer { to, is_const }), span));
+        }
         let ty = match t.kind {
             TokenKind::I8 => Type::I8,
             TokenKind::I16 => Type::I16,
@@ -411,9 +432,11 @@ impl Parser<'_> {
                 self.next();
                 StmtKind::Continue
             }
-            _ if self.at_assignment() => self.assignment()?,
             _ => {
                 let e = self.expr()?;
+                if e.is_place() && self.at_assign_op() {
+                    return self.assignment_rest(e);
+                }
                 if !matches!(e.kind, ExprKind::Call { .. } | ExprKind::Builtin { .. }) {
                     return Err(Diagnostic::error(
                         e.span,
@@ -425,41 +448,26 @@ impl Parser<'_> {
         })
     }
 
-    /// Whether a name and optional field path come next, followed by `=` or `op=`.
-    fn at_assignment(&self) -> bool {
-        if self.peek() != TokenKind::Ident {
-            return false;
-        }
-        let mut i = self.pos + 1;
-        while self.tokens[i].kind == TokenKind::Dot && self.tokens[i + 1].kind == TokenKind::Ident {
-            i += 2;
-        }
-        let next = self.tokens[i].kind;
-        next == TokenKind::Eq || compound_op(next).is_some()
+    fn at_assign_op(&self) -> bool {
+        self.peek() == TokenKind::Eq || compound_op(self.peek()).is_some()
     }
 
-    /// `target = value` or `target op= value`, without the `;`. The target is a name, then
-    /// optional `.field`s.
+    /// `target = value` or `target op= value`, without the `;`.
     fn assignment(&mut self) -> Result<StmtKind, Diagnostic> {
-        if !self.at_assignment() {
-            return Err(self.error_here("expected assignment"));
+        let start = self.tokens[self.pos].span;
+        let target = self.expr()?;
+        if !target.is_place() || !self.at_assign_op() {
+            return Err(Diagnostic::error(start, "expected assignment"));
         }
-        let name = self.ident("name")?;
-        let mut fields = Vec::new();
-        while self.peek() == TokenKind::Dot {
-            self.next();
-            fields.push(self.ident("field name")?);
-        }
+        self.assignment_rest(target)
+    }
+
+    /// The `=` or `op=` and the value after an assignment's target.
+    fn assignment_rest(&mut self, target: Expr) -> Result<StmtKind, Diagnostic> {
         let t = self.next();
         let op = compound_op(t.kind).map(|op| (op, t.span));
         let value = self.expr()?;
-        Ok(StmtKind::Assign {
-            name,
-            fields,
-            path: Vec::new(),
-            op,
-            value,
-        })
+        Ok(StmtKind::Assign { target, op, value })
     }
 
     fn if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -755,28 +763,36 @@ impl Parser<'_> {
         Ok(e)
     }
 
+    /// `-`, `!` and `&`. The operand of `&` is everything after it at this level, so `&s.x` is
+    /// the address of field `x`.
     fn unary(&mut self) -> Result<Expr, Diagnostic> {
         let op = match self.peek() {
-            TokenKind::Minus => UnaryOp::Neg,
-            TokenKind::Bang => UnaryOp::Not,
+            TokenKind::Minus => Some(UnaryOp::Neg),
+            TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::Amp => None,
             _ => return self.postfix(),
         };
         let start = self.next().span.start;
-        let operand = self.unary()?;
+        let operand = Box::new(self.unary()?);
         let span = Span {
             start,
             end: operand.span.end,
         };
-        let kind = ExprKind::Unary {
-            op,
-            operand: Box::new(operand),
+        let kind = match op {
+            Some(op) => ExprKind::Unary { op, operand },
+            None => ExprKind::Addr { operand },
         };
         Ok(Expr::new(kind, span))
     }
 
-    /// A primary expression and any `.field`s after it, which bind tighter than unary operators.
+    /// A primary expression or a dereference, then any `.field`s, which bind tighter than unary
+    /// operators.
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
-        let mut e = self.primary()?;
+        let mut e = if self.peek() == TokenKind::Star {
+            self.deref()?
+        } else {
+            self.primary()?
+        };
         while self.peek() == TokenKind::Dot {
             self.next();
             let name = self.ident("field name")?;
@@ -792,6 +808,25 @@ impl Parser<'_> {
             e = Expr::new(kind, span);
         }
         Ok(e)
+    }
+
+    /// `*` and the nearest operand: another dereference or a primary expression, but not the
+    /// `.field`s after it, so `*p.x` is `(*p).x`.
+    fn deref(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.next().span.start;
+        let operand = if self.peek() == TokenKind::Star {
+            self.deref()?
+        } else {
+            self.primary()?
+        };
+        let span = Span {
+            start,
+            end: operand.span.end,
+        };
+        let kind = ExprKind::Deref {
+            operand: Box::new(operand),
+        };
+        Ok(Expr::new(kind, span))
     }
 
     /// `Name { field: value, ... }`, after the name at `ty_span`.
@@ -967,4 +1002,139 @@ fn binop(kind: TokenKind) -> Option<(BinOp, u8)> {
         TokenKind::Percent => (BinOp::Rem, 5),
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lexer;
+
+    /// Parses `src` as the body of a function and returns its statements and pointer types.
+    fn body(src: &str) -> (Vec<Stmt>, Vec<Pointer>) {
+        let src = format!("fn f() -> void {{ {src} }}");
+        let mut diags = Vec::new();
+        let tokens = lexer::lex(&src, &mut diags);
+        let mut program = parse(&src, &tokens, &mut diags);
+        let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
+        assert!(messages.is_empty(), "{messages:?}");
+        (program.funcs.remove(0).body, program.pointers)
+    }
+
+    /// The expression `src` as an s-expression.
+    fn expr(src: &str) -> String {
+        let (mut stmts, _) = body(&format!("return {src};"));
+        let StmtKind::Return(Some(e)) = stmts.remove(0).kind else {
+            unreachable!("a return statement")
+        };
+        show(&e)
+    }
+
+    /// The target of the assignment statement `src`, as an s-expression.
+    fn target(src: &str) -> String {
+        let (mut stmts, _) = body(src);
+        let StmtKind::Assign { target, .. } = stmts.remove(0).kind else {
+            panic!("not an assignment: {src}")
+        };
+        show(&target)
+    }
+
+    fn show(e: &Expr) -> String {
+        match &e.kind {
+            ExprKind::Name(n) => n.clone(),
+            ExprKind::Int(v) => v.to_string(),
+            ExprKind::Call { name, args } => {
+                let args: Vec<String> = args.iter().map(show).collect();
+                format!("{}({})", name.name, args.join(" "))
+            }
+            ExprKind::Field { base, name, .. } => format!("(. {} {})", show(base), name.name),
+            ExprKind::Deref { operand } => format!("(deref {})", show(operand)),
+            ExprKind::Addr { operand } => format!("(addr {})", show(operand)),
+            ExprKind::Unary { op, operand } => {
+                let op = match op {
+                    UnaryOp::Neg => "-",
+                    UnaryOp::Not => "!",
+                };
+                format!("({op} {})", show(operand))
+            }
+            ExprKind::Binary { op, lhs, rhs, .. } => {
+                format!("({op} {} {})", show(lhs), show(rhs))
+            }
+            ExprKind::Cast { operand, .. } => format!("(as {})", show(operand)),
+            _ => unreachable!("not used in these tests"),
+        }
+    }
+
+    #[test]
+    fn deref_binds_before_fields() {
+        assert_eq!(expr("*p"), "(deref p)");
+        assert_eq!(expr("*p.x"), "(. (deref p) x)");
+        assert_eq!(expr("*p.x.y"), "(. (. (deref p) x) y)");
+        assert_eq!(expr("*f().x"), "(. (deref f()) x)");
+        assert_eq!(expr("*(s.ptr)"), "(deref (. s ptr))");
+        assert_eq!(
+            expr("*(*a.next).value"),
+            "(. (deref (. (deref a) next)) value)"
+        );
+        assert_eq!(expr("**pp"), "(deref (deref pp))");
+        assert_eq!(expr("**pp.x"), "(. (deref (deref pp)) x)");
+    }
+
+    #[test]
+    fn deref_and_binary_star() {
+        assert_eq!(expr("a * *p"), "(* a (deref p))");
+        assert_eq!(expr("a**p"), "(* a (deref p))");
+        assert_eq!(expr("*p * *q"), "(* (deref p) (deref q))");
+        assert_eq!(expr("*r.w * *r.h"), "(* (. (deref r) w) (. (deref r) h))");
+        assert_eq!(expr("*p + 1"), "(+ (deref p) 1)");
+        assert_eq!(expr("-*p"), "(- (deref p))");
+        assert_eq!(expr("!*p.ok"), "(! (. (deref p) ok))");
+        assert_eq!(expr("*p.x as i64"), "(as (. (deref p) x))");
+    }
+
+    #[test]
+    fn addr_takes_the_whole_chain() {
+        assert_eq!(expr("&x"), "(addr x)");
+        assert_eq!(expr("&s.x"), "(addr (. s x))");
+        assert_eq!(expr("&s.origin.x"), "(addr (. (. s origin) x))");
+        assert_eq!(expr("&*p.x"), "(addr (. (deref p) x))");
+        assert_eq!(expr("&*p"), "(addr (deref p))");
+        assert_eq!(expr("&f().x"), "(addr (. f() x))");
+        assert_eq!(expr("&a == &b"), "(== (addr a) (addr b))");
+        assert_eq!(expr("f(&x, &s.y)"), "f((addr x) (addr (. s y)))");
+    }
+
+    #[test]
+    fn assignment_targets() {
+        assert_eq!(target("x = 1;"), "x");
+        assert_eq!(target("s.a.b = 1;"), "(. (. s a) b)");
+        assert_eq!(target("*p = 1;"), "(deref p)");
+        assert_eq!(target("*p.x = 1;"), "(. (deref p) x)");
+        assert_eq!(target("*p.x += 1;"), "(. (deref p) x)");
+        assert_eq!(target("**pp = 1;"), "(deref (deref pp))");
+        assert_eq!(target("*(s.ptr) = 1;"), "(deref (. s ptr))");
+        assert_eq!(target("*p *= *q;"), "(deref p)");
+    }
+
+    #[test]
+    fn pointer_types() {
+        let (stmts, pointers) =
+            body("var a: **i32 = x; var b: *const *i32 = x; var c: **const i32 = x;");
+        let show = |ty: Type| {
+            let mut s = String::new();
+            let mut ty = ty;
+            while let Type::Ptr(k) = ty {
+                s.push_str(if pointers[k].is_const { "*const " } else { "*" });
+                ty = pointers[k].to;
+            }
+            s + &ty.to_string()
+        };
+        let types: Vec<String> = stmts
+            .iter()
+            .map(|s| match s.kind {
+                StmtKind::Local { ty, .. } => show(ty),
+                _ => unreachable!("only locals"),
+            })
+            .collect();
+        assert_eq!(types, ["**i32", "*const *i32", "**const i32"]);
+    }
 }

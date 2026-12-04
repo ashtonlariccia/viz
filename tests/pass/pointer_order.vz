@@ -1,0 +1,42 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 12
+// stdout: 103
+// stdout: 4
+// stdout: 3
+// Evaluation stays left to right when a call writes through a pointer: an assignment's target
+// comes before its value, and a variable is read where it appears.
+fn pick(p: *i32) -> *i32 {
+    @debug(1 as i32);
+    return p;
+}
+
+fn compute() -> i32 {
+    @debug(2 as i32);
+    return 12;
+}
+
+fn bump(p: *i32) -> i32 {
+    *p += 100;
+    return 1;
+}
+
+fn second(a: i32, b: i32) -> i32 {
+    return a * 0 + b;
+}
+
+run main() -> u8 {
+    var x: i32 = 0;
+    *pick(&x) = compute();
+    @debug(x);
+    // The old x (12) plus bump's 1, then bump's write is overwritten: 13, not 113.
+    x += bump(&x);
+    @debug(x + 90);
+    // `x` is read before `bump` writes it.
+    var y: i32 = 3;
+    @debug(y + bump(&y));
+    // Arguments run in order: bump makes y 203 before the second argument reads it.
+    @debug(second(bump(&y), y) - 200);
+    return 0;
+}

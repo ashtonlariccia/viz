@@ -169,6 +169,7 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                     (b'<', _) => (TokenKind::Lt, 1),
                     (b'>', _) => (TokenKind::Gt, 1),
                     (b'|', _) => (TokenKind::Pipe, 1),
+                    (b'&', _) => (TokenKind::Amp, 1),
                     _ => {
                         i += 1;
                         let span = Span { start, end: i };

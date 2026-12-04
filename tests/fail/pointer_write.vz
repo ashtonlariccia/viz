@@ -1,0 +1,55 @@
+// error: 22:5
+// error: 23:5
+// error: 27:8
+// error: 28:14
+// error: 31:5
+// error: 32:8
+// error: 37:5
+// error: 43:14
+// Writing needs *T all the way, and whole-struct assignment needs no const field inside.
+struct Inner {
+    fixed: const u8 = 1,
+    free: u8,
+}
+
+struct Server {
+    id: const u32,
+    port: u16,
+    inner: Inner,
+}
+
+fn through_const(s: *const Server) -> void {
+    *s.port = 80;
+    *s.inner.free += 1;
+}
+
+fn const_fields(s: *Server, other: Server) -> void {
+    *s.id = 2;
+    *s.inner.fixed = 3;
+    *s.port = 80;
+    *s.inner.free += 1;
+    *s = other;
+    *s.inner = other.inner;
+    @debug(other.port);
+}
+
+fn nested(pp: *const *i32, q: *i32) -> void {
+    *pp = q;
+    **pp = 5;
+    @debug(*q);
+}
+
+fn auto_deref(s: *Server) -> u16 {
+    return s.port;
+}
+
+run main() -> u8 {
+    var s: Server = Server { id: 1 };
+    var n: i32 = 1;
+    var p: *i32 = &n;
+    nested(&p, &n);
+    through_const(&s);
+    const_fields(&s, s);
+    @debug(auto_deref(&s));
+    return 0;
+}

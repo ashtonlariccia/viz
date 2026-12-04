@@ -1,0 +1,35 @@
+// error: 12:20
+// error: 16:10
+// error: 17:20
+// warning: 19:12
+// error: 19:15
+// error: 25:42
+// error: 30:13
+// Pointer declarations that aren't allowed, and pointers in constant expressions.
+struct Node {
+    value: i32,
+    next: *Node,
+    other: *Node = 0,
+}
+
+const LIMIT: i32 = 5;
+const P: *const i32 = &LIMIT;
+const DEREF: i32 = *(&LIMIT);
+
+fn unknown(p: *Missing) -> void {
+}
+
+fn branches(c: bool) -> *const i32 {
+    var x: i32 = 1;
+    const k: i32 = 2;
+    const p: *const i32 = if (c) &x else &k;
+    return p;
+}
+
+fn not_a_pointer(n: i32) -> i32 {
+    return *n;
+}
+
+run main() -> u8 {
+    return 0;
+}

@@ -1,0 +1,18 @@
+// error: 10:5
+// error: 12:5
+// error: 14:5
+// error: 15:5
+// Repointing a const binding, or writing through a *const, is rejected.
+run main() -> u8 {
+    var a: i32 = 1;
+    var b: i32 = 2;
+    var q: *const i32 = &a;
+    *q = 3;
+    const r: *i32 = &a;
+    r = &b;
+    const s: *const i32 = &a;
+    s = &b;
+    *s = 4;
+    @debug(*r + b);
+    return 0;
+}

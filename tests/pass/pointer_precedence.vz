@@ -1,0 +1,75 @@
+// expect: 0
+// stdout: 3
+// stdout: 4
+// stdout: 3
+// stdout: 7
+// stdout: 3
+// stdout: 14
+// stdout: 30
+// stdout: 40
+// stdout: 50
+// stdout: 21
+// Prefix `*` binds to the nearest operand, then `.field` applies; `&` takes the whole chain.
+struct Inner {
+    y: i32,
+}
+
+struct Outer {
+    x: i32,
+    inner: Inner,
+    ptr: *i32,
+}
+
+struct Node {
+    value: i32,
+    next: *Node,
+}
+
+struct Head {
+    first: *Item,
+}
+
+struct Item {
+    value: i32,
+}
+
+fn pick(o: *Outer) -> *Outer {
+    return o;
+}
+
+// A struct may point to its own type. There's no way to end such a chain yet, so this is
+// compiled but never called.
+fn second(a: *const Node) -> i32 {
+    return *(*a.next).value;
+}
+
+fn first_value(h: *const Head) -> i32 {
+    return *(*h.first).value;
+}
+
+run main() -> u8 {
+    var n: i32 = 7;
+    var o: Outer = Outer { x: 3, inner: Inner { y: 4 }, ptr: &n };
+    const p: *Outer = &o;
+    @debug(*p.x);
+    @debug(*p.inner.y);
+    @debug(*pick(p).x);
+    @debug(*(o.ptr));
+    const pp: *const *Outer = &p;
+    @debug(**pp.x);
+    const a: i32 = 2;
+    const pn: *i32 = &n;
+    @debug(a * *pn);
+    const px: *i32 = &o.x;
+    *px = 30;
+    @debug(o.x);
+    const py: *i32 = &*p.inner.y;
+    *py = 40;
+    @debug(o.inner.y);
+    *(o.ptr) = 50;
+    @debug(n);
+    var item: Item = Item { value: 21 };
+    const h: Head = Head { first: &item };
+    @debug(first_value(&h));
+    return 0;
+}

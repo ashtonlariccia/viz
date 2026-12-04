@@ -1,0 +1,41 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 3
+// stdout: 4
+// stdout: 5
+// stdout: true
+// *T converts to *const T as an argument, in an assignment, an initializer, a struct literal
+// field and a return value.
+struct View {
+    target: *const i32,
+}
+
+fn read(p: *const i32) -> i32 {
+    return *p;
+}
+
+fn widen(p: *i32) -> *const i32 {
+    return p;
+}
+
+run main() -> u8 {
+    var a: i32 = 1;
+    var b: i32 = 2;
+    const pa: *i32 = &a;
+    @debug(read(pa));
+    var q: *const i32 = pa;
+    const pb: *i32 = &b;
+    q = pb;
+    @debug(*q);
+    *pb = 3;
+    @debug(*q);
+    const v: View = View { target: pa };
+    a = 4;
+    @debug(*(v.target));
+    b = 5;
+    @debug(*widen(pb));
+    // Same address, so equal, even though the types differ in const.
+    @debug(widen(pa) == pa);
+    return 0;
+}

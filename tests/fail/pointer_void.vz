@@ -1,0 +1,9 @@
+// error: 4:10
+// error: 4:27
+// A pointer can't point to void.
+fn f(p: *void, q: **const void) -> void {
+}
+
+run main() -> u8 {
+    return 0;
+}

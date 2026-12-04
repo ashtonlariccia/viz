@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{self, Arm, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value};
-use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Temp, Term};
+use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Temp, Term};
 
 pub fn lower(program: &ast::Program) -> Program {
     let run = program
@@ -34,22 +34,26 @@ pub fn lower(program: &ast::Program) -> Program {
                 .collect(),
         })
         .collect();
+    let mut globals = Vec::new();
     Program {
         funcs: program
             .funcs
             .iter()
-            .map(|f| lower_func(program, f))
+            .map(|f| lower_func(program, f, &mut globals))
             .collect(),
         run: run.name.name.clone(),
         enums,
         structs,
         struct_order: program.struct_order.clone(),
+        pointers: program.pointers.clone(),
+        globals,
     }
 }
 
-fn lower_func(program: &ast::Program, f: &ast::Func) -> Func {
+fn lower_func(program: &ast::Program, f: &ast::Func, globals: &mut Vec<ir::Global>) -> Func {
     let mut b = Builder {
         program,
+        globals,
         temps: Vec::new(),
         blocks: vec![(Vec::new(), None)],
         current: Some(0),
@@ -83,6 +87,7 @@ fn lower_func(program: &ast::Program, f: &ast::Func) -> Func {
 
 struct Builder<'a> {
     program: &'a ast::Program,
+    globals: &'a mut Vec<ir::Global>,
     temps: Vec<Type>,
     blocks: Vec<(Vec<Inst>, Option<Term>)>,
     /// The block being filled, or `None` after a terminator, where code is unreachable.
@@ -160,40 +165,24 @@ impl<'a> Builder<'a> {
                 self.push(Inst::Copy { dst, src });
                 self.locals.insert(&name.name, dst);
             }
-            StmtKind::Assign {
-                name,
-                path,
-                op,
-                value,
-                ..
-            } => {
-                let local = self.locals[name.name.as_str()];
-                let src = self.expr(value);
-                if path.is_empty() {
-                    let src = match op {
-                        Some((op, _)) => self.binary(*op, self.temps[local.0], local, src),
-                        None => src,
-                    };
-                    self.push(Inst::Copy { dst: local, src });
-                    return;
-                }
-                let place = || Place {
-                    root: local,
-                    fields: path.clone(),
-                };
+            StmtKind::Assign { target, op, value } => {
+                // Left to right: the target's address, then its old value for `op=`, then the
+                // value.
+                let dst = self.place(target);
                 let src = match op {
                     Some((op, _)) => {
-                        let ty = self.temps[src.0];
+                        let ty = target.ty.expect("sema types every expression");
                         let old = self.temp(ty);
                         self.push(Inst::Load {
                             dst: old,
-                            src: place(),
+                            src: dst.clone(),
                         });
+                        let src = self.expr(value);
                         self.binary(*op, ty, old, src)
                     }
-                    None => src,
+                    None => self.expr(value),
                 };
-                self.push(Inst::Store { dst: place(), src });
+                self.push(Inst::Store { dst, src });
             }
             StmtKind::Return(value) => {
                 let t = value.as_ref().map(|e| self.expr(e));
@@ -358,7 +347,7 @@ impl<'a> Builder<'a> {
                     let src = self.constant(field.ty, fill);
                     self.push(Inst::Store {
                         dst: Place {
-                            root: dst,
+                            root: Root::Temp(dst),
                             fields: vec![k],
                         },
                         src,
@@ -369,7 +358,7 @@ impl<'a> Builder<'a> {
                     let src = self.expr(&f.value);
                     self.push(Inst::Store {
                         dst: Place {
-                            root: dst,
+                            root: Root::Temp(dst),
                             fields: vec![f.index.expect("sema sets every field index")],
                         },
                         src,
@@ -377,30 +366,30 @@ impl<'a> Builder<'a> {
                 }
                 dst
             }
-            ExprKind::Field { .. } => {
-                // `a.b.c` loads once from `a`, through the whole path.
-                let mut path = Vec::new();
-                let mut base = e;
-                while let ExprKind::Field {
-                    base: inner, index, ..
-                } = &base.kind
-                {
-                    path.push(index.expect("sema sets every field index"));
-                    base = inner;
-                }
-                path.reverse();
-                let root = self.expr(base);
+            // `a.b.c` and `*p.x` load once, through the whole path.
+            ExprKind::Field { .. } | ExprKind::Deref { .. } => {
+                let src = self.place(e);
                 let dst = self.temp(ty);
-                self.push(Inst::Load {
-                    dst,
-                    src: Place { root, fields: path },
-                });
+                self.push(Inst::Load { dst, src });
+                dst
+            }
+            ExprKind::Addr { operand } => {
+                let src = self.place(operand);
+                let dst = self.temp(ty);
+                self.push(Inst::Addr { dst, src });
                 dst
             }
             ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Char(_) | ExprKind::Bool(_) => {
                 unreachable!("literals are constant")
             }
-            ExprKind::Name(name) => self.locals[name.as_str()],
+            // A copy, so a write through a pointer later in the expression doesn't change what
+            // was read.
+            ExprKind::Name(name) => {
+                let src = self.locals[name.as_str()];
+                let dst = self.temp(ty);
+                self.push(Inst::Copy { dst, src });
+                dst
+            }
             ExprKind::Call { .. } => self.call(e).expect("sema rejects void calls as values"),
             ExprKind::Builtin { .. } => unreachable!("sema rejects void builtins as values"),
             ExprKind::Unary { op, operand } => {
@@ -487,6 +476,44 @@ impl<'a> Builder<'a> {
                 self.binary(*op, ty, l, r)
             }
         }
+    }
+
+    /// Evaluates what place `e` needs: the pointer for a dereference, or the value for a field of
+    /// something that isn't a place, like a call result. Every local is a C variable, so it has
+    /// an address.
+    fn place(&mut self, e: &Expr) -> Place {
+        let root = match &e.kind {
+            ExprKind::Name(name) => match self.locals.get(name.as_str()) {
+                Some(&t) => Root::Temp(t),
+                None => Root::Global(self.global(name, e)),
+            },
+            ExprKind::Field { base, index, .. } => {
+                let mut place = self.place(base);
+                place
+                    .fields
+                    .push(index.expect("sema sets every field index"));
+                return place;
+            }
+            ExprKind::Deref { operand } => Root::Deref(self.expr(operand)),
+            _ => Root::Temp(self.expr(e)),
+        };
+        Place {
+            root,
+            fields: Vec::new(),
+        }
+    }
+
+    /// The global const `name`, given storage the first time its address is taken.
+    fn global(&mut self, name: &str, e: &Expr) -> usize {
+        if let Some(i) = self.globals.iter().position(|g| g.name == name) {
+            return i;
+        }
+        self.globals.push(ir::Global {
+            name: name.to_string(),
+            ty: e.ty.expect("sema types every expression"),
+            value: e.value.clone().expect("sema folds every global const"),
+        });
+        self.globals.len() - 1
     }
 
     /// Evaluates the scrutinee once, then tests the patterns in source order. Ends the current

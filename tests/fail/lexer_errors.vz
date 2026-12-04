@@ -12,6 +12,6 @@ run main() -> u8 {
     'a
     é
     $
-    &
+    ~
     return 0;
 }

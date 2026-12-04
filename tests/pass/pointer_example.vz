@@ -1,0 +1,24 @@
+// expect: 0
+// stdout: 12.0
+// stdout: 3.0
+// stdout: 4.0
+// The example from v0.4.2.md: modifying a caller's struct fields through a *T parameter.
+struct Rect { w: f64, h: f64 }
+
+fn grow(r: *Rect, by: f64) -> void {
+    *r.w += by;            // (*r).w
+    *r.h += by;
+}
+
+fn area(r: *const Rect) -> f64 {
+    return *r.w * *r.h;    // (*r).w times (*r).h
+}
+
+run main() -> u8 {
+    var box: Rect = Rect { w: 2.0, h: 3.0 };
+    grow(&box, 1.0);
+    @debug(area(&box));    // 12.0
+    @debug(box.w);
+    @debug(box.h);
+    return 0;
+}

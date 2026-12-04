@@ -1,0 +1,30 @@
+// expect: 0
+// stdout: 20
+// stdout: 11
+// stdout: 20
+// stdout: 20
+// stdout: 11
+// Each binding and pointer type allows what its row in the table allows.
+run main() -> u8 {
+    var a: i32 = 1;
+    var b: i32 = 2;
+    // var *T: repoint and write.
+    var p: *i32 = &a;
+    *p = 10;
+    p = &b;
+    *p = 20;
+    // var *const T: repoint and read.
+    var q: *const i32 = &a;
+    q = &b;
+    @debug(*q);
+    // const *T: write.
+    const r: *i32 = &a;
+    *r += 1;
+    @debug(a);
+    // const *const T: read.
+    const s: *const i32 = &b;
+    @debug(*s);
+    @debug(*p);
+    @debug(*r);
+    return 0;
+}

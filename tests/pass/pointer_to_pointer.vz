@@ -1,0 +1,34 @@
+// expect: 0
+// stdout: 5
+// stdout: 6
+// stdout: 7
+// stdout: 8
+// Writing through **i32, and through the *i32 that a *const *i32 points to.
+fn set(pp: **i32, v: i32) -> void {
+    **pp = v;
+}
+
+fn set_inner(pp: *const *i32, v: i32) -> void {
+    **pp = v;
+}
+
+fn repoint(pp: **i32, to: *i32) -> void {
+    *pp = to;
+}
+
+run main() -> u8 {
+    var a: i32 = 1;
+    var b: i32 = 2;
+    var p: *i32 = &a;
+    set(&p, 5);
+    @debug(a);
+    set_inner(&p, 6);
+    @debug(a);
+    repoint(&p, &b);
+    **(&p) = 7;
+    @debug(b);
+    const pp: **i32 = &p;
+    **pp += 1;
+    @debug(*p);
+    return 0;
+}

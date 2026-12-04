@@ -1,0 +1,29 @@
+// expect: 0
+// stdout: true
+// stdout: false
+// stdout: false
+// stdout: true
+// stdout: true
+// stdout: true
+// `==` and `!=` compare addresses.
+struct Pair {
+    a: i32,
+    b: i32,
+}
+
+run main() -> u8 {
+    var x: i32 = 1;
+    var y: i32 = 1;
+    const p: *i32 = &x;
+    const q: *const i32 = &x;
+    const r: *i32 = &y;
+    @debug(p == q);
+    @debug(p == r);
+    @debug(p != q);
+    @debug(q != r);
+    var s: Pair = Pair {};
+    @debug(&s.a != &s.b);
+    const ps: *Pair = &s;
+    @debug(&*ps.b == &s.b);
+    return 0;
+}
