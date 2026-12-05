@@ -1,0 +1,7 @@
+fn helper() -> u8 {
+    return 10;
+}
+
+pub fn value() -> u8 {
+    return helper();
+}

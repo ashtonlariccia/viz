@@ -5,15 +5,21 @@ use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
     self, Arm, Array, ArrayExpr, BinOp, ConstSlice, Enum, Expr, ExprKind, FieldInit, Func, Ident,
-    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Type, UnaryOp, Value,
-    intern,
+    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName,
+    UnaryOp, Value, c_name, intern,
 };
 use crate::diag::{Diagnostic, Span};
 
 pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
+    let count = program.modules.len();
     let mut s = Sema {
         diags,
-        names: HashMap::new(),
+        modules: program.modules.clone(),
+        module: 0,
+        tops: vec![HashMap::new(); count],
+        own: vec![HashMap::new(); count],
+        dirs: Vec::new(),
+        imports: Vec::new(),
         sigs: Vec::new(),
         globals: Vec::new(),
         enums: mem::take(&mut program.enums),
@@ -30,6 +36,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         locals: HashMap::new(),
         scopes: Vec::new(),
         func: String::new(),
+        func_id: 0,
         ret: Type::Void,
         live: true,
         recursed: false,
@@ -53,9 +60,24 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
     for i in 0..s.globals.len() {
         s.check_global(i);
     }
-    for f in &mut program.funcs {
+    for (i, f) in program.funcs.iter_mut().enumerate() {
+        s.module = f.module;
+        s.func_id = i;
         s.func(f);
     }
+    for k in 0..s.imports.len() {
+        let import = &s.imports[k];
+        if import.used {
+            continue;
+        }
+        let message = match &import.file {
+            Some(file) => format!("unused import '{file}'"),
+            None => format!("unused import '{}'", import.name.name),
+        };
+        let span = import.name.span;
+        s.warning(span, message);
+    }
+    program.global_names = s.globals.iter().map(|g| g.c_name.clone()).collect();
     program.enums = s.enums;
     program.structs = s.structs;
     program.type_names = s.type_names;
@@ -67,8 +89,18 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
 
 struct Sema<'a> {
     diags: &'a mut Vec<Diagnostic>,
-    /// Functions, global consts, enums and structs, which share one namespace.
-    names: HashMap<String, Name>,
+    /// Each module's name, as types declared in another module are qualified in messages.
+    modules: Vec<String>,
+    /// The module whose names are being resolved.
+    module: usize,
+    /// Each module's top-level scope: its functions, global consts, enums and structs, and the
+    /// names its `use`s bind, which share one namespace.
+    tops: Vec<HashMap<String, Bound>>,
+    /// Each module's own declarations, and whether each is `pub`: what `module::` reaches.
+    own: Vec<HashMap<String, (Name, bool)>>,
+    /// Each imported directory's file modules, by name.
+    dirs: Vec<Vec<(String, usize)>>,
+    imports: Vec<ImportUse>,
     /// Each function's signature, indexed like `Program::funcs`.
     sigs: Vec<Sig>,
     globals: Vec<GlobalSlot>,
@@ -82,7 +114,7 @@ struct Sema<'a> {
     /// while its types are resolved is a cycle through an array length.
     enum_declared: Vec<Eval>,
     struct_declared: Vec<Eval>,
-    type_names: Vec<String>,
+    type_names: Vec<TypeName>,
     pointers: Vec<Pointer>,
     slices: Vec<Slice>,
     array_exprs: Vec<ArrayExpr>,
@@ -90,8 +122,9 @@ struct Sema<'a> {
     locals: HashMap<String, Local>,
     /// Names declared in each open scope, innermost last.
     scopes: Vec<Vec<String>>,
-    /// Name and return type of the function being checked.
+    /// Name, index and return type of the function being checked.
     func: String,
+    func_id: usize,
     ret: Type,
     /// Whether control can reach the current point.
     live: bool,
@@ -136,11 +169,43 @@ struct Path {
     unassigned: HashSet<String>,
 }
 
+#[derive(Clone, Copy)]
 enum Name {
     Func(usize),
     Const(usize),
     Enum(usize),
     Struct(usize),
+}
+
+/// A name in a module's top-level scope, and the import that binds it, if one does.
+#[derive(Clone, Copy)]
+struct Bound {
+    res: Res,
+    import: Option<usize>,
+}
+
+/// What a name or path stands for.
+#[derive(Clone, Copy)]
+enum Res {
+    Item(Name),
+    Module(usize),
+    /// An index into `Sema::dirs`.
+    Dir(usize),
+    /// Enum `.0`'s variant at index `.1`.
+    Variant(usize, usize),
+}
+
+/// The module and locals that `Sema::enter` set aside.
+struct Outside {
+    module: usize,
+    locals: Option<(HashMap<String, Local>, HashSet<String>)>,
+}
+
+/// A name a `use` binds, for the unused-import warning.
+struct ImportUse {
+    name: Ident,
+    file: Option<String>,
+    used: bool,
 }
 
 #[derive(Clone)]
@@ -151,7 +216,10 @@ struct Sig {
 }
 
 struct GlobalSlot {
+    module: usize,
+    is_pub: bool,
     name: String,
+    c_name: String,
     ty: Type,
     ty_span: Span,
     /// Whether `ty` is resolved and checked, as for `Sema::struct_declared`.
@@ -218,13 +286,16 @@ impl Sema<'_> {
                 if f.ret != Type::U8 {
                     self.error(f.ret_span, "'run' must return u8");
                 }
+                if f.module != 0 {
+                    self.error(f.name.span, "'run' must be in the root file");
+                }
             }
-            items.push((f.name.clone(), Name::Func(i)));
+            items.push((f.name.clone(), Name::Func(i), f.module, f.is_pub));
         }
         let runs: Vec<Span> = program
             .funcs
             .iter()
-            .filter(|f| f.is_run)
+            .filter(|f| f.is_run && f.module == 0)
             .map(|f| f.name.span)
             .collect();
         if runs.is_empty() {
@@ -239,8 +310,16 @@ impl Sema<'_> {
                 let message = format!("global const '{}' must be all caps", g.name.name);
                 self.error(g.name.span, message);
             }
-            items.push((g.name.clone(), Name::Const(self.globals.len())));
+            items.push((
+                g.name.clone(),
+                Name::Const(self.globals.len()),
+                g.module,
+                g.is_pub,
+            ));
             self.globals.push(GlobalSlot {
+                module: g.module,
+                is_pub: g.is_pub,
+                c_name: c_name(g.module, &g.name.name),
                 name: g.name.name,
                 ty: g.ty,
                 ty_span: g.ty_span,
@@ -249,22 +328,29 @@ impl Sema<'_> {
             });
         }
         for (i, e) in self.enums.iter().enumerate() {
-            items.push((e.name.clone(), Name::Enum(i)));
+            items.push((e.name.clone(), Name::Enum(i), e.module, e.is_pub));
         }
         for (i, s) in self.structs.iter().enumerate() {
-            items.push((s.name.clone(), Name::Struct(i)));
+            items.push((s.name.clone(), Name::Struct(i), s.module, s.is_pub));
         }
-        items.sort_by_key(|(name, _)| name.span.start);
-        for (name, item) in items {
-            match self.names.entry(name.name) {
+        items.sort_by_key(|(name, ..)| name.span.start);
+        for (name, item, module, is_pub) in items {
+            match self.tops[module].entry(name.name.clone()) {
                 Entry::Occupied(e) => {
                     let message = format!("'{}' is already defined", e.key());
                     self.diags.push(Diagnostic::error(name.span, message));
                 }
                 Entry::Vacant(e) => {
-                    e.insert(item);
+                    e.insert(Bound {
+                        res: Res::Item(item),
+                        import: None,
+                    });
+                    self.own[module].insert(name.name, (item, is_pub));
                 }
             }
+        }
+        for import in mem::take(&mut program.imports) {
+            self.import(import);
         }
         // Type names resolve once every name is known. An array length may use any constant,
         // so everything a constant needs is resolved on first use, in any order from here.
@@ -291,6 +377,207 @@ impl Sema<'_> {
                 ret: f.ret,
                 is_run: f.is_run,
             });
+        }
+        self.public_types(program);
+    }
+
+    /// Binds the name of an import in its module's scope.
+    fn import(&mut self, import: ast::Import) {
+        let res = match import.target {
+            Target::Module(m) => Res::Module(m),
+            Target::Dir(files) => {
+                self.dirs.push(files);
+                Res::Dir(self.dirs.len() - 1)
+            }
+            Target::Item(m, item) => {
+                let Some(&(name, is_pub)) = self.own[m].get(&item.name) else {
+                    let message =
+                        format!("module '{}' has no item '{}'", self.modules[m], item.name);
+                    self.error(item.span, message);
+                    return;
+                };
+                if !is_pub {
+                    self.error(item.span, format!("'{}' is private", item.name));
+                }
+                if import.name.name != item.name {
+                    self.alias_naming(name, &import.name);
+                }
+                Res::Item(name)
+            }
+        };
+        let k = self.imports.len();
+        self.imports.push(ImportUse {
+            name: import.name.clone(),
+            file: import.file,
+            used: false,
+        });
+        match self.tops[import.module].entry(import.name.name.clone()) {
+            Entry::Occupied(e) => {
+                let message = if e.get().import.is_some() {
+                    format!("'{}' is already imported", e.key())
+                } else {
+                    format!("'{}' is already defined", e.key())
+                };
+                self.error(import.name.span, message);
+                self.imports[k].used = true;
+            }
+            Entry::Vacant(e) => {
+                e.insert(Bound {
+                    res,
+                    import: Some(k),
+                });
+            }
+        }
+    }
+
+    /// Checks that `alias`, a new name for `item`, follows the naming rule of what it names.
+    fn alias_naming(&mut self, item: Name, alias: &Ident) {
+        match item {
+            Name::Func(_) if !alias.name.starts_with(|c: char| c.is_ascii_lowercase()) => {
+                let message = format!(
+                    "function '{}' must start with a lowercase letter",
+                    alias.name
+                );
+                self.error(alias.span, message);
+            }
+            Name::Const(_) if !is_all_caps(&alias.name) => {
+                let message = format!("global const '{}' must be all caps", alias.name);
+                self.error(alias.span, message);
+            }
+            Name::Enum(_) => self.type_naming("enum", alias),
+            Name::Struct(_) => self.type_naming("struct", alias),
+            _ => {}
+        }
+    }
+
+    /// Reports a `pub` function, struct field or global const whose type uses a private type,
+    /// which importers couldn't name.
+    fn public_types(&mut self, program: &Program) {
+        let mut found = Vec::new();
+        for f in program.funcs.iter().filter(|f| f.is_pub) {
+            let types = f.params.iter().map(|p| (p.ty, p.ty_span));
+            for (ty, span) in types.chain([(f.ret, f.ret_span)]) {
+                if let Some(t) = self.private_type(ty) {
+                    let message =
+                        format!("public function '{}' uses private type '{t}'", f.name.name);
+                    found.push((span, message));
+                }
+            }
+        }
+        for s in self.structs.iter().filter(|s| s.is_pub) {
+            for field in &s.fields {
+                if let Some(t) = self.private_type(field.ty) {
+                    let message = format!(
+                        "field '{}' of public struct '{}' has private type '{t}'",
+                        field.name.name, s.name.name
+                    );
+                    found.push((field.ty_span, message));
+                }
+            }
+        }
+        for g in self.globals.iter().filter(|g| g.is_pub) {
+            if let Some(t) = self.private_type(g.ty) {
+                let message = format!("public const '{}' has private type '{t}'", g.name);
+                found.push((g.ty_span, message));
+            }
+        }
+        for (span, message) in found {
+            self.error(span, message);
+        }
+    }
+
+    /// The name of a private enum or struct that `ty` is or is built from.
+    fn private_type(&self, ty: Type) -> Option<String> {
+        match ty {
+            Type::Enum(i) => (!self.enums[i].is_pub).then(|| self.enums[i].name.name.clone()),
+            Type::Struct(i) => (!self.structs[i].is_pub).then(|| self.structs[i].name.name.clone()),
+            Type::Ptr(k) => self.private_type(self.pointers[k].to),
+            Type::Array(k) => self.private_type(self.arrays[k].elem),
+            Type::Slice(k) => self.private_type(self.slices[k].elem),
+            _ => None,
+        }
+    }
+
+    /// The binding of `name` in module `module`'s top-level scope. Marks the import that binds
+    /// it, if one does, as used.
+    fn top(&mut self, module: usize, name: &str) -> Option<Res> {
+        let bound = *self.tops[module].get(name)?;
+        if let Some(k) = bound.import {
+            self.imports[k].used = true;
+        }
+        Some(bound.res)
+    }
+
+    /// Resolves the path `a::b::...`, two or more names, in module `module`, or reports why it
+    /// names nothing.
+    fn lookup(&mut self, module: usize, path: &[Ident]) -> Option<Res> {
+        let first = &path[0];
+        let Some(mut res) = self.top(module, &first.name) else {
+            self.error(first.span, format!("unknown name '{}'", first.name));
+            return None;
+        };
+        for (k, name) in path.iter().enumerate().skip(1) {
+            let prefix = path_text(&path[..k]);
+            res = match res {
+                Res::Module(m) => match self.own[m].get(&name.name) {
+                    Some(&(item, true)) => Res::Item(item),
+                    Some(_) => {
+                        self.error(name.span, format!("'{}' is private", name.name));
+                        return None;
+                    }
+                    None => {
+                        let message = format!("module '{prefix}' has no item '{}'", name.name);
+                        self.error(name.span, message);
+                        return None;
+                    }
+                },
+                Res::Dir(d) => match self.dirs[d].iter().find(|(n, _)| *n == name.name) {
+                    Some(&(_, m)) => Res::Module(m),
+                    None => {
+                        let message = format!("directory '{prefix}' has no module '{}'", name.name);
+                        self.error(name.span, message);
+                        return None;
+                    }
+                },
+                Res::Item(Name::Enum(i)) if k == path.len() - 1 => {
+                    let e = &self.enums[i];
+                    let Some(v) = e.variants.iter().position(|v| v.name.name == name.name) else {
+                        let message = format!(
+                            "enum '{}' has no variant '{}'",
+                            self.type_name(Type::Enum(i)),
+                            name.name
+                        );
+                        self.error(name.span, message);
+                        return None;
+                    };
+                    Res::Variant(i, v)
+                }
+                _ => {
+                    let message = format!("'{prefix}' is not a module or enum");
+                    self.error(path_span(&path[..k]), message);
+                    return None;
+                }
+            };
+        }
+        Some(res)
+    }
+
+    /// Makes `module` the one names resolve in, with no locals if it's another module, to
+    /// evaluate something declared there. Returns what `leave` restores.
+    fn enter(&mut self, module: usize) -> Outside {
+        let locals = (module != self.module)
+            .then(|| (mem::take(&mut self.locals), mem::take(&mut self.unassigned)));
+        Outside {
+            module: mem::replace(&mut self.module, module),
+            locals,
+        }
+    }
+
+    fn leave(&mut self, outside: Outside) {
+        self.module = outside.module;
+        if let Some((locals, unassigned)) = outside.locals {
+            self.locals = locals;
+            self.unassigned = unassigned;
         }
     }
 
@@ -360,7 +647,9 @@ impl Sema<'_> {
                 self.resolve(&mut elem, self.array_exprs[id].elem_span);
                 let placeholder = Expr::new(ExprKind::Int(0), span);
                 let mut len = mem::replace(&mut self.array_exprs[id].len, placeholder);
+                let outside = self.enter(self.array_exprs[id].module);
                 let n = self.array_len(&mut len);
+                self.leave(outside);
                 self.array_exprs[id].len = len;
                 if let Some(len) = n {
                     let t = Type::Array(intern(&mut self.arrays, Array { elem, len }));
@@ -374,13 +663,22 @@ impl Sema<'_> {
         let Type::Named(id) = *ty else {
             return;
         };
-        let name = &self.type_names[id];
-        let message = match self.names.get(name) {
-            Some(&Name::Enum(i)) => {
+        let (module, path) = (self.type_names[id].module, self.type_names[id].path.clone());
+        let name = path_text(&path);
+        let found = if path.len() == 1 {
+            self.top(module, &name)
+        } else {
+            let Some(res) = self.lookup(module, &path) else {
+                return;
+            };
+            Some(res)
+        };
+        let message = match found {
+            Some(Res::Item(Name::Enum(i))) => {
                 *ty = Type::Enum(i);
                 return;
             }
-            Some(&Name::Struct(i)) => {
+            Some(Res::Item(Name::Struct(i))) => {
                 *ty = Type::Struct(i);
                 return;
             }
@@ -402,18 +700,28 @@ impl Sema<'_> {
                     .iter()
                     .find(|w| w.value == v)
                     .expect("patterns are variants");
-                format!("{}::{}", e.name.name, variant.name.name)
+                format!("{}::{}", self.type_name(ty), variant.name.name)
             }
             _ => v.to_string(),
+        }
+    }
+
+    /// The name of an item of `module`, qualified with the module name if that isn't the one
+    /// being checked.
+    fn qualified(&self, module: usize, name: &Ident) -> String {
+        if module == self.module {
+            name.name.clone()
+        } else {
+            format!("{}::{}", self.modules[module], name.name)
         }
     }
 
     /// A type as messages show it.
     fn type_name(&self, ty: Type) -> String {
         match ty {
-            Type::Named(id) => self.type_names[id].clone(),
-            Type::Enum(i) => self.enums[i].name.name.clone(),
-            Type::Struct(i) => self.structs[i].name.name.clone(),
+            Type::Named(id) => path_text(&self.type_names[id].path),
+            Type::Enum(i) => self.qualified(self.enums[i].module, &self.enums[i].name),
+            Type::Struct(i) => self.qualified(self.structs[i].module, &self.structs[i].name),
             Type::Ptr(k) => {
                 let p = self.pointers[k];
                 let star = if p.is_const { "*const " } else { "*" };
@@ -581,13 +889,13 @@ impl Sema<'_> {
                 path.join(" -> ")
             );
             let span = name.span;
-            let id = self
-                .type_names
-                .iter()
-                .position(|n| *n == name.name)
-                .expect("the field's type was written as this name");
+            let unresolved = TypeName {
+                module: self.structs[j].module,
+                path: vec![name.clone()],
+            };
             self.error(span, message);
-            self.structs[i].fields[k].ty = Type::Named(id);
+            self.type_names.push(unresolved);
+            self.structs[i].fields[k].ty = Type::Named(self.type_names.len() - 1);
         }
         stack.pop();
         state[i] = Eval::Done;
@@ -612,6 +920,7 @@ impl Sema<'_> {
         }
         self.declare_enum(i);
         self.enum_eval[i] = Eval::InProgress;
+        let outside = self.enter(self.enums[i].module);
         let saved = (
             mem::take(&mut self.untaken),
             self.const_ctx.replace("enum value"),
@@ -669,6 +978,7 @@ impl Sema<'_> {
             self.enums[i].fill = fill;
         }
         (self.untaken, self.const_ctx) = saved;
+        self.leave(outside);
         self.enum_eval[i] = Eval::Done;
         true
     }
@@ -695,6 +1005,7 @@ impl Sema<'_> {
         }
         self.declare_struct(i);
         self.struct_eval[i] = Eval::InProgress;
+        let outside = self.enter(self.structs[i].module);
         let saved = (
             mem::take(&mut self.untaken),
             self.const_ctx.replace("field default"),
@@ -718,6 +1029,7 @@ impl Sema<'_> {
             self.structs[i].fields[k].fill = fill;
         }
         (self.untaken, self.const_ctx) = saved;
+        self.leave(outside);
         self.struct_eval[i] = Eval::Done;
         true
     }
@@ -763,6 +1075,7 @@ impl Sema<'_> {
         let untaken = mem::take(&mut self.untaken);
         let ty = self.globals[i].ty;
         let ctx = self.const_ctx.replace("global const initializer");
+        let outside = self.enter(self.globals[i].module);
         let value = if ty == Type::Void || matches!(ty, Type::Ptr(_)) {
             None
         } else {
@@ -771,6 +1084,7 @@ impl Sema<'_> {
         };
         self.untaken = untaken;
         self.const_ctx = ctx;
+        self.leave(outside);
         self.globals[i].state = GlobalState::Done(value);
     }
 
@@ -1014,7 +1328,7 @@ impl Sema<'_> {
             let message = format!("{what} '{}' must start with a lowercase letter", name.name);
             self.error(name.span, message);
         }
-        if self.locals.contains_key(&name.name) || self.names.contains_key(&name.name) {
+        if self.locals.contains_key(&name.name) || self.tops[self.module].contains_key(&name.name) {
             self.error(name.span, format!("'{}' is already defined", name.name));
             return;
         }
@@ -1079,7 +1393,7 @@ impl Sema<'_> {
     /// Why a type that has no fill has none.
     fn no_fill(&self, ty: Type) -> Option<String> {
         Some(match ty {
-            Type::Enum(i) => format!("enum '{}' has no default", self.enums[i].name.name),
+            Type::Enum(_) => format!("enum '{}' has no default", self.type_name(ty)),
             Type::Struct(i) => {
                 let field = self.structs[i]
                     .fields
@@ -1156,7 +1470,9 @@ impl Sema<'_> {
     fn place(&mut self, e: &mut Expr, assign: bool) -> Option<Place> {
         let span = e.span;
         let (place, value) = match &mut e.kind {
-            ExprKind::Name(name) => self.place_name(name, span, assign)?,
+            ExprKind::Name(_) | ExprKind::Path(_) | ExprKind::Global(_) => {
+                self.place_name(e, assign)?
+            }
             ExprKind::Field { base, name, index } => {
                 let base_place = self.place(base, assign)?;
                 if let Type::Ptr(_) = base_place.ty {
@@ -1238,52 +1554,65 @@ impl Sema<'_> {
         Some(place)
     }
 
-    /// A name used as a place, and a global const's value.
-    fn place_name(
-        &mut self,
-        name: &str,
-        span: Span,
-        assign: bool,
-    ) -> Option<(Place, Option<Value>)> {
-        if self.local_in_const(name, span) {
-            return None;
-        }
-        if !assign {
-            self.read_undef(name, span);
-        }
-        if let Some(local) = self.locals.get_mut(name) {
-            local.used |= !assign;
-            // An unknown type was already reported.
-            if unknown(local.ty) {
-                return None;
+    /// A name, path or global const used as a place, and a global const's value. Turns the name
+    /// of a global const into `ExprKind::Global`.
+    fn place_name(&mut self, e: &mut Expr, assign: bool) -> Option<(Place, Option<Value>)> {
+        let span = e.span;
+        let (text, found) = match &e.kind {
+            ExprKind::Name(name) => {
+                if self.local_in_const(name, span) {
+                    return None;
+                }
+                if !assign {
+                    self.read_undef(name, span);
+                }
+                if let Some(local) = self.locals.get_mut(name) {
+                    local.used |= !assign;
+                    // An unknown type was already reported.
+                    if unknown(local.ty) {
+                        return None;
+                    }
+                    let readonly = match local.kind {
+                        LocalKind::Var => None,
+                        LocalKind::Const => Some(format!("cannot assign to const '{name}'")),
+                        LocalKind::Param => Some(format!("cannot assign to parameter '{name}'")),
+                    };
+                    let place = Place {
+                        ty: local.ty,
+                        readonly: readonly.map(|m| (span, m)),
+                    };
+                    return Some((place, None));
+                }
+                (name.clone(), self.top(self.module, name))
             }
-            let readonly = match local.kind {
-                LocalKind::Var => None,
-                LocalKind::Const => Some(format!("cannot assign to const '{name}'")),
-                LocalKind::Param => Some(format!("cannot assign to parameter '{name}'")),
-            };
-            let place = Place {
-                ty: local.ty,
-                readonly: readonly.map(|m| (span, m)),
-            };
-            return Some((place, None));
-        }
-        let problem = match self.names.get(name) {
-            Some(&Name::Const(i)) => {
+            ExprKind::Path(path) => (path_text(path), Some(self.lookup(self.module, path)?)),
+            ExprKind::Global(i) => (
+                self.globals[*i].name.clone(),
+                Some(Res::Item(Name::Const(*i))),
+            ),
+            _ => unreachable!("not a name"),
+        };
+        let problem = match found {
+            Some(Res::Item(Name::Const(i))) => {
+                e.kind = ExprKind::Global(i);
                 let (ty, value) = self.global(i, span)?;
-                let readonly = Some((span, format!("cannot assign to const '{name}'")));
+                let readonly = Some((span, format!("cannot assign to const '{text}'")));
                 return Some((Place { ty, readonly }, value));
             }
+            Some(Res::Variant(..)) if assign => "cannot assign to enum variant",
+            Some(Res::Variant(..)) => "cannot take the address of enum variant",
             _ if !assign => {
                 // Reports why the name has no address.
-                self.name(name, span);
+                self.named(e);
                 return None;
             }
-            Some(Name::Func(_)) => "cannot assign to function",
-            Some(Name::Enum(_) | Name::Struct(_)) => "cannot assign to type",
+            Some(Res::Item(Name::Func(_))) => "cannot assign to function",
+            Some(Res::Item(Name::Enum(_) | Name::Struct(_))) => "cannot assign to type",
+            Some(Res::Module(_)) => "cannot assign to module",
+            Some(Res::Dir(_)) => "cannot assign to directory",
             None => "unknown name",
         };
-        self.error(span, format!("{problem} '{name}'"));
+        self.error(span, format!("{problem} '{text}'"));
         None
     }
 
@@ -1391,7 +1720,11 @@ impl Sema<'_> {
                 if let Some(k) = s.fields.iter().position(|f| f.name.name == name.name) {
                     return Some(k);
                 }
-                format!("struct '{}' has no field '{}'", s.name.name, name.name)
+                format!(
+                    "struct '{}' has no field '{}'",
+                    self.type_name(ty),
+                    name.name
+                )
             }
             Type::Named(_) | Type::ArrayExpr(_) => return None,
             _ => format!("{} has no fields", self.type_name(ty)),
@@ -1449,61 +1782,73 @@ impl Sema<'_> {
     }
 
     fn call_stmt(&mut self, e: &mut Expr) {
-        let (name, args) = match &mut e.kind {
-            ExprKind::Call { name, args } => (name, args),
+        let (path, args, func) = match &mut e.kind {
+            ExprKind::Call { path, args, func } => (path, args, func),
             ExprKind::Builtin { name, args } => {
                 e.ty = self.builtin(name, args);
                 return;
             }
             _ => unreachable!("the parser only accepts calls as statements"),
         };
-        let Some(ty) = self.call(name, args) else {
+        let Some(ty) = self.call(path, args, func) else {
             return;
         };
         if ty != Type::Void {
-            let message = format!("ignored return value of '{}'", name.name);
+            let message = format!("ignored return value of '{}'", path_text(path));
             self.warning(e.span, message);
         }
         e.ty = Some(ty);
     }
 
-    fn call(&mut self, name: &Ident, args: &mut [Expr]) -> Option<Type> {
+    /// Checks a call of `path`, and sets `func` to the function called.
+    fn call(
+        &mut self,
+        path: &[Ident],
+        args: &mut [Expr],
+        func: &mut Option<usize>,
+    ) -> Option<Type> {
+        let (name, span) = (path_text(path), path_span(path));
         if let Some(ctx) = self.const_ctx {
-            self.error(name.span, format!("{ctx} cannot call functions"));
+            self.error(span, format!("{ctx} cannot call functions"));
             return None;
         }
-        let sig = match self.names.get(&name.name) {
-            Some(&Name::Func(i)) => self.sigs[i].clone(),
-            found => {
-                let message = if found.is_some() || self.locals.contains_key(&name.name) {
-                    format!("'{}' is not a function", name.name)
-                } else {
-                    format!("unknown function '{}'", name.name)
-                };
-                self.error(name.span, message);
+        let found = if path.len() > 1 {
+            Some(self.lookup(self.module, path)?)
+        } else if self.locals.contains_key(&name) {
+            None
+        } else {
+            let found = self.top(self.module, &name);
+            if found.is_none() {
+                self.error(span, format!("unknown function '{name}'"));
                 return None;
             }
+            found
         };
+        let Some(Res::Item(Name::Func(i))) = found else {
+            self.error(span, format!("'{name}' is not a function"));
+            return None;
+        };
+        *func = Some(i);
+        let sig = self.sigs[i].clone();
         if sig.is_run {
-            let message = format!("cannot call 'run' function '{}'", name.name);
-            self.error(name.span, message);
+            let message = format!("cannot call 'run' function '{name}'");
+            self.error(span, message);
         }
         if args.len() != sig.params.len() {
             let plural = if sig.params.len() == 1 { "" } else { "s" };
             let message = format!(
-                "'{}' takes {} argument{plural}, found {}",
-                name.name,
+                "'{name}' takes {} argument{plural}, found {}",
                 sig.params.len(),
                 args.len()
             );
-            self.error(name.span, message);
+            self.error(span, message);
         }
         for (arg, &ty) in args.iter_mut().zip(&sig.params) {
             self.check(arg, ty);
         }
-        if name.name == self.func && self.live {
+        if i == self.func_id && self.live {
             self.recursed = true;
-            self.self_call.get_or_insert(name.span);
+            self.self_call.get_or_insert(span);
         }
         if unknown(sig.ret) {
             return None;
@@ -1575,6 +1920,15 @@ impl Sema<'_> {
             self.error(e.span, "cannot infer type of literal");
             return None;
         }
+        if matches!(
+            e.kind,
+            ExprKind::Name(_) | ExprKind::Path(_) | ExprKind::Global(_)
+        ) {
+            let (ty, value) = self.named(e)?;
+            e.ty = Some(ty);
+            e.value = value;
+            return Some(ty);
+        }
         let span = e.span;
         let (ty, value) = match &mut e.kind {
             ExprKind::Int(v) => {
@@ -1602,11 +1956,13 @@ impl Sema<'_> {
             }
             ExprKind::Char(c) => (Type::U8, Some(Value::Int(i128::from(*c)))),
             ExprKind::Bool(b) => (Type::Bool, Some(Value::Int(i128::from(*b)))),
-            ExprKind::Name(name) => self.name(name, span)?,
-            ExprKind::Call { name, args } => {
-                let ty = self.call(name, args)?;
+            ExprKind::Name(_) | ExprKind::Path(_) | ExprKind::Global(_) => {
+                unreachable!("names are typed above")
+            }
+            ExprKind::Call { path, args, func } => {
+                let ty = self.call(path, args, func)?;
                 if ty == Type::Void {
-                    let message = format!("void function '{}' used as a value", name.name);
+                    let message = format!("void function '{}' used as a value", path_text(path));
                     self.error(span, message);
                     return None;
                 }
@@ -1655,7 +2011,6 @@ impl Sema<'_> {
                 self.resolve(ty, *ty_span);
                 self.cast(operand, *ty, *lossy, *op_span)?
             }
-            ExprKind::Variant { ty, ty_span, name } => self.variant(*ty, *ty_span, name)?,
             ExprKind::StructLit {
                 ty,
                 ty_span,
@@ -1788,17 +2143,31 @@ impl Sema<'_> {
     /// an error.
     fn global_path(&mut self, e: &mut Expr) -> Option<Option<Type>> {
         let span = e.span;
-        let ty = match &mut e.kind {
+        let global = match &e.kind {
             ExprKind::Name(name) => {
-                let Some(&Name::Const(i)) = self.names.get(name.as_str()) else {
-                    return None;
-                };
-                if self.locals.contains_key(name.as_str()) {
+                if self.locals.contains_key(name) {
                     return None;
                 }
+                match self.top(self.module, name) {
+                    Some(Res::Item(Name::Const(i))) => Some(i),
+                    _ => return None,
+                }
+            }
+            ExprKind::Path(path) => match self.lookup(self.module, path) {
+                Some(Res::Item(Name::Const(i))) => Some(i),
+                Some(_) => return None,
+                None => return Some(None),
+            },
+            ExprKind::Global(i) => Some(*i),
+            _ => None,
+        };
+        let ty = match &mut e.kind {
+            _ if let Some(i) = global => {
+                e.kind = ExprKind::Global(i);
                 self.global_type(i);
                 if self.globals[i].declared == Eval::InProgress {
-                    let message = format!("global const '{name}' depends on itself");
+                    let message =
+                        format!("global const '{}' depends on itself", self.globals[i].name);
                     self.error(span, message);
                     return Some(None);
                 }
@@ -1988,11 +2357,8 @@ impl Sema<'_> {
             return Some((ty, None));
         };
         // A constant slice views a global const, which lives for the whole program.
-        let global = match &base.kind {
-            ExprKind::Name(name) => match self.names.get(name) {
-                Some(Name::Const(_)) => Some(name.clone()),
-                _ => None,
-            },
+        let global = match base.kind {
+            ExprKind::Global(i) => Some(self.globals[i].c_name.clone()),
             _ => None,
         };
         let (Some(name), Some(n), Some(value)) = (global, len, base.value.clone()) else {
@@ -2023,58 +2389,52 @@ impl Sema<'_> {
         Some((ty, Some(value)))
     }
 
-    fn name(&mut self, name: &str, span: Span) -> Typed {
-        if self.local_in_const(name, span) {
-            return None;
-        }
-        self.read_undef(name, span);
-        if let Some(local) = self.locals.get_mut(name) {
-            local.used = true;
-            // An unknown type was already reported.
-            if unknown(local.ty) {
-                return None;
+    /// Types a name, a path or a global const, and turns the name of a global const into
+    /// `ExprKind::Global`.
+    fn named(&mut self, e: &mut Expr) -> Typed {
+        let span = e.span;
+        let (text, found) = match &e.kind {
+            ExprKind::Name(name) => {
+                if self.local_in_const(name, span) {
+                    return None;
+                }
+                self.read_undef(name, span);
+                if let Some(local) = self.locals.get_mut(name) {
+                    local.used = true;
+                    // An unknown type was already reported.
+                    if unknown(local.ty) {
+                        return None;
+                    }
+                    return Some((local.ty, local.value.clone()));
+                }
+                (name.clone(), self.top(self.module, name))
             }
-            return Some((local.ty, local.value.clone()));
-        }
-        match self.names.get(name) {
-            Some(&Name::Const(i)) => self.global(i, span),
-            Some(Name::Func(_)) => {
-                self.error(span, format!("function '{name}' used as a value"));
-                None
-            }
-            Some(Name::Enum(_) | Name::Struct(_)) => {
-                self.error(span, format!("type '{name}' used as a value"));
-                None
-            }
-            None => {
-                self.error(span, format!("unknown name '{name}'"));
-                None
-            }
-        }
-    }
-
-    /// `Enum::Variant`, where `ty` is the name the parser read.
-    fn variant(&mut self, mut ty: Type, ty_span: Span, name: &Ident) -> Typed {
-        self.resolve(&mut ty, ty_span);
-        let i = match ty {
-            Type::Enum(i) => i,
-            Type::Named(_) => return None,
-            _ => {
-                let message = format!("'{}' is not an enum", self.type_name(ty));
-                self.error(ty_span, message);
-                return None;
-            }
+            ExprKind::Path(path) => (path_text(path), Some(self.lookup(self.module, path)?)),
+            ExprKind::Global(i) => (String::new(), Some(Res::Item(Name::Const(*i)))),
+            _ => unreachable!("not a name"),
         };
-        if !self.enum_values(i, ty_span) {
-            return None;
-        }
-        let e = &self.enums[i];
-        let Some(v) = e.variants.iter().find(|v| v.name.name == name.name) else {
-            let message = format!("enum '{}' has no variant '{}'", e.name.name, name.name);
-            self.error(name.span, message);
-            return None;
+        let message = match found {
+            Some(Res::Item(Name::Const(i))) => {
+                e.kind = ExprKind::Global(i);
+                return self.global(i, span);
+            }
+            Some(Res::Variant(i, v)) => {
+                if !self.enum_values(i, span) {
+                    return None;
+                }
+                let value = self.enums[i].variants[v].value;
+                return Some((Type::Enum(i), Some(Value::Int(value))));
+            }
+            Some(Res::Item(Name::Func(_))) => format!("function '{text}' used as a value"),
+            Some(Res::Item(Name::Enum(_) | Name::Struct(_))) => {
+                format!("type '{text}' used as a value")
+            }
+            Some(Res::Module(_)) => format!("module '{text}' used as a value"),
+            Some(Res::Dir(_)) => format!("directory '{text}' used as a value"),
+            None => format!("unknown name '{text}'"),
         };
-        Some((ty, Some(Value::Int(v.value))))
+        self.error(span, message);
+        None
     }
 
     /// `Name { field: value, ... }`, where `ty` is the name the parser read. Fields are checked in
@@ -2120,7 +2480,8 @@ impl Sema<'_> {
                 None => {
                     let message = format!(
                         "missing field '{}' in '{}' literal",
-                        field.name.name, self.structs[i].name.name
+                        field.name.name,
+                        self.type_name(ty)
                     );
                     self.error(ty_span, message);
                 }
@@ -2380,7 +2741,8 @@ impl Sema<'_> {
                 Some(v) if !has_else => {
                     let message = format!(
                         "match is not exhaustive: {}::{} not covered",
-                        e.name.name, v.name.name
+                        self.type_name(ty),
+                        v.name.name
                     );
                     self.error(span, message);
                 }
@@ -2457,13 +2819,17 @@ impl Sema<'_> {
     /// Checks a literal or global const in a pattern and returns its value.
     fn pattern_end(&mut self, e: &mut Expr, ty: Type) -> Option<i128> {
         if let ExprKind::Name(name) = &e.kind
-            && !matches!(self.names.get(name), Some(Name::Const(_)))
+            && !matches!(
+                self.tops[self.module].get(name).map(|b| b.res),
+                Some(Res::Item(Name::Const(_)))
+            )
         {
-            let message = if self.locals.contains_key(name) || self.names.contains_key(name) {
-                format!("'{name}' is not a global const")
-            } else {
-                format!("unknown name '{name}'")
-            };
+            let message =
+                if self.locals.contains_key(name) || self.tops[self.module].contains_key(name) {
+                    format!("'{name}' is not a global const")
+                } else {
+                    format!("unknown name '{name}'")
+                };
             self.error(e.span, message);
             return None;
         }
@@ -2963,7 +3329,8 @@ fn has_call(e: &Expr) -> bool {
         | ExprKind::Str(_)
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
-        | ExprKind::Variant { .. } => false,
+        | ExprKind::Path(_)
+        | ExprKind::Global(_) => false,
         ExprKind::Unary { operand, .. }
         | ExprKind::Cast { operand, .. }
         | ExprKind::Deref { operand }
@@ -2985,5 +3352,19 @@ fn has_call(e: &Expr) -> bool {
         ExprKind::Slice { base, lo, hi, .. } => {
             has_call(base) || [lo, hi].into_iter().flatten().any(|e| has_call(e))
         }
+    }
+}
+
+/// `a::b::c`.
+fn path_text(path: &[Ident]) -> String {
+    let names: Vec<&str> = path.iter().map(|i| i.name.as_str()).collect();
+    names.join("::")
+}
+
+/// The span from the first name of `path` to its last.
+fn path_span(path: &[Ident]) -> Span {
+    Span {
+        start: path[0].span.start,
+        end: path[path.len() - 1].span.end,
     }
 }

@@ -1,0 +1,5 @@
+use "./main.vz";
+
+pub fn base_plus(n: u8) -> u8 {
+    return main::BASE + n;
+}

@@ -1,0 +1,6 @@
+// expect: 6
+use "./lib/outer.vz";
+
+run main() -> u8 {
+    return outer::six();
+}

@@ -1,0 +1,6 @@
+// error: b.vz:3:19
+use "./a.vz";
+
+run main() -> u8 {
+    return a::A;
+}

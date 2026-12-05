@@ -275,7 +275,7 @@ fn digits(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
-fn keyword(s: &str) -> TokenKind {
+pub fn keyword(s: &str) -> TokenKind {
     match s {
         "fn" => TokenKind::Fn,
         "run" => TokenKind::Run,
@@ -290,6 +290,8 @@ fn keyword(s: &str) -> TokenKind {
         "var" => TokenKind::Var,
         "enum" => TokenKind::Enum,
         "struct" => TokenKind::Struct,
+        "use" => TokenKind::Use,
+        "pub" => TokenKind::Pub,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
         "undef" => TokenKind::Undef,

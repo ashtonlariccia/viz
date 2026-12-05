@@ -1,0 +1,10 @@
+struct Point { x: u8 }
+
+fn helper() -> u8 {
+    const p: Point = Point { x: 10 };
+    return p.x;
+}
+
+pub fn value() -> u8 {
+    return helper();
+}

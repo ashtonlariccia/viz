@@ -2,6 +2,7 @@ use crate::ast::{Array, Pointer, Slice, Type, UnaryOp, Value};
 
 pub struct Program {
     pub funcs: Vec<Func>,
+    /// The C name of the `run` function.
     pub run: String,
     /// Indexed by `Type::Enum`.
     pub enums: Vec<Enum>,
@@ -20,6 +21,7 @@ pub struct Program {
 }
 
 pub struct Enum {
+    /// Its C name.
     pub name: String,
     pub backing: Type,
     /// Each variant's name and value.
@@ -27,7 +29,9 @@ pub struct Enum {
 }
 
 pub struct Struct {
+    /// The name `@debug` shows.
     pub name: String,
+    pub c_name: String,
     /// Each field's name and type, in declared order.
     pub fields: Vec<(String, Type)>,
 }
@@ -69,6 +73,7 @@ pub struct Global {
 }
 
 pub struct Func {
+    /// Its C name.
     pub name: String,
     /// The first `params` temporaries hold the parameters.
     pub params: usize,

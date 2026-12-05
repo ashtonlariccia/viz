@@ -1,0 +1,5 @@
+use "../shared/base.vz";
+
+pub fn six() -> u8 {
+    return base::three() * 2;
+}

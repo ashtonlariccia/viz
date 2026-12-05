@@ -1,0 +1,6 @@
+// error: 2:5
+use "./nowhere.vz";
+
+run main() -> u8 {
+    return 0;
+}

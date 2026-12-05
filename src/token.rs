@@ -23,6 +23,8 @@ pub enum TokenKind {
     Var,
     Enum,
     Struct,
+    Use,
+    Pub,
     True,
     False,
     Undef,

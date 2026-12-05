@@ -1,0 +1,6 @@
+// error: 5:20
+use "./shapes/*";
+
+run main() -> u8 {
+    return shapes::sub::one::one();
+}

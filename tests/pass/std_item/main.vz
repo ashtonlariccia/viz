@@ -1,0 +1,6 @@
+// expect: 4
+use stdio::print;
+
+run main() -> u8 {
+    return print(3);
+}

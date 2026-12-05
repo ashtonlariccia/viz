@@ -12,16 +12,20 @@ fn main() -> ExitCode {
     let mut total = 0;
     let mut failed = 0;
     for dir in ["pass", "fail"] {
-        let mut files: Vec<PathBuf> = fs::read_dir(root.join(dir))
+        // A test is a `.vz` file, or a directory of them whose root file is `main.vz`.
+        let mut tests: Vec<PathBuf> = fs::read_dir(root.join(dir))
             .unwrap()
             .map(|entry| entry.unwrap().path())
-            .filter(|path| path.extension().is_some_and(|e| e == "vz"))
+            .filter(|path| !path.file_name().unwrap().to_string_lossy().starts_with('.'))
+            .filter(|path| path.is_dir() || path.extension().is_some_and(|e| e == "vz"))
             .collect();
-        files.sort();
-        for file in files {
+        tests.sort();
+        for test in tests {
             total += 1;
-            let name = format!("{dir}/{}", file.file_name().unwrap().display());
-            match run_test(&file, dir == "pass", &work.join(dir)) {
+            let file_name = test.file_name().unwrap().to_owned();
+            let name = format!("{dir}/{}", file_name.display());
+            let work = work.join(dir).join(&file_name);
+            match run_test(&test, dir == "pass", &work) {
                 Ok(()) => println!("ok   {name}"),
                 Err(e) => {
                     failed += 1;
@@ -39,14 +43,27 @@ fn main() -> ExitCode {
         }
     }
     total += 1;
-    let (cases, bugs) = matrix(&work.join("matrix"));
-    if bugs.is_empty() {
-        println!("ok   operator matrix ({cases} cases)");
-    } else {
-        failed += 1;
-        println!("FAIL operator matrix: {} of {cases} cases", bugs.len());
-        for bug in bugs {
-            println!("     {bug}");
+    match default_std(&work.join("default_std")) {
+        Ok(()) => println!("ok   stdlib in the repo"),
+        Err(e) => {
+            failed += 1;
+            println!("FAIL stdlib in the repo: {e}");
+        }
+    }
+    for (modular, what) in [(false, ""), (true, " with types from another module")] {
+        total += 1;
+        let (cases, bugs) = matrix(&work.join(format!("matrix{}", u8::from(modular))), modular);
+        if bugs.is_empty() {
+            println!("ok   operator matrix{what} ({cases} cases)");
+        } else {
+            failed += 1;
+            println!(
+                "FAIL operator matrix{what}: {} of {cases} cases",
+                bugs.len()
+            );
+            for bug in bugs {
+                println!("     {bug}");
+            }
         }
     }
     fs::remove_dir_all(&work).unwrap();
@@ -58,8 +75,15 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
-    let src = fs::read_to_string(file).unwrap();
+/// Runs the test `test`, a file or a directory, building in `dir`. Stdlib imports find the fixture
+/// stdlib.
+fn run_test(test: &Path, pass: bool, dir: &Path) -> Result<(), String> {
+    let file = if test.is_dir() {
+        test.join("main.vz")
+    } else {
+        test.to_path_buf()
+    };
+    let src = fs::read_to_string(&file).unwrap();
     let mut exit_code = None;
     let mut trap = false;
     let mut trap_message = None;
@@ -99,16 +123,18 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
     }
 
     let stem = file.file_stem().unwrap();
-    let dir = work.join(stem);
-    fs::create_dir_all(&dir).unwrap();
+    fs::create_dir_all(dir).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
-        .arg(file)
-        .current_dir(&dir)
+        .arg(&file)
+        .current_dir(dir)
+        .env(
+            "VIZ_STD",
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/std"),
+        )
         .output()
         .unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
-    let path = file.to_str().unwrap();
-    let mut got: Vec<String> = stderr.lines().filter_map(|l| location(l, path)).collect();
+    let mut got: Vec<String> = stderr.lines().filter_map(|l| location(l, &file)).collect();
     got.sort();
     want.sort();
     if got != want {
@@ -199,14 +225,28 @@ run main() -> u8 {
     Ok(())
 }
 
-/// Turns `path:3:14: error: ...` into `error 3:14`.
-fn location(line: &str, path: &str) -> Option<String> {
-    let rest = line.strip_prefix(path)?.strip_prefix(':')?;
-    let mut parts = rest.splitn(4, ':');
+/// Turns `root:3:14: error: ...` into `error 3:14`, and `<root's dir>/geo.vz:3:14: error: ...`
+/// into `error geo.vz:3:14`.
+fn location(line: &str, root: &Path) -> Option<String> {
+    let (file, rest) = match line.strip_prefix(root.to_str()?) {
+        Some(rest) => ("", rest),
+        None => {
+            let dir = format!("{}/", root.parent()?.to_str()?);
+            let rest = line.strip_prefix(&dir)?;
+            let at = rest.find(".vz:")? + 3;
+            (&rest[..at], &rest[at..])
+        }
+    };
+    let mut parts = rest.strip_prefix(':')?.splitn(4, ':');
     let line = parts.next()?;
     let col = parts.next()?;
     let kind = parts.next()?.trim();
-    Some(format!("{kind} {line}:{col}"))
+    let at = if file.is_empty() {
+        String::new()
+    } else {
+        format!("{file}:")
+    };
+    Some(format!("{kind} {at}{line}:{col}"))
 }
 
 /// A type kind in the operator matrix: its Viz type, and an operand of that kind at runtime, as
@@ -353,12 +393,71 @@ const MATRIX_LOCALS: &str = "\
     const csl: [const i32] = a[..];
 ";
 
+/// The names `MATRIX_DECLS` declares.
+const DEFS: [&str; 10] = [
+    "Mode", "Point", "GI", "GU", "GF", "GB", "GE", "GS", "GA", "GSL",
+];
+
+/// `src` with each name in `DEFS` qualified as `defs::name`.
+fn qualify(src: &str) -> String {
+    let mut out = String::new();
+    let mut rest = src;
+    while let Some(c) = rest.chars().next() {
+        let len = if c.is_ascii_alphabetic() || c == '_' {
+            rest.find(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                .unwrap_or(rest.len())
+        } else {
+            c.len_utf8()
+        };
+        let word = &rest[..len];
+        if DEFS.contains(&word) {
+            out.push_str("defs::");
+        }
+        out.push_str(word);
+        rest = &rest[len..];
+    }
+    out
+}
+
+/// Compiles and runs a program that imports `placeholder` from the repo's `std/`, which `vzc`
+/// finds without `VIZ_STD`.
+fn default_std(dir: &Path) -> Result<(), String> {
+    const SRC: &str = "\
+use placeholder;
+
+run main() -> u8 {
+    return placeholder::placeholder();
+}
+";
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("main.vz");
+    fs::write(&file, SRC).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .env_remove("VIZ_STD")
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "vzc failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let run = Command::new(dir.join("main")).status().unwrap();
+    if run.code() != Some(0) {
+        return Err(format!("expected exit code 0, got {run}"));
+    }
+    Ok(())
+}
+
 /// Every operator against every type kind, in four contexts: runtime operands, folded local
 /// consts, an initializer whose declared type is a hint, and a global const initializer
 /// (compound assignment uses the first and second, plus global consts as targets). Each
 /// case must compile and run, or be rejected with diagnostics. Never a panic, a `cc` failure,
-/// or a crash. Returns the number of cases and a description of each bug.
-fn matrix(dir: &Path) -> (usize, Vec<String>) {
+/// or a crash. Returns the number of cases and a description of each bug. If `modular`, the types
+/// and global consts come from another module, named as `defs::Point`.
+fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
     // Each expression is a template with `$0` and `$1` for its operands, and the type that
     // receives its value.
     let mut exprs: Vec<(String, Vec<&Kind>, &str)> = Vec::new();
@@ -423,6 +522,14 @@ fn matrix(dir: &Path) -> (usize, Vec<String>) {
         );
         programs.push((src, line));
     }
+    if modular {
+        for (src, _) in &mut programs {
+            let rest = src
+                .strip_prefix(MATRIX_DECLS)
+                .expect("every case starts with them");
+            *src = format!("use \"./defs.vz\";\n{}", qualify(rest));
+        }
+    }
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let bugs = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
@@ -430,7 +537,7 @@ fn matrix(dir: &Path) -> (usize, Vec<String>) {
             let (programs, bugs) = (&programs, &bugs);
             scope.spawn(move || {
                 for (n, (src, line)) in programs.iter().enumerate().skip(t).step_by(threads) {
-                    if let Err(e) = matrix_case(&dir.join(n.to_string()), src) {
+                    if let Err(e) = matrix_case(&dir.join(n.to_string()), src, modular) {
                         bugs.lock().unwrap().push(format!("{line}  =>  {e}"));
                     }
                 }
@@ -442,8 +549,12 @@ fn matrix(dir: &Path) -> (usize, Vec<String>) {
     (programs.len(), bugs)
 }
 
-fn matrix_case(dir: &Path, src: &str) -> Result<(), String> {
+fn matrix_case(dir: &Path, src: &str, modular: bool) -> Result<(), String> {
     fs::create_dir_all(dir).unwrap();
+    if modular {
+        let defs: String = MATRIX_DECLS.lines().map(|l| format!("pub {l}\n")).collect();
+        fs::write(dir.join("defs.vz"), defs).unwrap();
+    }
     let file = dir.join("case.vz");
     fs::write(&file, src).unwrap();
     let out = Command::new(env!("CARGO_BIN_EXE_vzc"))

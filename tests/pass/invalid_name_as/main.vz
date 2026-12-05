@@ -1,0 +1,7 @@
+// expect: 8
+use "./my-tools.vz" as tools;
+use "./Shapes/*" as shapes;
+
+run main() -> u8 {
+    return tools::five() + shapes::three::three();
+}

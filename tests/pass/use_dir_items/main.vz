@@ -1,0 +1,6 @@
+// expect: 13
+use "./shapes/*"::{square, line as ln};
+
+run main() -> u8 {
+    return square::area(3) + ln::length(2, 6);
+}

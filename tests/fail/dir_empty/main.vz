@@ -1,0 +1,6 @@
+// error: 2:5
+use "./empty/*";
+
+run main() -> u8 {
+    return 0;
+}

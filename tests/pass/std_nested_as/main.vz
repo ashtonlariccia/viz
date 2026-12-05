@@ -1,0 +1,6 @@
+// expect: 20
+use stdio::fileio as fio;
+
+run main() -> u8 {
+    return fio::open();
+}

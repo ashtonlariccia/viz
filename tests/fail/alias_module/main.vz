@@ -1,0 +1,6 @@
+// error: 2:17
+use "./a.vz" as Tools;
+
+run main() -> u8 {
+    return 0;
+}

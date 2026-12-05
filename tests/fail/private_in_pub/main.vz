@@ -1,0 +1,9 @@
+// error: geo.vz:3:16
+// error: geo.vz:9:8
+// error: geo.vz:12:16
+// warning: 5:5
+use "./geo.vz";
+
+run main() -> u8 {
+    return 0;
+}

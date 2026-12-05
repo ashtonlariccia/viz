@@ -1,0 +1,11 @@
+// expect: 21
+use "./a.vz";
+use "./b.vz";
+
+fn helper() -> u8 {
+    return 1;
+}
+
+run main() -> u8 {
+    return helper() + a::value() + b::value();
+}

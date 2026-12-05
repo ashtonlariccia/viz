@@ -1,0 +1,8 @@
+// error: 3:5
+// error: 4:5
+use nothing;
+use nothing::inner;
+
+run main() -> u8 {
+    return 0;
+}

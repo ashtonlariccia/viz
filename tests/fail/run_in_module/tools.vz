@@ -1,0 +1,7 @@
+run other() -> u8 {
+    return 0;
+}
+
+pub fn one() -> u8 {
+    return 1;
+}

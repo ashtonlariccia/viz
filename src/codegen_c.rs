@@ -95,7 +95,7 @@ pub fn emit(program: &Program) -> String {
     }
     // Every struct is declared first, so a struct can point to one defined after it, or to itself.
     for s in &program.structs {
-        writeln!(out, "typedef struct vz_{0} vz_{0};", s.name).unwrap();
+        writeln!(out, "typedef struct vz_{0} vz_{0};", s.c_name).unwrap();
     }
     let mut defs = Defs {
         p: program,
@@ -515,7 +515,7 @@ fn variant(p: &Program, i: usize, v: i128) -> String {
 fn ctype_of(p: &Program, ty: Type) -> String {
     match ty {
         Type::Enum(i) => format!("vz_{}", p.enums[i].name),
-        Type::Struct(i) => format!("vz_{}", p.structs[i].name),
+        Type::Struct(i) => format!("vz_{}", p.structs[i].c_name),
         Type::Ptr(k) => {
             let to = p.pointers[k].to;
             let qualifier = if p.pointers[k].is_const { " const" } else { "" };
@@ -600,7 +600,7 @@ impl Defs<'_> {
                 for (_, field_ty) in &s.fields {
                     self.define(*field_ty);
                 }
-                writeln!(self.out, "struct vz_{} {{", s.name).unwrap();
+                writeln!(self.out, "struct vz_{} {{", s.c_name).unwrap();
                 for (name, field_ty) in &s.fields {
                     writeln!(self.out, "    {} vz_{name};", ctype_of(p, *field_ty)).unwrap();
                 }
@@ -642,7 +642,7 @@ fn slice_ptr(p: &Program, k: usize) -> String {
 /// The function that prints a value of a struct, array or slice type.
 fn debug_name(p: &Program, ty: Type) -> Option<String> {
     match ty {
-        Type::Struct(i) => Some(format!("vzrt_debug_{}", p.structs[i].name)),
+        Type::Struct(i) => Some(format!("vzrt_debug_{}", p.structs[i].c_name)),
         Type::Array(k) => Some(format!("vzrt_debug_a{k}")),
         Type::Slice(k) => Some(format!("vzrt_debug_s{k}")),
         _ => None,

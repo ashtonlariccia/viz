@@ -1,0 +1,17 @@
+// expect: 32
+// stdout: Shape { kind: Square, size: 4 }
+use "./geo.vz";
+
+fn weight(k: geo::Kind) -> u8 {
+    return match (k) {
+        geo::Kind::Circle => 1,
+        geo::Kind::Square => 2,
+    };
+}
+
+run main() -> u8 {
+    var s: geo::Shape = geo::Shape { kind: geo::Kind::Square, size: 3 };
+    s.size += 1;
+    @debug(s);
+    return weight(s.kind) * s.size * geo::SCALE;
+}

@@ -1,0 +1,6 @@
+// expect: 7
+use "./tools.vz" as t;
+
+run main() -> u8 {
+    return t::seven();
+}

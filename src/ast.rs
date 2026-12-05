@@ -2,13 +2,22 @@ use std::fmt;
 
 use crate::diag::Span;
 
+/// Every module of the program. Module 0 is the root file; the others are numbered in load order.
+#[derive(Default)]
 pub struct Program {
+    /// Each module's name, as diagnostics qualify its types: `geo`, or `stdio::fileio`.
+    pub modules: Vec<String>,
+    pub uses: Vec<Use>,
+    /// What each `use` binds. Set by the loader.
+    pub imports: Vec<Import>,
     pub funcs: Vec<Func>,
     pub globals: Vec<Global>,
+    /// Each global const's C name, indexed like `globals` and by `ExprKind::Global`. Set by sema.
+    pub global_names: Vec<String>,
     pub enums: Vec<Enum>,
     pub structs: Vec<Struct>,
-    /// The type names the source writes, indexed by `Type::Named`.
-    pub type_names: Vec<String>,
+    /// Each type name the source writes, indexed by `Type::Named`.
+    pub type_names: Vec<TypeName>,
     /// Every pointer type the program uses, each once, indexed by `Type::Ptr`.
     pub pointers: Vec<Pointer>,
     /// Every slice type the program uses, each once, indexed by `Type::Slice`.
@@ -19,7 +28,65 @@ pub struct Program {
     pub arrays: Vec<Array>,
 }
 
+/// A type name as written, `Point` or `geo::Point`, and the module it's written in.
+pub struct TypeName {
+    pub module: usize,
+    pub path: Vec<Ident>,
+}
+
+/// The C name of item `name` of `module`, unique in the program and stable between runs.
+pub fn c_name(module: usize, name: &str) -> String {
+    format!("m{module}_{name}")
+}
+
+/// A `use` declaration as written.
+#[derive(Clone)]
+pub struct Use {
+    pub module: usize,
+    pub path: UsePath,
+    pub items: UseItems,
+}
+
+#[derive(Clone)]
+pub enum UsePath {
+    /// `stdio::fileio`.
+    Std(Vec<Ident>),
+    /// `"./a.vz"` or `"./dir/*"`, and the string literal's span.
+    File(String, Span),
+}
+
+#[derive(Clone)]
+pub enum UseItems {
+    /// The module or directory itself, or for a stdlib path, what its last name is. Renamed by
+    /// `as`.
+    Whole(Option<Ident>),
+    /// `::name` or `::{a, b as c}`: each name, and what `as` renames it to.
+    Names(Vec<(Ident, Option<Ident>)>),
+    /// `::*`, at the `*`.
+    All(Span),
+}
+
+/// A name that a `use` binds in a module's top-level scope.
+pub struct Import {
+    pub module: usize,
+    /// The name bound and where it's written: the alias, the imported name, or the path.
+    pub name: Ident,
+    pub target: Target,
+    /// For a file brought in by `::*`, its path, which the unused-import warning names.
+    pub file: Option<String>,
+}
+
+pub enum Target {
+    Module(usize),
+    /// A directory: each file module in it, by name.
+    Dir(Vec<(String, usize)>),
+    /// The item of the module with the name. Sema checks that it exists and is `pub`.
+    Item(usize, Ident),
+}
+
 pub struct Enum {
+    pub module: usize,
+    pub is_pub: bool,
     pub name: Ident,
     pub backing: Type,
     pub backing_span: Span,
@@ -37,6 +104,8 @@ pub struct Variant {
 }
 
 pub struct Struct {
+    pub module: usize,
+    pub is_pub: bool,
     pub name: Ident,
     pub fields: Vec<Field>,
 }
@@ -73,6 +142,8 @@ pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> O
 }
 
 pub struct Global {
+    pub module: usize,
+    pub is_pub: bool,
     pub name: Ident,
     pub ty: Type,
     pub ty_span: Span,
@@ -80,6 +151,8 @@ pub struct Global {
 }
 
 pub struct Func {
+    pub module: usize,
+    pub is_pub: bool,
     pub is_run: bool,
     pub name: Ident,
     pub params: Vec<Param>,
@@ -196,7 +269,11 @@ impl Expr {
     /// element of a temporary array is one is left to sema, which knows the types.
     pub fn is_place(&self) -> bool {
         match &self.kind {
-            ExprKind::Name(_) | ExprKind::Deref { .. } | ExprKind::Index { .. } => true,
+            ExprKind::Name(_)
+            | ExprKind::Path(_)
+            | ExprKind::Global(_)
+            | ExprKind::Deref { .. }
+            | ExprKind::Index { .. } => true,
             ExprKind::Field { base, .. } => base.is_place(),
             _ => false,
         }
@@ -261,9 +338,16 @@ pub enum ExprKind {
     Str(Vec<u8>),
     Bool(bool),
     Name(String),
+    /// A qualified name, `a::b` or longer: an item of a module, or an enum variant.
+    Path(Vec<Ident>),
+    /// A global const, by index in `Program::globals`. Sema turns the names of global consts
+    /// into this.
+    Global(usize),
     Call {
-        name: Ident,
+        path: Vec<Ident>,
         args: Vec<Expr>,
+        /// The function called, by index in `Program::funcs`. Set by sema.
+        func: Option<usize>,
     },
     /// `@name(args)`; `name` excludes the `@`.
     Builtin {
@@ -296,12 +380,6 @@ pub enum ExprKind {
         ty_span: Span,
         lossy: bool,
         op_span: Span,
-    },
-    /// `Enum::Variant`. `ty` is the `Type::Named` the parser read.
-    Variant {
-        ty: Type,
-        ty_span: Span,
-        name: Ident,
     },
     /// `Name { field: value, ... }`. `ty` is the `Type::Named` the parser read.
     StructLit {
@@ -468,6 +546,8 @@ pub struct Slice {
 
 /// `[elem, len]` as written, before sema evaluates `len`.
 pub struct ArrayExpr {
+    /// The module it's written in, where its length is evaluated.
+    pub module: usize,
     pub elem: Type,
     pub elem_span: Span,
     pub len: Expr,

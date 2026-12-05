@@ -4,6 +4,7 @@ mod diag;
 mod driver;
 mod ir;
 mod lexer;
+mod load;
 mod lower;
 mod parser;
 mod sema;

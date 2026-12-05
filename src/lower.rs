@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    self, Arm, BinOp, ConstSlice, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value,
+    self, Arm, BinOp, ConstSlice, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value, c_name,
 };
 use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Step, Temp, Term, Trap};
 
@@ -15,7 +15,7 @@ pub fn lower(program: &ast::Program) -> Program {
         .enums
         .iter()
         .map(|e| ir::Enum {
-            name: e.name.name.clone(),
+            name: c_name(e.module, &e.name.name),
             backing: e.backing,
             variants: e
                 .variants
@@ -29,6 +29,7 @@ pub fn lower(program: &ast::Program) -> Program {
         .iter()
         .map(|s| ir::Struct {
             name: s.name.name.clone(),
+            c_name: c_name(s.module, &s.name.name),
             fields: s
                 .fields
                 .iter()
@@ -46,7 +47,7 @@ pub fn lower(program: &ast::Program) -> Program {
             .iter()
             .map(|f| lower_func(program, f, &mut statics))
             .collect(),
-        run: run.name.name.clone(),
+        run: c_name(run.module, &run.name.name),
         enums,
         structs,
         pointers: program.pointers.clone(),
@@ -124,7 +125,7 @@ fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> F
         b.finish(Term::Ret(None));
     }
     Func {
-        name: f.name.name.clone(),
+        name: c_name(f.module, &f.name.name),
         params: f.params.len(),
         ret: f.ret,
         temps: b.temps,
@@ -389,15 +390,10 @@ impl<'a> Builder<'a> {
     }
 
     fn call(&mut self, e: &Expr) -> Option<Temp> {
-        let ExprKind::Call { name, args } = &e.kind else {
+        let ExprKind::Call { args, func, .. } = &e.kind else {
             unreachable!("not a call")
         };
-        let callee = self
-            .program
-            .funcs
-            .iter()
-            .find(|f| f.name.name == name.name)
-            .expect("sema checks every call");
+        let callee = &self.program.funcs[func.expect("sema resolves every call")];
         let args = args
             .iter()
             .zip(&callee.params)
@@ -410,7 +406,7 @@ impl<'a> Builder<'a> {
         let dst = (ty != Type::Void).then(|| self.temp(ty));
         self.push(Inst::Call {
             dst,
-            func: name.name.clone(),
+            func: c_name(callee.module, &callee.name.name),
             args,
         });
         dst
@@ -432,7 +428,9 @@ impl<'a> Builder<'a> {
             return self.constant(ty, value.clone());
         }
         match &e.kind {
-            ExprKind::Variant { .. } => unreachable!("variants are constant"),
+            ExprKind::Path(_) | ExprKind::Global(_) => {
+                unreachable!("paths and global consts are constant")
+            }
             ExprKind::StructLit { fields, .. } => {
                 let Type::Struct(i) = ty else {
                     unreachable!("sema types a literal as its struct")
@@ -677,14 +675,13 @@ impl<'a> Builder<'a> {
     /// an address.
     fn place(&mut self, e: &Expr) -> Place {
         let root = match &e.kind {
-            ExprKind::Name(name) => match self.locals.get(name.as_str()) {
-                Some(&t) => Root::Temp(t),
-                None => {
-                    let ty = e.ty.expect("sema types every expression");
-                    let value = e.value.as_ref().expect("sema folds every global const");
-                    Root::Global(self.statics.global(name, ty, value))
-                }
-            },
+            ExprKind::Name(name) => Root::Temp(self.locals[name.as_str()]),
+            ExprKind::Global(i) => {
+                let ty = e.ty.expect("sema types every expression");
+                let value = e.value.as_ref().expect("sema folds every global const");
+                let name = &self.program.global_names[*i];
+                Root::Global(self.statics.global(name, ty, value))
+            }
             ExprKind::Field { base, index, .. } => {
                 let mut place = self.place(base);
                 let k = index.expect("sema sets every field index");

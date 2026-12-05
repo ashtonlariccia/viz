@@ -1,0 +1,6 @@
+// error: 2:5
+use "tools.vz";
+
+run main() -> u8 {
+    return 0;
+}

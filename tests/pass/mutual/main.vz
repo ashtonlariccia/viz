@@ -1,0 +1,6 @@
+// expect: 10
+use "./even.vz";
+
+run main() -> u8 {
+    return if (even::is_even(10)) 10 else 0;
+}

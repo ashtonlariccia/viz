@@ -1,0 +1,7 @@
+// expect: 9
+use "./tools.vz"::{seven, Point as Pt};
+
+run main() -> u8 {
+    const p: Pt = Pt { x: 2 };
+    return seven() + p.x;
+}

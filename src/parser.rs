@@ -1,43 +1,65 @@
 use crate::ast::{
     Arm, ArrayExpr, BinOp, Enum, Expr, ExprKind, Field, FieldInit, Func, Global, Ident, Param,
-    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Type, UnaryOp, Variant,
-    intern,
+    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Type, TypeName, UnaryOp,
+    Use, UseItems, UsePath, Variant, intern,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::unescape;
 use crate::token::{Token, TokenKind};
 
-pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Program {
+/// Parses the file `src` of module `module`, whose spans start at `base`, into `program`.
+pub fn parse(
+    src: &str,
+    base: usize,
+    tokens: &[Token],
+    diags: &mut Vec<Diagnostic>,
+    program: &mut Program,
+    module: usize,
+) {
     let mut p = Parser {
         src,
+        base,
         tokens,
         pos: 0,
         diags,
-        type_names: Vec::new(),
-        pointers: Vec::new(),
-        slices: Vec::new(),
-        array_exprs: Vec::new(),
+        program,
+        module,
         closers: closers(tokens),
     };
-    let mut program = Program {
-        funcs: Vec::new(),
-        globals: Vec::new(),
-        enums: Vec::new(),
-        structs: Vec::new(),
-        type_names: Vec::new(),
-        pointers: Vec::new(),
-        slices: Vec::new(),
-        array_exprs: Vec::new(),
-        arrays: Vec::new(),
-    };
+    let mut declared = false;
     while p.peek() != TokenKind::Eof {
         let start = p.pos;
+        if p.peek() == TokenKind::Use {
+            if declared {
+                let warning = Diagnostic::warning(
+                    p.tokens[p.pos].span,
+                    "'use' after a declaration; move it to the top of the file",
+                );
+                p.diags.push(warning);
+            }
+            if let Err(e) = p.use_decl() {
+                p.diags.push(e);
+                p.resync(start);
+                p.skip_item();
+            }
+            continue;
+        }
+        declared = true;
+        let is_pub = p.peek() == TokenKind::Pub;
+        if is_pub {
+            p.next();
+        }
         let item = match p.peek() {
-            TokenKind::Fn | TokenKind::Run => p.func().map(|f| program.funcs.push(f)),
-            TokenKind::Const => p.global().map(|g| program.globals.push(g)),
-            TokenKind::Enum => p.enum_decl().map(|e| program.enums.push(e)),
-            TokenKind::Struct => p.struct_decl().map(|s| program.structs.push(s)),
-            _ => Err(p.error_here("expected 'fn', 'run', 'const', 'enum' or 'struct'")),
+            TokenKind::Run if is_pub => Err(p.error_here("'run' cannot be pub")),
+            TokenKind::Fn | TokenKind::Run => p.func(is_pub).map(|f| p.program.funcs.push(f)),
+            TokenKind::Const => p.global(is_pub).map(|g| p.program.globals.push(g)),
+            TokenKind::Enum => p.enum_decl(is_pub).map(|e| p.program.enums.push(e)),
+            TokenKind::Struct => p.struct_decl(is_pub).map(|s| p.program.structs.push(s)),
+            TokenKind::Use => Err(p.error_here("'use' cannot be pub")),
+            _ if is_pub => Err(p.error_here("expected 'fn', 'const', 'enum' or 'struct'")),
+            _ => {
+                Err(p.error_here("expected 'use', 'pub', 'fn', 'run', 'const', 'enum' or 'struct'"))
+            }
         };
         if let Err(e) = item {
             p.diags.push(e);
@@ -45,22 +67,17 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
             p.skip_item();
         }
     }
-    program.type_names = p.type_names;
-    program.pointers = p.pointers;
-    program.slices = p.slices;
-    program.array_exprs = p.array_exprs;
-    program
 }
 
 struct Parser<'a> {
     src: &'a str,
+    /// Where the file's spans start.
+    base: usize,
     tokens: &'a [Token],
     pos: usize,
     diags: &'a mut Vec<Diagnostic>,
-    type_names: Vec<String>,
-    pointers: Vec<Pointer>,
-    slices: Vec<Slice>,
-    array_exprs: Vec<ArrayExpr>,
+    program: &'a mut Program,
+    module: usize,
     /// For each `(`, `[` or `{` token, the index of the token that closes it, if one does.
     closers: Vec<Option<usize>>,
 }
@@ -90,11 +107,24 @@ fn closers(tokens: &[Token]) -> Vec<Option<usize>> {
     closers
 }
 
+/// The span from the first name of `path` to its last.
+fn path_span(path: &[Ident]) -> Span {
+    Span {
+        start: path[0].span.start,
+        end: path[path.len() - 1].span.end,
+    }
+}
+
 /// Whether a token starts a top-level item, where error recovery stops.
 fn starts_item(kind: TokenKind) -> bool {
     matches!(
         kind,
-        TokenKind::Fn | TokenKind::Run | TokenKind::Enum | TokenKind::Struct
+        TokenKind::Fn
+            | TokenKind::Run
+            | TokenKind::Enum
+            | TokenKind::Struct
+            | TokenKind::Use
+            | TokenKind::Pub
     )
 }
 
@@ -123,10 +153,15 @@ impl Parser<'_> {
         }
     }
 
+    /// The source text at `span`.
+    fn text(&self, span: Span) -> &str {
+        &self.src[span.start - self.base..span.end - self.base]
+    }
+
     fn ident(&mut self, what: &str) -> Result<Ident, Diagnostic> {
         let t = self.expect(TokenKind::Ident, what)?;
         Ok(Ident {
-            name: self.src[t.span.start..t.span.end].to_string(),
+            name: self.text(t.span).to_string(),
             span: t.span,
         })
     }
@@ -193,7 +228,7 @@ impl Parser<'_> {
         }
     }
 
-    fn func(&mut self) -> Result<Func, Diagnostic> {
+    fn func(&mut self, is_pub: bool) -> Result<Func, Diagnostic> {
         let is_run = self.next().kind == TokenKind::Run;
         let name = self.ident("function name")?;
         self.expect(TokenKind::LParen, "'('")?;
@@ -215,6 +250,8 @@ impl Parser<'_> {
         let (ret, ret_span) = self.ty()?;
         let (body, end) = self.block()?;
         Ok(Func {
+            module: self.module,
+            is_pub,
             is_run,
             name,
             params,
@@ -230,9 +267,16 @@ impl Parser<'_> {
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut stmts = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
-            && !starts_item(self.peek())
+            && (!starts_item(self.peek()) || self.peek() == TokenKind::Use)
         {
             let start = self.pos;
+            if self.peek() == TokenKind::Use {
+                let message = "'use' is only allowed at the top level";
+                self.diags.push(self.error_here(message));
+                self.next();
+                self.skip_stmt();
+                continue;
+            }
             match self.stmt() {
                 Ok(s) => stmts.push(s),
                 Err(e) => {
@@ -260,7 +304,7 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    fn global(&mut self) -> Result<Global, Diagnostic> {
+    fn global(&mut self, is_pub: bool) -> Result<Global, Diagnostic> {
         self.next();
         let name = self.ident("name")?;
         self.expect(TokenKind::Colon, "':'")?;
@@ -268,6 +312,8 @@ impl Parser<'_> {
         let init = self.const_init(&name)?;
         self.semi()?;
         Ok(Global {
+            module: self.module,
+            is_pub,
             name,
             ty,
             ty_span,
@@ -317,11 +363,16 @@ impl Parser<'_> {
                 start: t.span.start,
                 end: to_span.end,
             };
-            let k = intern(&mut self.pointers, Pointer { to, is_const });
+            let k = intern(&mut self.program.pointers, Pointer { to, is_const });
             return Ok((Type::Ptr(k), span));
         }
         if t.kind == TokenKind::LBracket {
             return self.bracket_type();
+        }
+        if t.kind == TokenKind::Ident {
+            let path = self.path()?;
+            let span = path_span(&path);
+            return Ok((self.type_name(path), span));
         }
         let ty = match t.kind {
             TokenKind::I8 => Type::I8,
@@ -337,7 +388,6 @@ impl Parser<'_> {
             TokenKind::F64 => Type::F64,
             TokenKind::Bool => Type::Bool,
             TokenKind::Void => Type::Void,
-            TokenKind::Ident => self.type_name(t.span),
             _ => return Err(Diagnostic::error(t.span, "expected type")),
         };
         self.next();
@@ -356,7 +406,7 @@ impl Parser<'_> {
         if self.peek() != TokenKind::Comma {
             let end = self.expect(TokenKind::RBracket, "',' or ']'")?.span.end;
             let k = intern(
-                &mut self.slices,
+                &mut self.program.slices,
                 Slice {
                     elem,
                     is_const: const_span.is_some(),
@@ -372,30 +422,119 @@ impl Parser<'_> {
             self.diags.push(Diagnostic::error(span, message));
         }
         let span = Span { start, end };
-        self.array_exprs.push(ArrayExpr {
+        self.program.array_exprs.push(ArrayExpr {
+            module: self.module,
             elem,
             elem_span,
             len,
             resolved: None,
         });
-        Ok((Type::ArrayExpr(self.array_exprs.len() - 1), span))
+        Ok((Type::ArrayExpr(self.program.array_exprs.len() - 1), span))
     }
 
-    /// The `Type::Named` for the type name at `span`.
-    fn type_name(&mut self, span: Span) -> Type {
-        let name = &self.src[span.start..span.end];
-        let id = match self.type_names.iter().position(|n| n == name) {
-            Some(id) => id,
-            None => {
-                self.type_names.push(name.to_string());
-                self.type_names.len() - 1
+    /// `use path;`, `use path::name;`, `use path::{a, b as c};` or `use "./dir/*"::*;`, each with an
+    /// optional `as` where it renames one thing.
+    fn use_decl(&mut self) -> Result<(), Diagnostic> {
+        self.next();
+        let path = if self.peek() == TokenKind::Str {
+            let t = self.next();
+            let Ok(text) = String::from_utf8(self.literal(t)) else {
+                return Err(Diagnostic::error(t.span, "path is not valid UTF-8"));
+            };
+            UsePath::File(text, t.span)
+        } else {
+            let mut path = vec![self.ident("module name or path")?];
+            while self.peek() == TokenKind::ColonColon
+                && self.tokens[self.pos + 1].kind == TokenKind::Ident
+            {
+                self.next();
+                path.push(self.ident("name")?);
             }
+            UsePath::Std(path)
         };
-        Type::Named(id)
+        let items = if self.peek() == TokenKind::ColonColon {
+            self.next();
+            match self.peek() {
+                TokenKind::LBrace => {
+                    self.next();
+                    let mut names = Vec::new();
+                    while self.peek() != TokenKind::RBrace {
+                        let name = self.ident("name")?;
+                        let alias = self.alias()?;
+                        names.push((name, alias));
+                        self.arm_separator()?;
+                    }
+                    if names.is_empty() {
+                        return Err(self.error_here("expected name"));
+                    }
+                    self.next();
+                    UseItems::Names(names)
+                }
+                TokenKind::Star => {
+                    let span = self.next().span;
+                    match &path {
+                        UsePath::File(text, _) if text.ends_with("/*") => {}
+                        UsePath::File(..) => {
+                            let message = "'::*' only imports the files of a directory";
+                            return Err(Diagnostic::error(span, message));
+                        }
+                        UsePath::Std(_) => {
+                            let message = "importing every item with '::*' is not supported";
+                            return Err(Diagnostic::error(span, message));
+                        }
+                    }
+                    UseItems::All(span)
+                }
+                _ => {
+                    let name = self.ident("name, '{' or '*'")?;
+                    let alias = self.alias()?;
+                    UseItems::Names(vec![(name, alias)])
+                }
+            }
+        } else {
+            UseItems::Whole(self.alias()?)
+        };
+        if self.peek() == TokenKind::As {
+            let message = "'as' can only rename one name";
+            return Err(self.error_here(message));
+        }
+        self.semi()?;
+        self.program.uses.push(Use {
+            module: self.module,
+            path,
+            items,
+        });
+        Ok(())
+    }
+
+    /// `as name`, if it's next.
+    fn alias(&mut self) -> Result<Option<Ident>, Diagnostic> {
+        if self.peek() != TokenKind::As {
+            return Ok(None);
+        }
+        self.next();
+        Ok(Some(self.ident("name")?))
+    }
+
+    /// A name and any `::name`s after it.
+    fn path(&mut self) -> Result<Vec<Ident>, Diagnostic> {
+        let mut path = vec![self.ident("name")?];
+        while self.peek() == TokenKind::ColonColon {
+            self.next();
+            path.push(self.ident("name")?);
+        }
+        Ok(path)
+    }
+
+    /// The `Type::Named` for a type name written here.
+    fn type_name(&mut self, path: Vec<Ident>) -> Type {
+        let module = self.module;
+        self.program.type_names.push(TypeName { module, path });
+        Type::Named(self.program.type_names.len() - 1)
     }
 
     /// `enum Name: T { Variant, Variant = value, default Variant }`.
-    fn enum_decl(&mut self) -> Result<Enum, Diagnostic> {
+    fn enum_decl(&mut self, is_pub: bool) -> Result<Enum, Diagnostic> {
         self.next();
         let name = self.ident("enum name")?;
         self.expect(TokenKind::Colon, "':' and a backing type")?;
@@ -437,6 +576,8 @@ impl Parser<'_> {
             }
         }
         Ok(Enum {
+            module: self.module,
+            is_pub,
             name,
             backing,
             backing_span,
@@ -447,7 +588,7 @@ impl Parser<'_> {
     }
 
     /// `struct Name { field: T, field: const T = default }`.
-    fn struct_decl(&mut self) -> Result<Struct, Diagnostic> {
+    fn struct_decl(&mut self, is_pub: bool) -> Result<Struct, Diagnostic> {
         self.next();
         let name = self.ident("struct name")?;
         self.expect(TokenKind::LBrace, "'{'")?;
@@ -477,7 +618,12 @@ impl Parser<'_> {
             self.arm_separator()?;
         }
         self.next();
-        Ok(Struct { name, fields })
+        Ok(Struct {
+            module: self.module,
+            is_pub,
+            name,
+            fields,
+        })
     }
 
     fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -1028,8 +1174,9 @@ impl Parser<'_> {
         Ok(Expr::new(kind, span))
     }
 
-    /// `Name { field: value, ... }`, after the name at `ty_span`.
-    fn struct_lit(&mut self, ty_span: Span) -> Result<Expr, Diagnostic> {
+    /// `Name { field: value, ... }`, after the name `path`.
+    fn struct_lit(&mut self, path: Vec<Ident>) -> Result<Expr, Diagnostic> {
+        let ty_span = path_span(&path);
         self.next();
         let mut fields = Vec::new();
         while self.peek() != TokenKind::RBrace {
@@ -1045,7 +1192,7 @@ impl Parser<'_> {
         }
         let end = self.next().span.end;
         let kind = ExprKind::StructLit {
-            ty: self.type_name(ty_span),
+            ty: self.type_name(path),
             ty_span,
             fields,
         };
@@ -1061,14 +1208,15 @@ impl Parser<'_> {
         let kind = match t.kind {
             TokenKind::Int => {
                 self.next();
-                let value = self.src[t.span.start..t.span.end]
+                let value = self
+                    .text(t.span)
                     .parse()
                     .map_err(|_| Diagnostic::error(t.span, "integer literal too large"))?;
                 ExprKind::Int(value)
             }
             TokenKind::Float => {
                 self.next();
-                ExprKind::Float(self.src[t.span.start..t.span.end].to_string())
+                ExprKind::Float(self.text(t.span).to_string())
             }
             TokenKind::Char => {
                 self.next();
@@ -1088,38 +1236,34 @@ impl Parser<'_> {
                 ExprKind::Bool(t.kind == TokenKind::True)
             }
             TokenKind::Ident => {
-                let name = self.ident("name")?;
+                let mut path = self.path()?;
+                let span = path_span(&path);
                 match self.peek() {
-                    TokenKind::ColonColon => {
-                        self.next();
-                        let variant = self.ident("variant name")?;
-                        let span = Span {
-                            start: t.span.start,
-                            end: variant.span.end,
-                        };
-                        let kind = ExprKind::Variant {
-                            ty: self.type_name(t.span),
-                            ty_span: t.span,
-                            name: variant,
-                        };
-                        return Ok(Expr::new(kind, span));
-                    }
                     // Conditions are always in parentheses, so a name before `{` is a literal.
-                    TokenKind::LBrace => return self.struct_lit(t.span),
+                    TokenKind::LBrace => return self.struct_lit(path),
                     TokenKind::LParen => {}
-                    _ => return Ok(Expr::new(ExprKind::Name(name.name), t.span)),
+                    _ if path.len() == 1 => {
+                        let name = path.pop().expect("a path has a name").name;
+                        return Ok(Expr::new(ExprKind::Name(name), span));
+                    }
+                    _ => return Ok(Expr::new(ExprKind::Path(path), span)),
                 }
                 let args = self.args()?;
                 let span = Span {
                     start: t.span.start,
                     end: self.tokens[self.pos - 1].span.end,
                 };
-                return Ok(Expr::new(ExprKind::Call { name, args }, span));
+                let kind = ExprKind::Call {
+                    path,
+                    args,
+                    func: None,
+                };
+                return Ok(Expr::new(kind, span));
             }
             TokenKind::Builtin => {
                 self.next();
                 let name = Ident {
-                    name: self.src[t.span.start + 1..t.span.end].to_string(),
+                    name: self.text(t.span)[1..].to_string(),
                     span: t.span,
                 };
                 let args = self.args()?;
@@ -1165,7 +1309,8 @@ impl Parser<'_> {
 
     /// The bytes of the char or string literal `t`.
     fn literal(&self, t: Token) -> Vec<u8> {
-        unescape(&self.src[t.span.start + 1..t.span.end - 1]).expect("the lexer checked escapes")
+        let text = self.text(t.span);
+        unescape(&text[1..text.len() - 1]).expect("the lexer checked escapes")
     }
 
     /// `( args )` after a function or builtin name.
@@ -1227,7 +1372,8 @@ mod tests {
         let src = format!("fn f() -> void {{ {src} }}");
         let mut diags = Vec::new();
         let tokens = lexer::lex(&src, &mut diags);
-        let mut program = parse(&src, &tokens, &mut diags);
+        let mut program = Program::default();
+        parse(&src, 0, &tokens, &mut diags, &mut program, 0);
         let messages: Vec<&str> = diags.iter().map(|d| d.message.as_str()).collect();
         assert!(messages.is_empty(), "{messages:?}");
         (program.funcs.remove(0).body, program.pointers)
@@ -1255,9 +1401,9 @@ mod tests {
         match &e.kind {
             ExprKind::Name(n) => n.clone(),
             ExprKind::Int(v) => v.to_string(),
-            ExprKind::Call { name, args } => {
+            ExprKind::Call { path, args, .. } => {
                 let args: Vec<String> = args.iter().map(show).collect();
-                format!("{}({})", name.name, args.join(" "))
+                format!("{}({})", path[0].name, args.join(" "))
             }
             ExprKind::Field { base, name, .. } => format!("(. {} {})", show(base), name.name),
             ExprKind::Deref { operand } => format!("(deref {})", show(operand)),

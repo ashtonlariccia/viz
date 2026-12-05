@@ -1,0 +1,5 @@
+use "./odd.vz";
+
+pub fn is_even(n: u8) -> bool {
+    return if (n == 0) true else odd::is_odd(n - 1);
+}

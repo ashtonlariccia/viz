@@ -1,3 +1,4 @@
+/// Byte offsets into the whole program's source, where each file starts at its `Source::base`.
 #[derive(Clone, Copy)]
 pub struct Span {
     pub start: usize,
@@ -44,22 +45,38 @@ impl Diagnostic {
         }
     }
 
-    pub fn render(&self, path: &str, src: &str) -> String {
+    pub fn render(&self, files: &[Source]) -> String {
         let severity = match self.severity {
             Severity::Error => "error",
             Severity::Warning => "warning",
         };
-        let mut text = render(path, src, self.span, severity, &self.message);
+        let mut text = render(files, self.span, severity, &self.message);
         if let Some((span, message)) = &self.note {
-            text.push_str(&render(path, src, *span, "note", message));
+            text.push_str(&render(files, *span, "note", message));
         }
         text
     }
 }
 
+/// A source file of the program.
+pub struct Source {
+    /// The path diagnostics show.
+    pub path: String,
+    pub text: String,
+    /// Where the file's spans start. Files are one byte apart, so a span at the end of one file
+    /// isn't at the start of the next.
+    pub base: usize,
+}
+
 /// `path:line:col: severity: message`, then the source line, then a `^` under the column.
-fn render(path: &str, src: &str, span: Span, severity: &str, message: &str) -> String {
-    let start = span.start;
+fn render(files: &[Source], span: Span, severity: &str, message: &str) -> String {
+    let file = files
+        .iter()
+        .rev()
+        .find(|f| f.base <= span.start)
+        .expect("every span is in a file");
+    let (path, src) = (&file.path, &file.text);
+    let start = span.start - file.base;
     let line_start = src[..start].rfind('\n').map_or(0, |n| n + 1);
     let line_end = src[start..].find('\n').map_or(src.len(), |n| start + n);
     let line = src[..line_start].bytes().filter(|&b| b == b'\n').count() + 1;

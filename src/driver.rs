@@ -2,8 +2,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-use crate::diag::{Diagnostic, Severity};
-use crate::{codegen_c, lexer, lower, parser, sema};
+use crate::diag::{Diagnostic, Severity, Source};
+use crate::{codegen_c, load, lower, sema};
 
 pub fn run(path: &Path) -> ExitCode {
     match compile(path) {
@@ -20,15 +20,11 @@ fn compile(path: &Path) -> Result<(), String> {
     if path.extension().is_none_or(|e| e != "vz") {
         return Err(format!("vzc: error: '{shown}' is not a .vz file\n"));
     }
-    let src = fs::read_to_string(path)
-        .map_err(|e| format!("vzc: error: cannot read '{shown}': {e}\n"))?;
     let mut diags = Vec::new();
-    let tokens = lexer::lex(&src, &mut diags);
-    report(&mut diags, &shown, &src)?;
-    let mut ast = parser::parse(&src, &tokens, &mut diags);
-    report(&mut diags, &shown, &src)?;
+    let (mut ast, files) = load::load(path, shown, &mut diags)?;
+    report(&mut diags, &files)?;
     sema::check(&mut ast, &mut diags);
-    report(&mut diags, &shown, &src)?;
+    report(&mut diags, &files)?;
     let ir = lower::lower(&ast);
     let c = codegen_c::emit(&ir);
 
@@ -54,10 +50,10 @@ fn compile(path: &Path) -> Result<(), String> {
 }
 
 /// Prints a phase's warnings, or fails with all its diagnostics if any is an error.
-fn report(diags: &mut Vec<Diagnostic>, path: &str, src: &str) -> Result<(), String> {
+fn report(diags: &mut Vec<Diagnostic>, files: &[Source]) -> Result<(), String> {
     diags.sort_by_key(|d| d.span.start);
     let failed = diags.iter().any(|d| d.severity == Severity::Error);
-    let text: String = diags.drain(..).map(|d| d.render(path, src)).collect();
+    let text: String = diags.drain(..).map(|d| d.render(files)).collect();
     if failed {
         return Err(text);
     }

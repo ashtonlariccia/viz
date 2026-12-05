@@ -1,0 +1,6 @@
+// expect: 11
+use stdio::{print, read as rd};
+
+run main() -> u8 {
+    return print(rd());
+}

@@ -1,0 +1,7 @@
+// error: 3:19
+// warning: 3:19
+use "./tools.vz"::secret;
+
+run main() -> u8 {
+    return 0;
+}

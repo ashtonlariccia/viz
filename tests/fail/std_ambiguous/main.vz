@@ -1,0 +1,6 @@
+// error: 2:12
+use stdio::amb;
+
+run main() -> u8 {
+    return 0;
+}

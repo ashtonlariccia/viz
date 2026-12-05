@@ -1,0 +1,10 @@
+// error: 5:15
+// error: 6:12
+// error: 7:5
+// error: 8:5
+use "./a.vz"::*;
+use stdio::*;
+pub run main() -> u8 {
+    use "./a.vz";
+    return 0;
+}

@@ -1,0 +1,13 @@
+// error: 8:32
+// error: 9:25
+// error: 9:36
+// warning: 8:16
+// warning: 8:32
+// warning: 9:25
+// warning: 9:36
+use "./a.vz"::{Point, LIMIT as Limit};
+use "./a.vz"::{Point as P2, one as One};
+
+run main() -> u8 {
+    return 0;
+}

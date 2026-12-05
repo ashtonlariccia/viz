@@ -1,0 +1,9 @@
+// expect: 1
+use "./data.vz";
+use "./sub/../data.vz" as again;
+
+run main() -> u8 {
+    const p: *const i32 = &data::VALUE;
+    const q: *const i32 = &again::VALUE;
+    return if (p == q) 1 else 0;
+}

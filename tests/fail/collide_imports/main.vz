@@ -1,0 +1,7 @@
+// error: 3:21
+use "./a.vz"::one;
+use "./b.vz"::{two, one};
+
+run main() -> u8 {
+    return one() + two();
+}

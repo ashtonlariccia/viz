@@ -1,0 +1,8 @@
+pub enum Kind: u8 { Circle, Square }
+
+pub struct Shape {
+    kind: Kind,
+    size: u8,
+}
+
+pub const SCALE: u8 = 4;

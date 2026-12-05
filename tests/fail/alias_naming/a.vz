@@ -1,0 +1,7 @@
+pub struct Point { x: u8 }
+
+pub const LIMIT: u8 = 3;
+
+pub fn one() -> u8 {
+    return 1;
+}

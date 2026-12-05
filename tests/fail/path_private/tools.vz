@@ -1,0 +1,7 @@
+fn secret() -> u8 {
+    return 1;
+}
+
+pub fn open() -> u8 {
+    return secret();
+}

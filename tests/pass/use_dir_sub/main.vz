@@ -1,0 +1,7 @@
+// expect: 5
+use "./shapes/*";
+use "./shapes/sub/*";
+
+run main() -> u8 {
+    return shapes::square::area(2) + sub::one::one();
+}

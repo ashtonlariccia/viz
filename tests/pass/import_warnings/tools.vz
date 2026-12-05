@@ -1,0 +1,7 @@
+pub fn three() -> u8 {
+    return 3;
+}
+
+pub fn four() -> u8 {
+    return 4;
+}

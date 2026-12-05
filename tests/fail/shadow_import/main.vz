@@ -1,0 +1,7 @@
+// error: 5:11
+use "./a.vz";
+
+run main() -> u8 {
+    const a: u8 = 1;
+    return a::one();
+}

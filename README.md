@@ -3,23 +3,28 @@
 Viz is a low-level, general-purpose language aiming for a middle ground between C, Rust and Zig.
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a native binary.
 
-**Current version: v0.4.3** (arrays, slices and strings). The long-term priority is runtime
+**Current version: v0.4.4** (modules and imports). The long-term priority is runtime
 speed; for now the priority is a small, precise spec.
 
 ## Example
 
 ```
-enum Shape: u8 { Circle, Square, default Circle }
+// inventory.vz
+pub enum Shape: u8 { Circle, Square, default Circle }
 
-struct Item {
+pub struct Item {
     shape: Shape,
     size: f64 = 2.5,
     count: i64,
 }
 
-fn grow(item: *Item, by: f64) -> void {
+pub fn grow(item: *Item, by: f64) -> void {
     *item.size *= by;                        // (*item).size
 }
+
+// main.vz
+use "./inventory.vz" as inv;
+use "./inventory.vz"::{Item, grow};
 
 fn total(counts: [const i64]) -> i64 {
     var sum: i64;
@@ -34,13 +39,13 @@ run main() -> u8 {
     var counts: [i64, 4] = [0, 10, 20, 30];
     @debug(total(counts[..]));               // 60
     var item: Item = Item { count: total(counts[1..]) };
-    item.shape = Shape::Square;
+    item.shape = inv::Shape::Square;
     grow(&item, 2.0);
     @debug(item);                            // Item { shape: Square, size: 5.0, count: 60 }
     @debug(item.count as! f64 * item.size);  // 300.0
     const label: [const u8] = match (item.shape) {
-        Shape::Circle => "circle",
-        Shape::Square => "square",
+        inv::Shape::Circle => "circle",
+        inv::Shape::Square => "square",
     };
     @debug(label);                           // square
     return item.count as! u8;                // exit code 60
@@ -83,9 +88,13 @@ run main() -> u8 {
 - **Static checks:** shadowing is banned, naming rules are enforced, and every path of a non-void
   function must return. Warnings cover unused variables, ignored return values, unreachable code,
   unconditional recursion and lossy constants.
+- **Modules:** one file is one module. `use` imports a file (`use "./geo.vz";`, then `geo::Point`), a
+  single item (`use "./geo.vz"::distance;`), every file in a directory (`use "./shapes/*";`), or a
+  standard library module (`use stdio;`), renamed with `as`. Everything is private unless marked `pub`.
+  Modules may import each other, and the whole program still compiles into one binary.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: heap memory, modules, and calling C. See the specs for what's planned.
+Not yet: heap memory, a standard library, and calling C. See the specs for what's planned.
 
 ## Specs
 
@@ -101,6 +110,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.4.1.md`](v0.4.1.md) | Enums and structs |
 | [`v0.4.2.md`](v0.4.2.md) | Pointers |
 | [`v0.4.3.md`](v0.4.3.md) | Arrays, slices and strings |
+| [`v0.4.4.md`](v0.4.4.md) | Modules and imports |
 
 ## Building
 
@@ -113,11 +123,12 @@ cargo build --release
 ./main; echo $?
 ```
 
-The compiler runs `.vz source → lexer → parser → sema → IR → C → cc`. The generated C is kept next
-to the binary.
+The compiler runs `.vz source → lexer → parser → sema → IR → C → cc`, loading each imported file
+before sema. The generated C is kept next to the binary.
 
 ## Tests
 
 `cargo test` compiles every program in `tests/pass` and `tests/fail`. A header comment says what
 each one must do: exit with a code, print given output, trap, or fail with an error at a given
-line and column.
+line and column. A directory is one multi-file program, with `main.vz` as its root file.
+Standard library imports in tests use `tests/fixtures/std`.

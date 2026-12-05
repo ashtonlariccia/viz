@@ -1,0 +1,12 @@
+struct Secret { x: u8 }
+
+pub fn make(p: *Secret) -> u8 {
+    return *p.x;
+}
+
+pub struct Public {
+    a: u8,
+    b: [Secret, 2],
+}
+
+pub const ONE: Secret = Secret { x: 1 };

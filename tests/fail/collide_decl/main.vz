@@ -1,0 +1,10 @@
+// error: 2:15
+use "./a.vz"::one;
+
+fn one() -> u8 {
+    return 1;
+}
+
+run main() -> u8 {
+    return one();
+}

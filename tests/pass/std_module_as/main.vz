@@ -1,0 +1,6 @@
+// expect: 11
+use stdio as io;
+
+run main() -> u8 {
+    return io::print(io::read());
+}

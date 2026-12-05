@@ -8,13 +8,13 @@ the full pipeline end to end.
 
 - `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, `v0.2.1.md` adds the
   temporary `@debug` builtin on top of that, `v0.3.md` adds casts and floats, `v0.4.md` adds `match`,
-  `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, and `v0.4.3.md` adds arrays, slices,
-  strings and `undef`.
+  `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, `v0.4.3.md` adds arrays, slices,
+  strings and `undef`, and `v0.4.4.md` adds modules and imports.
   They win over this file, over comments, and over your own ideas.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
   Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
   as the code.
-- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2 and v0.4.3 specify. Deferred features (see "Deferred and open items" in `v0.md`)
+- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2, v0.4.3 and v0.4.4 specify. Deferred features (see "Deferred and open items" in `v0.md`)
   get no code, stubs, or keywords. No speculative generality.
 - `README.md` describes the current language. Whenever a version lands, update its current version,
   feature list, specs table and example in the same change.
@@ -60,6 +60,7 @@ src/
   driver.rs     runs the phases, stops after a phase that reported errors
   diag.rs       Span, Diagnostic, error/warning rendering
   token.rs      token kinds
+  load.rs       module loader: follows `use`s, lexes and parses each file once
   lexer.rs      hand-written lexer
   ast.rs        AST types
   parser.rs     hand-written recursive descent + precedence climbing
@@ -70,6 +71,7 @@ src/
 tests/
   pass/         programs that must compile and exit with a given code
   fail/         programs that must be rejected at a given location
+  fixtures/std/  the stdlib that tests import, through `VIZ_STD`
   run.rs        test harness
 ```
 
@@ -124,11 +126,13 @@ C silently breaks several v0 rules. The generated code must work around each one
 
 ## Testing
 
-Every feature lands with tests. Each test is a `.vz` file with a header comment:
+Every feature lands with tests. Each test is a `.vz` file, or a directory of them whose root file is
+`main.vz`, with a header comment (in `main.vz` for a directory):
 
 ```
 // expect: 42            tests/pass: must compile, run, and exit with 42
 // error: 3:14           tests/fail: must be rejected with an error at line 3, col 14
+// error: geo.vz:3:14    the same, in another file of a directory test
 // warning: 5:9          optional, in either folder: a warning must appear here
 // note: 2:9             optional, in either folder: a note must appear here
 // trap                  tests/pass: must compile, then abort at runtime with a trap

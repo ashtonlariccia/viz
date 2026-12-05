@@ -1,0 +1,8 @@
+// expect: 12
+use "./helper.vz";
+
+pub const BASE: u8 = 10;
+
+run main() -> u8 {
+    return helper::base_plus(2);
+}

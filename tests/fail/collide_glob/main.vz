@@ -1,0 +1,7 @@
+// error: 3:19
+use "./line.vz";
+use "./shapes/*"::*;
+
+run main() -> u8 {
+    return line::one();
+}

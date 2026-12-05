@@ -1,0 +1,3 @@
+use "./a.vz";
+
+pub const B: u8 = a::A + 1;
