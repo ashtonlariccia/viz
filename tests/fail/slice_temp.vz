@@ -1,0 +1,26 @@
+// error: 17:12
+// error: 18:5
+// warning: 19:11
+// error: 19:22
+// An array returned by a call is a temporary: it can be read, but not sliced, written, or
+// pointed into.
+fn make() -> [i32, 3] {
+    var a: [i32, 3];
+    return a;
+}
+
+fn view(a: *[i32, 3]) -> [i32] {
+    return *a[..];
+}
+
+run main() -> u8 {
+    @debug(make()[..]);
+    make()[0] = 1;
+    const p: *i32 = &make()[1];
+    @debug(make()[2]);
+    var a: [i32, 3];
+    view(&a)[0] = 5;
+    const q: *i32 = &view(&a)[1];
+    @debug(*q);
+    return 0;
+}

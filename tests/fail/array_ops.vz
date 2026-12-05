@@ -1,0 +1,29 @@
+// error: 15:14
+// error: 16:14
+// error: 17:14
+// error: 18:12
+// error: 19:14
+// error: 20:14
+// error: 21:12
+// error: 24:12
+// error: 27:16
+// No operator, cast, or match applies to arrays and slices.
+run main() -> u8 {
+    const a: [i32, 2] = [1, 2];
+    const b: [i32, 2] = [1, 2];
+    const s: [const i32] = a[..];
+    @debug(a == b);
+    @debug(s != s);
+    @debug(a + b);
+    @debug(-s);
+    @debug(a as [i32, 2]);
+    @debug(s as! [const i32]);
+    match (a) {
+        else => @debug(true),
+    }
+    match (s) {
+        else => @debug(false),
+    }
+    @debug("a" == "a");
+    return 0;
+}

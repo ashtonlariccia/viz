@@ -1,0 +1,14 @@
+// expect: 0
+// stdout: 10
+// stdout: 39
+// stdout: 255
+// stdout: [9, 13, 0, 92, 34, 65, 34]
+// Escapes in char literals, which stay one byte.
+run main() -> u8 {
+    @debug('\n');
+    @debug('\'');
+    @debug('\xFF');
+    const rest: [u8, 7] = ['\t', '\r', '\0', '\\', '\"', '\x41', '"'];
+    @debug(rest);
+    return 0;
+}

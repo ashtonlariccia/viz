@@ -1,0 +1,19 @@
+// error: 9:18
+// error: 13:14
+// error: 14:14
+// error: 15:14
+// error: 16:14
+// error: 17:16
+// Indexes and range ends of the wrong type are errors, never a crash.
+const A: [i32, 2] = [1, 2];
+const B: i32 = A[true];
+
+run main() -> u8 {
+    var a: [i32, 2];
+    @debug(a[true]);
+    @debug(a[1.5]);
+    @debug(a["x"]);
+    @debug(a[false..]);
+    @debug(a[..2.5]);
+    return 0;
+}

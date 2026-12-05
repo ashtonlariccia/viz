@@ -1,0 +1,37 @@
+// expect: 0
+// stdout: hello
+// stdout: 5
+// stdout: 0
+// stdout: 6
+// stdout: héllo
+// stdout: [104, 195, 169]
+// stdout: [10, 9, 13, 0, 92, 34, 39, 65, 255]
+// stdout: 9
+// stdout: say "hi"
+// stdout: static
+// stdout: 3
+// String literals: their length, every escape, UTF-8, and returning one.
+fn greeting() -> [const u8] {
+    return "static";
+}
+
+run main() -> u8 {
+    const s: [const u8] = "hello";
+    @debug(s);
+    @debug(s.len());
+    @debug("".len());
+    const utf: [const u8] = "héllo";
+    @debug(utf.len());
+    @debug(utf);
+    const bytes: [u8, 3] = [utf[0], utf[1], utf[2]];
+    @debug(bytes);
+    const esc: [const u8] = "\n\t\r\0\\\"\'\x41\xFF";
+    const each: [u8, 9] = [esc[0], esc[1], esc[2], esc[3], esc[4], esc[5], esc[6], esc[7], esc[8]];
+    @debug(each);
+    @debug(esc.len());
+    @debug("say \"hi\"");
+    @debug(greeting());
+    const quote: [const u8] = "'\''";
+    @debug(quote.len());
+    return 0;
+}

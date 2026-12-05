@@ -1,0 +1,11 @@
+// trap: slice out of bounds: range 2..9, length 6
+// A slice range that isn't known at compile time is checked at runtime.
+fn end() -> usize {
+    return 9;
+}
+
+run main() -> u8 {
+    const a: [i32, 6] = [1, 2, 3, 4, 5, 6];
+    @debug(a[2..end()]);
+    return 0;
+}

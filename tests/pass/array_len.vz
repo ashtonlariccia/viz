@@ -1,0 +1,31 @@
+// expect: 7
+// stdout: 3
+// stdout: 3
+// stdout: 2
+// stdout: made
+// stdout: 4
+// stdout: 0
+// `.len()` on arrays, through pointers, and on slices.
+const SIZE: usize = 3;
+const LENGTH: usize = BUF.len();
+const BUF: [u8, SIZE] = [1, 2, 3];
+
+fn make() -> [i32, 4] {
+    @debug("made");
+    var a: [i32, 4];
+    return a;
+}
+
+run main() -> u8 {
+    var a: [i32, SIZE * 1];
+    @debug(a.len());
+    const p: *[i32, 3] = &a;
+    @debug(*p.len());
+    const s: [i32] = a[1..];
+    @debug(s.len());
+    // The call still runs.
+    @debug(make().len());
+    var empty: [i32];
+    @debug(empty.len());
+    return (LENGTH + a.len() + 1) as! u8;
+}

@@ -1,0 +1,15 @@
+// error: 10:9
+// warning: 10:9
+// error: 11:9
+// warning: 11:9
+// An array of a type with no default needs an initializer.
+enum Mode: u8 { Read, Write }
+
+run main() -> u8 {
+    var x: i32 = 1;
+    var ptrs: [*i32, 2];
+    var modes: [[Mode, 2], 3];
+    var ok: [*i32, 1] = [&x];
+    @debug(*(ok[0]));
+    return 0;
+}

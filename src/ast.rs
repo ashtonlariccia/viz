@@ -11,8 +11,12 @@ pub struct Program {
     pub type_names: Vec<String>,
     /// Every pointer type the program uses, each once, indexed by `Type::Ptr`.
     pub pointers: Vec<Pointer>,
-    /// Every struct index, each after the structs it contains by value. Set by sema.
-    pub struct_order: Vec<usize>,
+    /// Every slice type the program uses, each once, indexed by `Type::Slice`.
+    pub slices: Vec<Slice>,
+    /// The array types the source writes, indexed by `Type::ArrayExpr`.
+    pub array_exprs: Vec<ArrayExpr>,
+    /// Every array type the program uses, each once, indexed by `Type::Array`. Set by sema.
+    pub arrays: Vec<Array>,
 }
 
 pub struct Enum {
@@ -50,7 +54,7 @@ pub struct Field {
 
 /// The value an uninitialized `var` or omitted field of type `ty` starts with, or `None` if it
 /// must be initialized. Reads the fills sema sets.
-pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct]) -> Option<Value> {
+pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> Option<Value> {
     match ty {
         Type::Enum(i) => enums[i].fill.map(Value::Int),
         Type::Struct(i) => structs[i]
@@ -59,8 +63,11 @@ pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct]) -> Option<Value> {
             .map(|f| f.fill.clone())
             .collect::<Option<Vec<Value>>>()
             .map(Value::Struct),
+        Type::Array(k) => fill(arrays[k].elem, enums, structs, arrays)
+            .map(|v| Value::Fill(Box::new(v), arrays[k].len)),
+        Type::Slice(_) => Some(Value::Slice(ConstSlice::Empty)),
         Type::F32 | Type::F64 => Some(Value::Float(0.0)),
-        Type::Void | Type::Named(_) | Type::Ptr(_) => None,
+        Type::Void | Type::Named(_) | Type::Ptr(_) | Type::ArrayExpr(_) => None,
         _ => Some(Value::Int(0)),
     }
 }
@@ -182,10 +189,12 @@ impl Expr {
         }
     }
 
-    /// Whether `e` has the shape of a place: a name, a dereference, or a field of a place.
+    /// Whether `e` has the shape of a place: a name, a dereference, an element, or a field of a
+    /// place. An element of a slice is a place wherever the slice comes from, so whether an
+    /// element of a temporary array is one is left to sema, which knows the types.
     pub fn is_place(&self) -> bool {
         match &self.kind {
-            ExprKind::Name(_) | ExprKind::Deref { .. } => true,
+            ExprKind::Name(_) | ExprKind::Deref { .. } | ExprKind::Index { .. } => true,
             ExprKind::Field { base, .. } => base.is_place(),
             _ => false,
         }
@@ -199,15 +208,46 @@ pub enum Value {
     Int(i128),
     Float(f64),
     Struct(Vec<Value>),
+    Array(Vec<Value>),
+    /// An array of the given length whose elements are all the boxed value, kept whole so a
+    /// large array costs no memory.
+    Fill(Box<Value>, u64),
+    Slice(ConstSlice),
 }
 
 impl Value {
     pub fn int(&self) -> i128 {
         match self {
             Value::Int(v) => *v,
-            Value::Float(_) | Value::Struct(_) => unreachable!("not an integer value"),
+            _ => unreachable!("not an integer value"),
         }
     }
+
+    /// Element `k` of an array value.
+    pub fn elem(&self, k: u64) -> &Value {
+        match self {
+            Value::Array(elems) => &elems[k as usize],
+            Value::Fill(v, _) => v,
+            _ => unreachable!("not an array value"),
+        }
+    }
+}
+
+/// A constant slice.
+#[derive(Clone)]
+pub enum ConstSlice {
+    Empty,
+    /// A string literal's bytes, without the hidden `\0`.
+    Str(Vec<u8>),
+    /// Elements `lo..lo + len` of global const `name`, whose type is the array type `ty` and
+    /// whose value is `value`.
+    Global {
+        name: String,
+        ty: Type,
+        value: Box<Value>,
+        lo: u64,
+        len: u64,
+    },
 }
 
 pub enum ExprKind {
@@ -215,6 +255,8 @@ pub enum ExprKind {
     /// The literal's text, parsed by sema once the type is known.
     Float(String),
     Char(u8),
+    /// A string literal's bytes, escapes decoded.
+    Str(Vec<u8>),
     Bool(bool),
     Name(String),
     Call {
@@ -279,6 +321,26 @@ pub enum ExprKind {
     /// `&operand`.
     Addr {
         operand: Box<Expr>,
+    },
+    /// `[a, b, c]`.
+    ArrayLit(Vec<Expr>),
+    /// `[value, ..]`.
+    ArrayFill(Box<Expr>),
+    /// `base[index]`.
+    Index {
+        base: Box<Expr>,
+        index: Box<Expr>,
+    },
+    /// `base[lo..hi]` or `base[lo..=hi]`, either end optional, except that `..=` needs `hi`.
+    Slice {
+        base: Box<Expr>,
+        lo: Option<Box<Expr>>,
+        hi: Option<Box<Expr>>,
+        inclusive: bool,
+    },
+    /// `base.len()`.
+    Len {
+        base: Box<Expr>,
     },
 }
 
@@ -372,6 +434,13 @@ pub enum Type {
     Struct(usize),
     /// An index into `Program::pointers`.
     Ptr(usize),
+    /// An index into `Program::arrays`.
+    Array(usize),
+    /// An index into `Program::slices`.
+    Slice(usize),
+    /// An array type as written, an index into `Program::array_exprs`. Sema resolves it to
+    /// `Array`, and one that stays `ArrayExpr` was already reported.
+    ArrayExpr(usize),
 }
 
 /// `*to`, or `*const to`.
@@ -381,14 +450,38 @@ pub struct Pointer {
     pub is_const: bool,
 }
 
-/// The pointer type for `p`, added to `pointers` if it's new. Each pointer type is in `pointers`
-/// once, so two `Type::Ptr`s are the same type exactly when their indices are equal.
-pub fn pointer(pointers: &mut Vec<Pointer>, p: Pointer) -> Type {
-    match pointers.iter().position(|&q| q == p) {
-        Some(k) => Type::Ptr(k),
+/// `[elem, len]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Array {
+    pub elem: Type,
+    pub len: u64,
+}
+
+/// `[elem]`, or `[const elem]`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Slice {
+    pub elem: Type,
+    pub is_const: bool,
+}
+
+/// `[elem, len]` as written, before sema evaluates `len`.
+pub struct ArrayExpr {
+    pub elem: Type,
+    pub elem_span: Span,
+    pub len: Expr,
+    /// Set by sema the first time the type is resolved: the `Type::Array`, or `None` if the
+    /// type has an error.
+    pub resolved: Option<Option<Type>>,
+}
+
+/// The index of `t` in `table`, added if it's new. Each type is in its table once, so two
+/// types of the same kind are the same type exactly when their indices are equal.
+pub fn intern<T: PartialEq>(table: &mut Vec<T>, t: T) -> usize {
+    match table.iter().position(|u| *u == t) {
+        Some(k) => k,
         None => {
-            pointers.push(p);
-            Type::Ptr(pointers.len() - 1)
+            table.push(t);
+            table.len() - 1
         }
     }
 }
@@ -413,7 +506,10 @@ impl Type {
             | Type::Named(_)
             | Type::Enum(_)
             | Type::Struct(_)
-            | Type::Ptr(_) => return None,
+            | Type::Ptr(_)
+            | Type::Array(_)
+            | Type::Slice(_)
+            | Type::ArrayExpr(_) => return None,
         })
     }
 
@@ -446,7 +542,13 @@ impl fmt::Display for Type {
             Type::F64 => "f64",
             Type::Bool => "bool",
             Type::Void => "void",
-            Type::Named(_) | Type::Enum(_) | Type::Struct(_) | Type::Ptr(_) => {
+            Type::Named(_)
+            | Type::Enum(_)
+            | Type::Struct(_)
+            | Type::Ptr(_)
+            | Type::Array(_)
+            | Type::Slice(_)
+            | Type::ArrayExpr(_) => {
                 unreachable!("sema names user types itself")
             }
         })

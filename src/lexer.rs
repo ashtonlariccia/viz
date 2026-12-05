@@ -85,32 +85,44 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                 }
                 kind
             }
-            b'\'' => {
-                i += 1;
-                while i < bytes.len() && bytes[i] != b'\'' && bytes[i] != b'\n' {
-                    i += 1;
-                }
+            quote @ (b'\'' | b'"') => {
+                i = quoted(bytes, i + 1, quote);
                 if i == bytes.len() || bytes[i] == b'\n' {
+                    let what = if quote == b'"' { "string" } else { "char" };
                     let span = Span { start, end: i };
-                    errors.push(Diagnostic::error(span, "unterminated char literal"));
+                    errors.push(Diagnostic::error(
+                        span,
+                        format!("unterminated {what} literal"),
+                    ));
                     continue;
                 }
                 i += 1;
                 let span = Span { start, end: i };
                 let content = &src[start + 1..i - 1];
-                if !content.is_ascii() {
+                if quote == b'\'' && !content.is_ascii() {
                     errors.push(Diagnostic::error(
                         span,
                         "non-ASCII character in char literal",
                     ));
                     continue;
                 }
-                if content.len() != 1 {
-                    let message = "char literal must contain exactly one character";
-                    errors.push(Diagnostic::error(span, message));
-                    continue;
+                match unescape(content) {
+                    Err((at, end, message)) => {
+                        let span = Span {
+                            start: start + 1 + at,
+                            end: start + 1 + end,
+                        };
+                        errors.push(Diagnostic::error(span, message));
+                        continue;
+                    }
+                    Ok(b) if quote == b'\'' && b.len() != 1 => {
+                        let message = "char literal must contain exactly one character";
+                        errors.push(Diagnostic::error(span, message));
+                        continue;
+                    }
+                    Ok(_) if quote == b'\'' => TokenKind::Char,
+                    Ok(_) => TokenKind::Str,
                 }
-                TokenKind::Char
             }
             0x80.. => {
                 let c = src[i..].chars().next().unwrap();
@@ -156,6 +168,8 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                     (b')', _) => (TokenKind::RParen, 1),
                     (b'{', _) => (TokenKind::LBrace, 1),
                     (b'}', _) => (TokenKind::RBrace, 1),
+                    (b'[', _) => (TokenKind::LBracket, 1),
+                    (b']', _) => (TokenKind::RBracket, 1),
                     (b',', _) => (TokenKind::Comma, 1),
                     (b':', _) => (TokenKind::Colon, 1),
                     (b';', _) => (TokenKind::Semi, 1),
@@ -195,6 +209,62 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
         },
     });
     tokens
+}
+
+/// Returns the index of the `quote` that closes a literal whose content starts at `i`, or of the
+/// newline or end of input that cuts it short. An escaped quote doesn't close it.
+fn quoted(bytes: &[u8], mut i: usize, quote: u8) -> usize {
+    while i < bytes.len() && bytes[i] != quote && bytes[i] != b'\n' {
+        if bytes[i] == b'\\' && bytes.get(i + 1).is_some_and(|&b| b != b'\n') {
+            i += 1;
+        }
+        i += 1;
+    }
+    i
+}
+
+/// The bytes that a string or char literal's content stands for. A bad escape gives its start
+/// and end offsets in `content`, and a message.
+pub fn unescape(content: &str) -> Result<Vec<u8>, (usize, usize, String)> {
+    let mut bytes = Vec::new();
+    let mut chars = content.char_indices();
+    while let Some((at, c)) = chars.next() {
+        if c != '\\' {
+            let mut buf = [0; 4];
+            bytes.extend_from_slice(c.encode_utf8(&mut buf).as_bytes());
+            continue;
+        }
+        let Some((_, e)) = chars.next() else {
+            unreachable!("a backslash at the end would have escaped the closing quote")
+        };
+        let byte = match e {
+            'n' => b'\n',
+            't' => b'\t',
+            'r' => b'\r',
+            '0' => 0,
+            '\\' => b'\\',
+            '"' => b'"',
+            '\'' => b'\'',
+            'x' => {
+                let hex = content[at + 2..]
+                    .get(..2)
+                    .filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit()));
+                let Some(hex) = hex else {
+                    let message = "'\\x' must be followed by two hex digits".to_string();
+                    return Err((at, at + 2, message));
+                };
+                chars.next();
+                chars.next();
+                u8::from_str_radix(hex, 16).expect("two hex digits")
+            }
+            _ => {
+                let end = at + 1 + e.len_utf8();
+                return Err((at, end, format!("unknown escape '\\{e}'")));
+            }
+        };
+        bytes.push(byte);
+    }
+    Ok(bytes)
 }
 
 /// Returns the index just past the run of digits starting at `i`.

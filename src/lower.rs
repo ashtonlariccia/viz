@@ -1,7 +1,9 @@
 use std::collections::HashMap;
 
-use crate::ast::{self, Arm, BinOp, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value};
-use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Temp, Term};
+use crate::ast::{
+    self, Arm, BinOp, ConstSlice, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value,
+};
+use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Step, Temp, Term, Trap};
 
 pub fn lower(program: &ast::Program) -> Program {
     let run = program
@@ -34,26 +36,78 @@ pub fn lower(program: &ast::Program) -> Program {
                 .collect(),
         })
         .collect();
-    let mut globals = Vec::new();
+    let mut statics = Statics {
+        globals: Vec::new(),
+        strings: Vec::new(),
+    };
     Program {
         funcs: program
             .funcs
             .iter()
-            .map(|f| lower_func(program, f, &mut globals))
+            .map(|f| lower_func(program, f, &mut statics))
             .collect(),
         run: run.name.name.clone(),
         enums,
         structs,
-        struct_order: program.struct_order.clone(),
         pointers: program.pointers.clone(),
-        globals,
+        arrays: program.arrays.clone(),
+        slices: program.slices.clone(),
+        globals: statics.globals,
+        strings: statics.strings,
     }
 }
 
-fn lower_func(program: &ast::Program, f: &ast::Func, globals: &mut Vec<ir::Global>) -> Func {
+/// What the program keeps in static storage: global consts that need an address, and string
+/// literals.
+struct Statics {
+    globals: Vec<ir::Global>,
+    strings: Vec<Vec<u8>>,
+}
+
+impl Statics {
+    /// Adds what constant `value` points into: string literals and global consts.
+    fn add(&mut self, value: &Value) {
+        match value {
+            Value::Int(_) | Value::Float(_) | Value::Slice(ConstSlice::Empty) => {}
+            Value::Struct(values) | Value::Array(values) => {
+                for v in values {
+                    self.add(v);
+                }
+            }
+            Value::Fill(v, _) => self.add(v),
+            Value::Slice(ConstSlice::Str(bytes)) => {
+                if !self.strings.contains(bytes) {
+                    self.strings.push(bytes.clone());
+                }
+            }
+            Value::Slice(ConstSlice::Global {
+                name, ty, value, ..
+            }) => {
+                self.global(name, *ty, value);
+            }
+        }
+    }
+
+    /// The global const `name`, given storage the first time it needs it.
+    fn global(&mut self, name: &str, ty: Type, value: &Value) -> usize {
+        if let Some(i) = self.globals.iter().position(|g| g.name == name) {
+            return i;
+        }
+        self.add(value);
+        self.globals.push(ir::Global {
+            name: name.to_string(),
+            ty,
+            value: value.clone(),
+        });
+        self.globals.len() - 1
+    }
+}
+
+fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> Func {
     let mut b = Builder {
         program,
-        globals,
+        statics,
+        ret: f.ret,
         temps: Vec::new(),
         blocks: vec![(Vec::new(), None)],
         current: Some(0),
@@ -87,7 +141,9 @@ fn lower_func(program: &ast::Program, f: &ast::Func, globals: &mut Vec<ir::Globa
 
 struct Builder<'a> {
     program: &'a ast::Program,
-    globals: &'a mut Vec<ir::Global>,
+    statics: &'a mut Statics,
+    /// The return type of the function being lowered.
+    ret: Type,
     temps: Vec<Type>,
     blocks: Vec<(Vec<Inst>, Option<Term>)>,
     /// The block being filled, or `None` after a terminator, where code is unreachable.
@@ -153,10 +209,13 @@ impl<'a> Builder<'a> {
         match &stmt.kind {
             StmtKind::Local { name, ty, init, .. } => {
                 let src = match init {
-                    Some(e) => self.expr(e),
+                    Some(e) => {
+                        let t = self.expr(e);
+                        self.coerce(t, *ty)
+                    }
                     None => {
                         let p = self.program;
-                        let value = ast::fill(*ty, &p.enums, &p.structs)
+                        let value = ast::fill(*ty, &p.enums, &p.structs, &p.arrays)
                             .expect("sema requires an initializer when there is no fill");
                         self.constant(*ty, value)
                     }
@@ -180,12 +239,18 @@ impl<'a> Builder<'a> {
                         let src = self.expr(value);
                         self.binary(*op, ty, old, src)
                     }
-                    None => self.expr(value),
+                    None => {
+                        let t = self.expr(value);
+                        self.coerce(t, target.ty.expect("sema types every expression"))
+                    }
                 };
                 self.push(Inst::Store { dst, src });
             }
             StmtKind::Return(value) => {
-                let t = value.as_ref().map(|e| self.expr(e));
+                let t = value.as_ref().map(|e| {
+                    let t = self.expr(e);
+                    self.coerce(t, self.ret)
+                });
                 self.finish(Term::Ret(t));
             }
             StmtKind::Expr(e) => match &e.kind {
@@ -292,8 +357,24 @@ impl<'a> Builder<'a> {
     }
 
     fn constant(&mut self, ty: Type, value: Value) -> Temp {
+        self.statics.add(&value);
         let dst = self.temp(ty);
         self.push(Inst::Const { dst, value });
+        dst
+    }
+
+    fn usize(&mut self, v: u64) -> Temp {
+        self.constant(Type::Usize, Value::Int(v.into()))
+    }
+
+    /// `t` as a `want`, which it converts to implicitly: the same type, or `*T` or `[T]` gaining
+    /// `const`.
+    fn coerce(&mut self, t: Temp, want: Type) -> Temp {
+        if self.temps[t.0] == want {
+            return t;
+        }
+        let dst = self.temp(want);
+        self.push(Inst::Cast { dst, src: t });
         dst
     }
 
@@ -301,7 +382,20 @@ impl<'a> Builder<'a> {
         let ExprKind::Call { name, args } = &e.kind else {
             unreachable!("not a call")
         };
-        let args = args.iter().map(|a| self.expr(a)).collect();
+        let callee = self
+            .program
+            .funcs
+            .iter()
+            .find(|f| f.name.name == name.name)
+            .expect("sema checks every call");
+        let args = args
+            .iter()
+            .zip(&callee.params)
+            .map(|(a, p)| {
+                let t = self.expr(a);
+                self.coerce(t, p.ty)
+            })
+            .collect();
         let ty = e.ty.expect("sema types every call");
         let dst = (ty != Type::Void).then(|| self.temp(ty));
         self.push(Inst::Call {
@@ -348,26 +442,28 @@ impl<'a> Builder<'a> {
                     self.push(Inst::Store {
                         dst: Place {
                             root: Root::Temp(dst),
-                            fields: vec![k],
+                            path: vec![Step::Field(k)],
                         },
                         src,
                     });
                 }
                 // In the order written, which is the evaluation order.
                 for f in fields {
+                    let k = f.index.expect("sema sets every field index");
                     let src = self.expr(&f.value);
+                    let src = self.coerce(src, decl.fields[k].ty);
                     self.push(Inst::Store {
                         dst: Place {
                             root: Root::Temp(dst),
-                            fields: vec![f.index.expect("sema sets every field index")],
+                            path: vec![Step::Field(k)],
                         },
                         src,
                     });
                 }
                 dst
             }
-            // `a.b.c` and `*p.x` load once, through the whole path.
-            ExprKind::Field { .. } | ExprKind::Deref { .. } => {
+            // `a.b.c`, `*p.x` and `a[i].x` load once, through the whole path.
+            ExprKind::Field { .. } | ExprKind::Deref { .. } | ExprKind::Index { .. } => {
                 let src = self.place(e);
                 let dst = self.temp(ty);
                 self.push(Inst::Load { dst, src });
@@ -379,7 +475,11 @@ impl<'a> Builder<'a> {
                 self.push(Inst::Addr { dst, src });
                 dst
             }
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Char(_) | ExprKind::Bool(_) => {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_) => {
                 unreachable!("literals are constant")
             }
             // A copy, so a write through a pointer later in the expression doesn't change what
@@ -442,6 +542,7 @@ impl<'a> Builder<'a> {
                 for (block, e) in [(then_block, then), (els_block, els)] {
                     self.switch_to(block);
                     let src = self.expr(e);
+                    let src = self.coerce(src, ty);
                     self.push(Inst::Copy { dst: result, src });
                     self.finish(Term::Jmp(end));
                 }
@@ -455,11 +556,94 @@ impl<'a> Builder<'a> {
                 for (arm, block) in arms.iter().zip(blocks) {
                     self.switch_to(block);
                     let src = self.expr(&arm.body);
+                    let src = self.coerce(src, ty);
                     self.push(Inst::Copy { dst: result, src });
                     self.finish(Term::Jmp(end));
                 }
                 self.switch_to(end);
                 result
+            }
+            ExprKind::ArrayLit(elems) => {
+                let Type::Array(k) = ty else {
+                    unreachable!("sema types an array literal as an array")
+                };
+                let elem = self.program.arrays[k].elem;
+                let dst = self.temp(ty);
+                for (i, e) in elems.iter().enumerate() {
+                    let src = self.expr(e);
+                    let src = self.coerce(src, elem);
+                    let index = self.usize(i as u64);
+                    self.push(Inst::Store {
+                        dst: Place {
+                            root: Root::Temp(dst),
+                            path: vec![Step::Index(index)],
+                        },
+                        src,
+                    });
+                }
+                dst
+            }
+            ExprKind::ArrayFill(value) => {
+                let Type::Array(k) = ty else {
+                    unreachable!("sema types an array literal as an array")
+                };
+                let src = self.expr(value);
+                let src = self.coerce(src, self.program.arrays[k].elem);
+                let dst = self.temp(ty);
+                self.push(Inst::Fill { dst, src });
+                dst
+            }
+            ExprKind::Slice {
+                base,
+                lo,
+                hi,
+                inclusive,
+            } => {
+                // Left to right: the base, then `lo`, then `hi`.
+                let (src, len) = self.sliced(base);
+                let lo = match lo {
+                    Some(lo) => self.expr(lo),
+                    None => self.usize(0),
+                };
+                let hi = match hi {
+                    Some(hi) => self.expr(hi),
+                    None => len,
+                };
+                let trap = Trap::Slice {
+                    lo,
+                    hi,
+                    len,
+                    inclusive: *inclusive,
+                };
+                let ok = self.compare(ir::BinOp::Le, lo, hi);
+                self.trap_unless(ok, trap);
+                let fits = if *inclusive {
+                    ir::BinOp::Lt
+                } else {
+                    ir::BinOp::Le
+                };
+                let ok = self.compare(fits, hi, len);
+                self.trap_unless(ok, trap);
+                let hi = if *inclusive {
+                    // `hi` is below the length, so this can't overflow.
+                    let one = self.usize(1);
+                    self.binary(BinOp::Add, Type::Usize, hi, one)
+                } else {
+                    hi
+                };
+                let dst = self.temp(ty);
+                self.push(Inst::Slice { dst, src, lo, hi });
+                dst
+            }
+            ExprKind::Len { base } => {
+                let src = self.expr(base);
+                if let Type::Array(k) = self.temps[src.0] {
+                    // A base with a call, run only for what the call does.
+                    return self.usize(self.program.arrays[k].len);
+                }
+                let dst = self.temp(ty);
+                self.push(Inst::Len { dst, src });
+                dst
             }
             ExprKind::Cast { operand, .. } => {
                 let src = self.expr(operand);
@@ -485,35 +669,79 @@ impl<'a> Builder<'a> {
         let root = match &e.kind {
             ExprKind::Name(name) => match self.locals.get(name.as_str()) {
                 Some(&t) => Root::Temp(t),
-                None => Root::Global(self.global(name, e)),
+                None => {
+                    let ty = e.ty.expect("sema types every expression");
+                    let value = e.value.as_ref().expect("sema folds every global const");
+                    Root::Global(self.statics.global(name, ty, value))
+                }
             },
             ExprKind::Field { base, index, .. } => {
                 let mut place = self.place(base);
-                place
-                    .fields
-                    .push(index.expect("sema sets every field index"));
+                let k = index.expect("sema sets every field index");
+                place.path.push(Step::Field(k));
                 return place;
+            }
+            ExprKind::Index { base, index } => {
+                let (mut place, len) = self.sliced(base);
+                let i = self.expr(index);
+                let ok = self.compare(ir::BinOp::Lt, i, len);
+                self.trap_unless(ok, Trap::Index { index: i, len });
+                return match place.root {
+                    Root::Temp(slice) if base.ty.is_some_and(|t| matches!(t, Type::Slice(_))) => {
+                        Place {
+                            root: Root::Elem { slice, index: i },
+                            path: Vec::new(),
+                        }
+                    }
+                    _ => {
+                        place.path.push(Step::Index(i));
+                        place
+                    }
+                };
             }
             ExprKind::Deref { operand } => Root::Deref(self.expr(operand)),
             _ => Root::Temp(self.expr(e)),
         };
         Place {
             root,
-            fields: Vec::new(),
+            path: Vec::new(),
         }
     }
 
-    /// The global const `name`, given storage the first time its address is taken.
-    fn global(&mut self, name: &str, e: &Expr) -> usize {
-        if let Some(i) = self.globals.iter().position(|g| g.name == name) {
-            return i;
+    /// Evaluates what indexing or slicing `base` needs: the place of an array, or a slice's
+    /// value in a temporary as a place. Returns it with the length.
+    fn sliced(&mut self, base: &Expr) -> (Place, Temp) {
+        match base.ty.expect("sema types every expression") {
+            Type::Array(k) => {
+                let place = self.place(base);
+                (place, self.usize(self.program.arrays[k].len))
+            }
+            // A slice.
+            _ => {
+                let src = self.expr(base);
+                let len = self.temp(Type::Usize);
+                self.push(Inst::Len { dst: len, src });
+                let place = Place {
+                    root: Root::Temp(src),
+                    path: Vec::new(),
+                };
+                (place, len)
+            }
         }
-        self.globals.push(ir::Global {
-            name: name.to_string(),
-            ty: e.ty.expect("sema types every expression"),
-            value: e.value.clone().expect("sema folds every global const"),
+    }
+
+    /// Ends the current block with a branch to a trap unless `ok`, and continues after it.
+    fn trap_unless(&mut self, ok: Temp, trap: Trap) {
+        let checked = self.new_block();
+        let trap_block = self.new_block();
+        self.finish(Term::Br {
+            cond: ok,
+            then: checked,
+            els: trap_block,
         });
-        self.globals.len() - 1
+        self.switch_to(trap_block);
+        self.finish(Term::Trap(trap));
+        self.switch_to(checked);
     }
 
     /// Evaluates the scrutinee once, then tests the patterns in source order. Ends the current
@@ -589,7 +817,7 @@ impl<'a> Builder<'a> {
                 els: ok,
             });
             self.switch_to(trap);
-            self.finish(Term::Trap);
+            self.finish(Term::Trap(Trap::DivZero));
             self.switch_to(ok);
         }
         let dst = self.temp(ty);

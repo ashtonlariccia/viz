@@ -3,8 +3,8 @@
 // error: 17:20
 // warning: 19:12
 // error: 19:15
-// error: 25:42
-// error: 30:13
+// error: 25:27
+// error: 31:13
 // Pointer declarations that aren't allowed, and pointers in constant expressions.
 struct Node {
     value: i32,
@@ -22,6 +22,7 @@ fn unknown(p: *Missing) -> void {
 fn branches(c: bool) -> *const i32 {
     var x: i32 = 1;
     const k: i32 = 2;
+    @debug(if (c) &x else &k);
     const p: *const i32 = if (c) &x else &k;
     return p;
 }

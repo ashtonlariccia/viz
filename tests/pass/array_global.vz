@@ -1,0 +1,43 @@
+// expect: 42
+// stdout: [2, 4, 8]
+// stdout: 8
+// stdout: [4, 8]
+// stdout: vizzy
+// stdout: 5
+// stdout: 1
+// stdout: User { name: anon, level: 1 }
+// stdout: User { name: root, level: 9 }
+// stdout: true
+// stdout: [2, 4]
+// stdout: [0, 0, 0]
+// Global const arrays and slices, and array lengths from constants.
+const POWERS: [u32, 3] = [2, 4, 8];
+const LAST: u32 = POWERS[POWERS.len() - 1];
+const TAIL: [const u32] = POWERS[1..];
+const NAME: [const u8] = "vizzy";
+const ZEROS: [u8, POWERS.len()] = [0, ..];
+
+struct User {
+    name: [const u8] = "anon",
+    level: u8 = 1,
+}
+
+fn first(xs: *const [u32, 3]) -> u32 {
+    return *xs[0];
+}
+
+run main() -> u8 {
+    @debug(POWERS);
+    @debug(LAST);
+    @debug(TAIL);
+    @debug(NAME);
+    @debug(NAME.len());
+    @debug(ZEROS[2] + 1);
+    @debug(User {});
+    @debug(User { name: "root", level: 9 });
+    const p: *const u32 = &POWERS[1];
+    @debug(p == &TAIL[0]);
+    @debug(POWERS[..2]);
+    @debug(ZEROS);
+    return (first(&POWERS) as! u8) * 21;
+}

@@ -1,8 +1,10 @@
 use crate::ast::{
-    Arm, BinOp, Enum, Expr, ExprKind, Field, FieldInit, Func, Global, Ident, Param, Pattern,
-    PatternKind, Pointer, Program, Stmt, StmtKind, Struct, Type, UnaryOp, Variant, pointer,
+    Arm, ArrayExpr, BinOp, Enum, Expr, ExprKind, Field, FieldInit, Func, Global, Ident, Param,
+    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Type, UnaryOp, Variant,
+    intern,
 };
 use crate::diag::{Diagnostic, Span};
+use crate::lexer::unescape;
 use crate::token::{Token, TokenKind};
 
 pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Program {
@@ -13,6 +15,8 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         diags,
         type_names: Vec::new(),
         pointers: Vec::new(),
+        slices: Vec::new(),
+        array_exprs: Vec::new(),
     };
     let mut program = Program {
         funcs: Vec::new(),
@@ -21,7 +25,9 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         structs: Vec::new(),
         type_names: Vec::new(),
         pointers: Vec::new(),
-        struct_order: Vec::new(),
+        slices: Vec::new(),
+        array_exprs: Vec::new(),
+        arrays: Vec::new(),
     };
     while p.peek() != TokenKind::Eof {
         let item = match p.peek() {
@@ -38,6 +44,8 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
     }
     program.type_names = p.type_names;
     program.pointers = p.pointers;
+    program.slices = p.slices;
+    program.array_exprs = p.array_exprs;
     program
 }
 
@@ -48,6 +56,8 @@ struct Parser<'a> {
     diags: &'a mut Vec<Diagnostic>,
     type_names: Vec<String>,
     pointers: Vec<Pointer>,
+    slices: Vec<Slice>,
+    array_exprs: Vec<ArrayExpr>,
 }
 
 /// Whether a token starts a top-level item, where error recovery stops.
@@ -255,7 +265,11 @@ impl Parser<'_> {
                 start: t.span.start,
                 end: to_span.end,
             };
-            return Ok((pointer(&mut self.pointers, Pointer { to, is_const }), span));
+            let k = intern(&mut self.pointers, Pointer { to, is_const });
+            return Ok((Type::Ptr(k), span));
+        }
+        if t.kind == TokenKind::LBracket {
+            return self.bracket_type();
         }
         let ty = match t.kind {
             TokenKind::I8 => Type::I8,
@@ -276,6 +290,43 @@ impl Parser<'_> {
         };
         self.next();
         Ok((ty, t.span))
+    }
+
+    /// `[T, N]`, `[T]` or `[const T]`: a type then `,` is an array, a type then `]` a slice.
+    fn bracket_type(&mut self) -> Result<(Type, Span), Diagnostic> {
+        let start = self.next().span.start;
+        let const_span = (self.peek() == TokenKind::Const).then(|| self.next().span);
+        let (elem, elem_span) = self.ty()?;
+        if elem == Type::Void {
+            let error = Diagnostic::error(elem_span, "element type cannot be void");
+            self.diags.push(error);
+        }
+        if self.peek() != TokenKind::Comma {
+            let end = self.expect(TokenKind::RBracket, "',' or ']'")?.span.end;
+            let k = intern(
+                &mut self.slices,
+                Slice {
+                    elem,
+                    is_const: const_span.is_some(),
+                },
+            );
+            return Ok((Type::Slice(k), Span { start, end }));
+        }
+        self.next();
+        let len = self.expr()?;
+        let end = self.expect(TokenKind::RBracket, "']'")?.span.end;
+        if let Some(span) = const_span {
+            let message = "array elements cannot be const; the binding decides";
+            self.diags.push(Diagnostic::error(span, message));
+        }
+        let span = Span { start, end };
+        self.array_exprs.push(ArrayExpr {
+            elem,
+            elem_span,
+            len,
+            resolved: None,
+        });
+        Ok((Type::ArrayExpr(self.array_exprs.len() - 1), span))
     }
 
     /// The `Type::Named` for the type name at `span`.
@@ -785,29 +836,113 @@ impl Parser<'_> {
         Ok(Expr::new(kind, span))
     }
 
-    /// A primary expression or a dereference, then any `.field`s, which bind tighter than unary
-    /// operators.
+    /// A primary expression or a dereference, then any `.field`s, `.len()`s, and `[...]`s, which
+    /// bind tighter than unary operators.
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut e = if self.peek() == TokenKind::Star {
             self.deref()?
         } else {
             self.primary()?
         };
-        while self.peek() == TokenKind::Dot {
-            self.next();
-            let name = self.ident("field name")?;
-            let span = Span {
-                start: e.span.start,
-                end: name.span.end,
+        loop {
+            let start = e.span.start;
+            e = match self.peek() {
+                TokenKind::Dot => {
+                    self.next();
+                    let name = self.ident("field name")?;
+                    if name.name == "len" && self.peek() == TokenKind::LParen {
+                        self.next();
+                        let end = self.expect(TokenKind::RParen, "')'")?.span.end;
+                        let kind = ExprKind::Len { base: Box::new(e) };
+                        Expr::new(kind, Span { start, end })
+                    } else {
+                        let span = Span {
+                            start,
+                            end: name.span.end,
+                        };
+                        let kind = ExprKind::Field {
+                            base: Box::new(e),
+                            name,
+                            index: None,
+                        };
+                        Expr::new(kind, span)
+                    }
+                }
+                TokenKind::LBracket => self.index(e)?,
+                _ => return Ok(e),
             };
-            let kind = ExprKind::Field {
-                base: Box::new(e),
-                name,
-                index: None,
-            };
-            e = Expr::new(kind, span);
         }
-        Ok(e)
+    }
+
+    /// `[index]` or `[lo..hi]` and the other range forms, after `base`.
+    fn index(&mut self, base: Expr) -> Result<Expr, Diagnostic> {
+        self.next();
+        let start = base.span.start;
+        let lo = if matches!(self.peek(), TokenKind::DotDot | TokenKind::DotDotEq) {
+            None
+        } else {
+            let lo = self.expr()?;
+            if self.peek() == TokenKind::RBracket {
+                let end = self.next().span.end;
+                let kind = ExprKind::Index {
+                    base: Box::new(base),
+                    index: Box::new(lo),
+                };
+                return Ok(Expr::new(kind, Span { start, end }));
+            }
+            Some(Box::new(lo))
+        };
+        let inclusive = match self.peek() {
+            TokenKind::DotDot => false,
+            TokenKind::DotDotEq => true,
+            _ => return Err(self.error_here("expected ']' or '..'")),
+        };
+        self.next();
+        let hi = if self.peek() == TokenKind::RBracket {
+            if inclusive {
+                return Err(self.error_here("expected the end of the range after '..='"));
+            }
+            None
+        } else {
+            Some(Box::new(self.expr()?))
+        };
+        let end = self.expect(TokenKind::RBracket, "']'")?.span.end;
+        let kind = ExprKind::Slice {
+            base: Box::new(base),
+            lo,
+            hi,
+            inclusive,
+        };
+        Ok(Expr::new(kind, Span { start, end }))
+    }
+
+    /// `[a, b, c]` or `[value, ..]`.
+    fn array_lit(&mut self) -> Result<Expr, Diagnostic> {
+        let start = self.next().span.start;
+        if self.peek() == TokenKind::RBracket {
+            return Err(self.error_here("array literal cannot be empty"));
+        }
+        let first = self.expr()?;
+        let mut elems = vec![first];
+        while self.peek() == TokenKind::Comma {
+            self.next();
+            match self.peek() {
+                TokenKind::RBracket => break,
+                TokenKind::DotDot if elems.len() == 1 => {
+                    self.next();
+                    let end = self.expect(TokenKind::RBracket, "']'")?.span.end;
+                    let kind = ExprKind::ArrayFill(Box::new(elems.remove(0)));
+                    return Ok(Expr::new(kind, Span { start, end }));
+                }
+                TokenKind::DotDot => {
+                    let message = "'..' fills from a single value: write '[v, ..]'";
+                    return Err(self.error_here(message));
+                }
+                _ => elems.push(self.expr()?),
+            }
+        }
+        let end = self.expect(TokenKind::RBracket, "',' or ']'")?.span.end;
+        Ok(Expr::new(ExprKind::ArrayLit(elems), Span { start, end }))
     }
 
     /// `*` and the nearest operand: another dereference or a primary expression, but not the
@@ -873,8 +1008,13 @@ impl Parser<'_> {
             }
             TokenKind::Char => {
                 self.next();
-                ExprKind::Char(self.src.as_bytes()[t.span.start + 1])
+                ExprKind::Char(self.literal(t)[0])
             }
+            TokenKind::Str => {
+                self.next();
+                ExprKind::Str(self.literal(t))
+            }
+            TokenKind::LBracket => return self.array_lit(),
             TokenKind::True | TokenKind::False => {
                 self.next();
                 ExprKind::Bool(t.kind == TokenKind::True)
@@ -953,6 +1093,11 @@ impl Parser<'_> {
             _ => return Err(Diagnostic::error(t.span, "expected expression")),
         };
         Ok(Expr::new(kind, t.span))
+    }
+
+    /// The bytes of the char or string literal `t`.
+    fn literal(&self, t: Token) -> Vec<u8> {
+        unescape(&self.src[t.span.start + 1..t.span.end - 1]).expect("the lexer checked escapes")
     }
 
     /// `( args )` after a function or builtin name.
@@ -1060,6 +1205,23 @@ mod tests {
                 format!("({op} {} {})", show(lhs), show(rhs))
             }
             ExprKind::Cast { operand, .. } => format!("(as {})", show(operand)),
+            ExprKind::Index { base, index } => format!("(index {} {})", show(base), show(index)),
+            ExprKind::Slice {
+                base,
+                lo,
+                hi,
+                inclusive,
+            } => {
+                let end = |e: &Option<Box<Expr>>| e.as_deref().map_or("_".to_string(), show);
+                let op = if *inclusive { "..=" } else { ".." };
+                format!("(slice {} {}{op}{})", show(base), end(lo), end(hi))
+            }
+            ExprKind::Len { base } => format!("(len {})", show(base)),
+            ExprKind::ArrayLit(elems) => {
+                let elems: Vec<String> = elems.iter().map(show).collect();
+                format!("[{}]", elems.join(" "))
+            }
+            ExprKind::ArrayFill(value) => format!("[{} ..]", show(value)),
             _ => unreachable!("not used in these tests"),
         }
     }
@@ -1113,6 +1275,10 @@ mod tests {
         assert_eq!(target("**pp = 1;"), "(deref (deref pp))");
         assert_eq!(target("*(s.ptr) = 1;"), "(deref (. s ptr))");
         assert_eq!(target("*p *= *q;"), "(deref p)");
+        assert_eq!(target("a[i] = 1;"), "(index a i)");
+        assert_eq!(target("*p[i] += 1;"), "(index (deref p) i)");
+        assert_eq!(target("s.items[0].x = 1;"), "(. (index (. s items) 0) x)");
+        assert_eq!(target("f()[0] = 1;"), "(index f() 0)");
     }
 
     #[test]
@@ -1136,5 +1302,43 @@ mod tests {
             })
             .collect();
         assert_eq!(types, ["**i32", "*const *i32", "**const i32"]);
+    }
+
+    #[test]
+    fn index_binds_like_fields() {
+        assert_eq!(expr("a[i]"), "(index a i)");
+        assert_eq!(expr("*p[i]"), "(index (deref p) i)");
+        assert_eq!(expr("*p.items[i]"), "(index (. (deref p) items) i)");
+        assert_eq!(expr("grid[r][c]"), "(index (index grid r) c)");
+        assert_eq!(expr("s.items[2].x"), "(. (index (. s items) 2) x)");
+        assert_eq!(expr("&a[i]"), "(addr (index a i))");
+        assert_eq!(expr("-a[i] * b[j]"), "(* (- (index a i)) (index b j))");
+        assert_eq!(expr("f()[0]"), "(index f() 0)");
+        assert_eq!(expr("*(p[i])"), "(deref (index p i))");
+        assert_eq!(expr("a[i + 1]"), "(index a (+ i 1))");
+    }
+
+    #[test]
+    fn ranges_and_len() {
+        assert_eq!(expr("a[..]"), "(slice a _.._)");
+        assert_eq!(expr("a[1..3]"), "(slice a 1..3)");
+        assert_eq!(expr("a[1..=3]"), "(slice a 1..=3)");
+        assert_eq!(expr("a[1..]"), "(slice a 1.._)");
+        assert_eq!(expr("a[..3]"), "(slice a _..3)");
+        assert_eq!(expr("a[..=3]"), "(slice a _..=3)");
+        assert_eq!(expr("*p[1..][0]"), "(index (slice (deref p) 1.._) 0)");
+        assert_eq!(expr("a.len()"), "(len a)");
+        assert_eq!(expr("*p.len()"), "(len (deref p))");
+        assert_eq!(expr("a[1..].len() - 1"), "(- (len (slice a 1.._)) 1)");
+        assert_eq!(expr("s.len"), "(. s len)");
+    }
+
+    #[test]
+    fn array_literals() {
+        assert_eq!(expr("[1, 2, 3]"), "[1 2 3]");
+        assert_eq!(expr("[1, 2,]"), "[1 2]");
+        assert_eq!(expr("[0, ..]"), "[0 ..]");
+        assert_eq!(expr("[[1, 2], [3, 4]]"), "[[1 2] [3 4]]");
+        assert_eq!(expr("[x, ..][0]"), "(index [x ..] 0)");
     }
 }

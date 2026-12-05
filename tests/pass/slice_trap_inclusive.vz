@@ -1,0 +1,8 @@
+// trap: slice out of bounds: range 0..=6, length 6
+// `..=` needs its end below the length.
+run main() -> u8 {
+    const a: [i32, 6] = [1, 2, 3, 4, 5, 6];
+    var hi: usize = 6;
+    @debug(a[..=hi]);
+    return 0;
+}

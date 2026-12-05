@@ -1,0 +1,24 @@
+// expect: 0
+// stdout: 108
+// stdout: 23
+// stdout: 6
+// warning: 18:9
+// The example at the top of v0.4.3.md.
+fn sum(xs: [const i32]) -> i32 {
+    var total: i32;
+    var i: usize;
+    while (i < xs.len()) : (i += 1) {
+        total += xs[i];
+    }
+    return total;
+}
+
+run main() -> u8 {
+    var nums: [i32, 6] = [4, 8, 15, 16, 23, 42];
+    var zeros: [i32, 100] = [0, ..];
+    const msg: [const u8] = "hello\n";
+    @debug(sum(nums[..]));      // 108
+    @debug(sum(nums[1..3]));    // 23
+    @debug(msg.len());          // 6
+    return 0;
+}

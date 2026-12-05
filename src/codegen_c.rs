@@ -1,22 +1,32 @@
 use std::fmt::Write;
 
-use crate::ast::{Type, UnaryOp, Value};
-use crate::ir::{BinOp, Enum, Func, Inst, Place, Program, Root, Struct, Term};
+use crate::ast::{ConstSlice, Type, UnaryOp, Value};
+use crate::ir::{BinOp, Enum, Func, Inst, Place, Program, Root, Step, Term, Trap};
 
 const PRELUDE: &str = "\
 #include <inttypes.h>
 #include <math.h>
+#include <stdarg.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-_Noreturn static void vzrt_trap(const char *msg) {
+_Noreturn static void vzrt_trap(const char *fmt, ...) {
+    va_list args;
     fflush(stdout);
-    fprintf(stderr, \"vz: trap: %s\\n\", msg);
+    fputs(\"vz: trap: \", stderr);
+    va_start(args, fmt);
+    vfprintf(stderr, fmt, args);
+    va_end(args);
+    fputc('\\n', stderr);
     abort();
 }
+
+/* What an empty slice points at. C makes NULL + 0 undefined, and slicing an empty slice does
+   exactly that. */
+static max_align_t vzrt_empty;
 
 /* Prints the shortest decimal that reads back as the same value. %g switches to an exponent
    once the exponent reaches the precision, so a whole number below 1e16 is written out instead:
@@ -87,11 +97,37 @@ pub fn emit(program: &Program) -> String {
     for s in &program.structs {
         writeln!(out, "typedef struct vz_{0} vz_{0};", s.name).unwrap();
     }
-    for &i in &program.struct_order {
-        struct_def(&mut out, program, &program.structs[i]);
+    let mut defs = Defs {
+        p: program,
+        out: String::new(),
+        declared: Vec::new(),
+        defined: Vec::new(),
+    };
+    for i in 0..program.structs.len() {
+        defs.define(Type::Struct(i));
     }
-    for &i in &program.struct_order {
-        struct_debug(&mut out, program, &program.structs[i]);
+    for g in &program.globals {
+        defs.define(g.ty);
+    }
+    for f in &program.funcs {
+        for &ty in f.temps.iter().chain([&f.ret]) {
+            defs.define(ty);
+        }
+    }
+    out.push_str(&defs.out);
+    // Each type's debug printer may call any other's.
+    for &ty in &defs.defined {
+        if let Some(name) = debug_name(program, ty) {
+            writeln!(out, "static void {name}({} v);", ctype_of(program, ty)).unwrap();
+        }
+    }
+    for &ty in &defs.defined {
+        debug_def(&mut out, program, ty);
+    }
+    for (i, bytes) in program.strings.iter().enumerate() {
+        // Numeric escapes, so no byte can be misread. The literal adds the hidden `\0`.
+        let escaped: String = bytes.iter().map(|b| format!("\\{b:03o}")).collect();
+        writeln!(out, "static const uint8_t vzstr_{i}[] = \"{escaped}\";").unwrap();
     }
     for g in &program.globals {
         writeln!(
@@ -181,7 +217,23 @@ fn func(out: &mut String, p: &Program, f: &Func) {
             Term::Br { cond, then, els } => {
                 format!("if (t{}) goto b{}; else goto b{};", cond.0, then.0, els.0)
             }
-            Term::Trap => "vzrt_trap(\"division by zero\");".to_string(),
+            Term::Trap(Trap::DivZero) => "vzrt_trap(\"division by zero\");".to_string(),
+            Term::Trap(Trap::Index { index, len }) => format!(
+                "vzrt_trap(\"index out of bounds: index %zu, length %zu\", t{}, t{});",
+                index.0, len.0
+            ),
+            Term::Trap(Trap::Slice {
+                lo,
+                hi,
+                len,
+                inclusive,
+            }) => {
+                let op = if *inclusive { "..=" } else { ".." };
+                format!(
+                    "vzrt_trap(\"slice out of bounds: range %zu{op}%zu, length %zu\", t{}, t{}, t{});",
+                    lo.0, hi.0, len.0
+                )
+            }
         };
         writeln!(out, "    {term}").unwrap();
     }
@@ -197,9 +249,23 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
         }
         Inst::Copy { dst, src } => format!("t{} = t{};", dst.0, src.0),
         Inst::Zero { dst } => format!("memset(&t{0}, 0, sizeof t{0});", dst.0),
-        Inst::Load { dst, src } => format!("t{} = {};", dst.0, place(p, f, src)),
-        Inst::Store { dst, src } => format!("{} = t{};", place(p, f, dst), src.0),
-        Inst::Addr { dst, src } => format!("t{} = &{};", dst.0, place(p, f, src)),
+        Inst::Load { dst, src } => format!("t{} = {};", dst.0, place(p, f, src).0),
+        Inst::Store { dst, src } => format!("{} = t{};", place(p, f, dst).0, src.0),
+        Inst::Addr { dst, src } => format!("t{} = &{};", dst.0, place(p, f, src).0),
+        Inst::Fill { dst, src } => {
+            let Type::Array(k) = f.temps[dst.0] else {
+                unreachable!("only arrays are filled")
+            };
+            let (d, s, n) = (dst.0, src.0, p.arrays[k].len);
+            format!("for (size_t i = 0; i < {n}; i++) t{d}.e[i] = t{s};")
+        }
+        Inst::Slice { dst, src, lo, hi } => {
+            let (src, ty) = place(p, f, src);
+            let member = if let Type::Array(_) = ty { "e" } else { "ptr" };
+            let (d, l, h) = (dst.0, lo.0, hi.0);
+            format!("t{d}.ptr = {src}.{member} + t{l}; t{d}.len = t{h} - t{l};")
+        }
+        Inst::Len { dst, src } => format!("t{} = t{}.len;", dst.0, src.0),
         // Signed overflow is UB in C, and narrow types promote to int, so `+ - *` and
         // negation are done in uint64_t and converted back to the Viz type.
         Inst::Unary {
@@ -243,7 +309,12 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
         Inst::Cast { dst, src } => {
             let (d, s) = (dst.0, src.0);
             let (from, to) = (f.temps[s], f.temps[d]);
-            if to.is_float() {
+            if let Type::Ptr(_) = to {
+                format!("t{d} = t{s};")
+            } else if let Type::Slice(_) = to {
+                // Two slice types are two C structs, even when one only adds `const`.
+                format!("t{d}.ptr = t{s}.ptr; t{d}.len = t{s}.len;")
+            } else if to.is_float() {
                 format!("t{d} = ({})t{s};", ctype(to))
             } else if from.is_float() {
                 format!("t{d} = vzrt_{from}_to_{to}(t{s});")
@@ -276,7 +347,10 @@ fn print(p: &Program, ty: Type, value: &str) -> String {
         Type::F32 => format!("vzrt_debug_float({value}, 1);"),
         Type::F64 => format!("vzrt_debug_float({value}, 0);"),
         Type::Enum(i) => format!("fputs(vzrt_name_{}({value}), stdout);", p.enums[i].name),
-        Type::Struct(i) => format!("vzrt_debug_{}({value});", p.structs[i].name),
+        Type::Struct(_) | Type::Array(_) | Type::Slice(_) => {
+            let name = debug_name(p, ty).expect("an aggregate");
+            format!("{name}({value});")
+        }
         // Not `%p`, whose format varies by libc.
         Type::Ptr(_) => format!("printf(\"0x%\" PRIxPTR, (uintptr_t){value});"),
         ty if ty.is_signed() => format!("printf(\"%\" PRId64, (int64_t){value});"),
@@ -284,8 +358,8 @@ fn print(p: &Program, ty: Type, value: &str) -> String {
     }
 }
 
-/// The C lvalue for a place: its root, then each field's member.
-fn place(p: &Program, f: &Func, place: &Place) -> String {
+/// The C lvalue for a place, and its type: its root, then each field's member or array element.
+fn place(p: &Program, f: &Func, place: &Place) -> (String, Type) {
     let (mut c, mut ty) = match place.root {
         Root::Temp(t) => (format!("t{}", t.0), f.temps[t.0]),
         Root::Deref(t) => {
@@ -295,39 +369,102 @@ fn place(p: &Program, f: &Func, place: &Place) -> String {
             (format!("(*t{})", t.0), p.pointers[k].to)
         }
         Root::Global(i) => (format!("vz_{}", p.globals[i].name), p.globals[i].ty),
+        Root::Elem { slice, index } => {
+            let Type::Slice(k) = f.temps[slice.0] else {
+                unreachable!("only slices have elements")
+            };
+            (format!("t{}.ptr[t{}]", slice.0, index.0), p.slices[k].elem)
+        }
     };
-    for &k in &place.fields {
-        let Type::Struct(i) = ty else {
-            unreachable!("only structs have fields")
-        };
-        let (name, field_ty) = &p.structs[i].fields[k];
-        write!(c, ".vz_{name}").unwrap();
-        ty = *field_ty;
+    for step in &place.path {
+        match (*step, ty) {
+            (Step::Field(k), Type::Struct(i)) => {
+                let (name, field_ty) = &p.structs[i].fields[k];
+                write!(c, ".vz_{name}").unwrap();
+                ty = *field_ty;
+            }
+            (Step::Index(t), Type::Array(k)) => {
+                write!(c, ".e[t{}]", t.0).unwrap();
+                ty = p.arrays[k].elem;
+            }
+            _ => unreachable!("fields are in structs and elements in arrays"),
+        }
     }
-    c
+    (c, ty)
 }
 
-/// Statements that set `target`, of type `ty`, to the constant `value`. A struct is zeroed
-/// first, so its padding is zero too, then each field is set.
+/// Statements that set `target`, of type `ty`, to the constant `value`. A struct or array is
+/// zeroed first, so its padding is zero too, then each field and nonzero element is set.
 fn constant(p: &Program, stmts: &mut Vec<String>, target: String, ty: Type, value: &Value) {
-    if let Type::Struct(_) = ty {
+    if let Type::Struct(_) | Type::Array(_) = ty {
         stmts.push(format!("memset(&{target}, 0, sizeof {target});"));
     }
-    set(p, stmts, target, ty, value);
+    set(p, stmts, target, ty, value, 0);
 }
 
-fn set(p: &Program, stmts: &mut Vec<String>, target: String, ty: Type, value: &Value) {
+/// `depth` counts the loops around the statements, each of which needs its own counter.
+fn set(p: &Program, stmts: &mut Vec<String>, target: String, ty: Type, value: &Value, depth: u32) {
     match (ty, value) {
         (Type::Struct(i), Value::Struct(fields)) => {
             for ((name, field_ty), v) in p.structs[i].fields.iter().zip(fields) {
-                set(p, stmts, format!("{target}.vz_{name}"), *field_ty, v);
+                set(p, stmts, format!("{target}.vz_{name}"), *field_ty, v, depth);
             }
+        }
+        (Type::Array(k), Value::Array(elems)) => {
+            for (n, v) in elems.iter().enumerate() {
+                if !is_zero(v) {
+                    let elem = p.arrays[k].elem;
+                    set(p, stmts, format!("{target}.e[{n}]"), elem, v, depth);
+                }
+            }
+        }
+        (Type::Array(k), Value::Fill(v, len)) => {
+            if !is_zero(v) {
+                let i = format!("i{depth}");
+                stmts.push(format!("for (size_t {i} = 0; {i} < {len}; {i}++) {{"));
+                let elem = p.arrays[k].elem;
+                set(p, stmts, format!("{target}.e[{i}]"), elem, v, depth + 1);
+                stmts.push("}".to_string());
+            }
+        }
+        (Type::Slice(k), Value::Slice(s)) => {
+            let (ptr, len) = slice_parts(p, k, s);
+            stmts.push(format!("{target}.ptr = {ptr};"));
+            stmts.push(format!("{target}.len = {len};"));
         }
         (Type::Enum(i), Value::Int(v)) => {
             stmts.push(format!("{target} = {};", variant(p, i, *v)));
         }
         _ => stmts.push(format!("{target} = {};", literal(ty, value.clone()))),
     }
+}
+
+/// Whether every byte of `value` is zero.
+fn is_zero(value: &Value) -> bool {
+    match value {
+        Value::Int(v) => *v == 0,
+        Value::Float(v) => v.to_bits() == 0,
+        Value::Struct(values) | Value::Array(values) => values.iter().all(is_zero),
+        Value::Fill(v, _) => is_zero(v),
+        Value::Slice(_) => false,
+    }
+}
+
+/// The pointer and length of constant slice `s`, of slice type `k`, as C constant expressions.
+fn slice_parts(p: &Program, k: usize, s: &ConstSlice) -> (String, String) {
+    let (ptr, len) = match s {
+        ConstSlice::Empty => (format!("({})&vzrt_empty", slice_ptr(p, k)), 0),
+        ConstSlice::Str(bytes) => {
+            let i = p
+                .strings
+                .iter()
+                .position(|b| b == bytes)
+                .expect("lowering collects every string");
+            (format!("vzstr_{i}"), bytes.len() as u64)
+        }
+        ConstSlice::Global { name, lo, len, .. } => (format!("vz_{name}.e + {lo}"), *len),
+    };
+    (ptr, literal(Type::Usize, Value::Int(len.into())))
 }
 
 /// A C initializer for `value`, of type `ty`, made of constant expressions only, as a static
@@ -342,6 +479,21 @@ fn initializer(p: &Program, ty: Type, value: &Value) -> String {
                 .map(|((_, field_ty), v)| initializer(p, *field_ty, v))
                 .collect();
             format!("{{ {} }}", fields.join(", "))
+        }
+        (Type::Array(_), _) if is_zero(value) => "{ 0 }".to_string(),
+        (Type::Array(k), Value::Array(elems)) => {
+            let elem = p.arrays[k].elem;
+            let elems: Vec<String> = elems.iter().map(|v| initializer(p, elem, v)).collect();
+            format!("{{ {{ {} }} }}", elems.join(", "))
+        }
+        (Type::Array(k), Value::Fill(v, len)) => {
+            let elem = initializer(p, p.arrays[k].elem, v);
+            let elems = vec![elem; *len as usize];
+            format!("{{ {{ {} }} }}", elems.join(", "))
+        }
+        (Type::Slice(k), Value::Slice(s)) => {
+            let (ptr, len) = slice_parts(p, k, s);
+            format!("{{ {ptr}, {len} }}")
         }
         (Type::Enum(i), _) => literal(p.enums[i].backing, value.clone()),
         _ => literal(ty, value.clone()),
@@ -369,6 +521,8 @@ fn ctype_of(p: &Program, ty: Type) -> String {
             let qualifier = if p.pointers[k].is_const { " const" } else { "" };
             format!("{}{qualifier} *", ctype_of(p, to))
         }
+        Type::Array(k) => format!("vza_{k}"),
+        Type::Slice(k) => format!("vzs_{k}"),
         _ => ctype(ty).to_string(),
     }
 }
@@ -408,27 +562,134 @@ fn enum_defs(out: &mut String, e: &Enum) {
     .unwrap();
 }
 
-fn struct_def(out: &mut String, p: &Program, s: &Struct) {
-    writeln!(out, "struct vz_{} {{", s.name).unwrap();
-    for (name, ty) in &s.fields {
-        writeln!(out, "    {} vz_{name};", ctype_of(p, *ty)).unwrap();
-    }
-    writeln!(out, "}};\n").unwrap();
+/// C type definitions, written in dependency order: a type is defined after every type it holds
+/// by value, and declared before any pointer to it.
+struct Defs<'a> {
+    p: &'a Program,
+    out: String,
+    /// Array and slice types with a typedef.
+    declared: Vec<Type>,
+    /// Struct, array and slice types with a definition.
+    defined: Vec<Type>,
 }
 
-/// Prints a struct as `Point { x: 1, y: 2 }`, without a newline.
-fn struct_debug(out: &mut String, p: &Program, s: &Struct) {
-    writeln!(out, "static void vzrt_debug_{0}(vz_{0} v) {{", s.name).unwrap();
-    for (k, (name, ty)) in s.fields.iter().enumerate() {
-        let before = if k == 0 {
-            format!("{} {{ ", s.name)
-        } else {
-            ", ".to_string()
-        };
-        writeln!(out, "    fputs(\"{before}{name}: \", stdout);").unwrap();
-        writeln!(out, "    {}", print(p, *ty, &format!("v.vz_{name}"))).unwrap();
+impl Defs<'_> {
+    /// Writes the typedef for an array or slice type, or for what a pointer points to.
+    fn declare(&mut self, ty: Type) {
+        match ty {
+            Type::Ptr(k) => self.declare(self.p.pointers[k].to),
+            Type::Array(_) | Type::Slice(_) if !self.declared.contains(&ty) => {
+                self.declared.push(ty);
+                let name = ctype_of(self.p, ty);
+                writeln!(self.out, "typedef struct {name} {name};").unwrap();
+            }
+            _ => {}
+        }
     }
-    writeln!(out, "    fputs(\" }}\", stdout);\n}}\n").unwrap();
+
+    /// Writes the definition of a struct, array or slice type, after what it needs.
+    fn define(&mut self, ty: Type) {
+        if self.defined.contains(&ty) {
+            return;
+        }
+        let p = self.p;
+        match ty {
+            Type::Struct(i) => {
+                self.defined.push(ty);
+                let s = &p.structs[i];
+                for (_, field_ty) in &s.fields {
+                    self.define(*field_ty);
+                }
+                writeln!(self.out, "struct vz_{} {{", s.name).unwrap();
+                for (name, field_ty) in &s.fields {
+                    writeln!(self.out, "    {} vz_{name};", ctype_of(p, *field_ty)).unwrap();
+                }
+                writeln!(self.out, "}};\n").unwrap();
+            }
+            // Wrapped in a struct, since C arrays can't be assigned, passed or returned.
+            Type::Array(k) => {
+                self.defined.push(ty);
+                let a = p.arrays[k];
+                self.define(a.elem);
+                self.declare(ty);
+                let name = ctype_of(p, ty);
+                let elem = ctype_of(p, a.elem);
+                writeln!(self.out, "struct {name} {{ {elem} e[{}]; }};\n", a.len).unwrap();
+            }
+            Type::Slice(k) => {
+                self.defined.push(ty);
+                self.declare(p.slices[k].elem);
+                self.declare(ty);
+                let name = ctype_of(p, ty);
+                let ptr = slice_ptr(p, k);
+                writeln!(self.out, "struct {name} {{ {ptr}ptr; size_t len; }};\n").unwrap();
+                // The elements are printed by value.
+                self.define(p.slices[k].elem);
+            }
+            Type::Ptr(_) => self.declare(ty),
+            _ => {}
+        }
+    }
+}
+
+/// The C type of a pointer to slice `k`'s elements, ending in `*`.
+fn slice_ptr(p: &Program, k: usize) -> String {
+    let s = p.slices[k];
+    let qualifier = if s.is_const { " const" } else { "" };
+    format!("{}{qualifier} *", ctype_of(p, s.elem))
+}
+
+/// The function that prints a value of a struct, array or slice type.
+fn debug_name(p: &Program, ty: Type) -> Option<String> {
+    match ty {
+        Type::Struct(i) => Some(format!("vzrt_debug_{}", p.structs[i].name)),
+        Type::Array(k) => Some(format!("vzrt_debug_a{k}")),
+        Type::Slice(k) => Some(format!("vzrt_debug_s{k}")),
+        _ => None,
+    }
+}
+
+/// Defines the printer for a struct, array or slice type: `Point { x: 1, y: 2 }`, `[1, 2]`, or
+/// the bytes of a `u8` slice as text. Prints no newline.
+fn debug_def(out: &mut String, p: &Program, ty: Type) {
+    let name = debug_name(p, ty).expect("only aggregates are defined");
+    writeln!(out, "static void {name}({} v) {{", ctype_of(p, ty)).unwrap();
+    let (elem, len, at) = match ty {
+        Type::Struct(i) => {
+            let s = &p.structs[i];
+            for (k, (name, ty)) in s.fields.iter().enumerate() {
+                let before = if k == 0 {
+                    format!("{} {{ ", s.name)
+                } else {
+                    ", ".to_string()
+                };
+                writeln!(out, "    fputs(\"{before}{name}: \", stdout);").unwrap();
+                writeln!(out, "    {}", print(p, *ty, &format!("v.vz_{name}"))).unwrap();
+            }
+            writeln!(out, "    fputs(\" }}\", stdout);\n}}\n").unwrap();
+            return;
+        }
+        Type::Array(k) => (p.arrays[k].elem, p.arrays[k].len.to_string(), "v.e[i]"),
+        Type::Slice(k) if p.slices[k].elem == Type::U8 => {
+            writeln!(out, "    fwrite(v.ptr, 1, v.len, stdout);\n}}\n").unwrap();
+            return;
+        }
+        Type::Slice(k) => (p.slices[k].elem, "v.len".to_string(), "v.ptr[i]"),
+        _ => unreachable!("only aggregates are defined"),
+    };
+    writeln!(
+        out,
+        "    fputs(\"[\", stdout);
+    for (size_t i = 0; i < {len}; i++) {{
+        if (i > 0) fputs(\", \", stdout);
+        {}
+    }}
+    fputs(\"]\", stdout);
+}}
+",
+        print(p, elem, at)
+    )
+    .unwrap();
 }
 
 fn literal(ty: Type, value: Value) -> String {
@@ -442,7 +703,9 @@ fn literal(ty: Type, value: Value) -> String {
             let suffix = if ty == Type::F32 { "f" } else { "" };
             return format!("{}{suffix}", hex_float(v));
         }
-        Value::Struct(_) => unreachable!("structs are set field by field"),
+        Value::Struct(_) | Value::Array(_) | Value::Fill(..) | Value::Slice(_) => {
+            unreachable!("aggregates are set part by part")
+        }
     };
     let ty = ctype(ty);
     if value == i64::MIN.into() {
@@ -485,7 +748,13 @@ fn ctype(ty: Type) -> &'static str {
         Type::F32 => "float",
         Type::F64 => "double",
         Type::Void => "void",
-        Type::Named(_) | Type::Enum(_) | Type::Struct(_) | Type::Ptr(_) => {
+        Type::Named(_)
+        | Type::Enum(_)
+        | Type::Struct(_)
+        | Type::Ptr(_)
+        | Type::Array(_)
+        | Type::Slice(_)
+        | Type::ArrayExpr(_) => {
             unreachable!("user types go through ctype_of")
         }
     }

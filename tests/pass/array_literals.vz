@@ -1,0 +1,44 @@
+// expect: 15
+// stdout: [1, 2, 3]
+// stdout: fill
+// stdout: [7, 7, 7, 7]
+// stdout: [[1, 2], [3, 4], [5, 6]]
+// stdout: [Point { x: 1, y: 9 }, Point { x: 0, y: 9 }]
+// stdout: first
+// stdout: second
+// stdout: third
+// stdout: [1, 2, 3]
+// stdout: [1, 2]
+// Array literals: exact count, fill, nesting, evaluation order, trailing comma.
+struct Point { x: i32, y: i32 = 9 }
+
+fn seven() -> i32 {
+    @debug("fill");
+    return 7;
+}
+
+fn say(word: [const u8], v: i32) -> i32 {
+    @debug(word);
+    return v;
+}
+
+run main() -> u8 {
+    const a: [i32, 3] = [1, 2, 3];
+    @debug(a);
+    // The fill value is evaluated once.
+    const filled: [i32, 4] = [seven(), ..];
+    @debug(filled);
+    const grid: [[i32, 2], 3] = [[1, 2], [3, 4], [5, 6]];
+    @debug(grid);
+    const points: [Point, 2] = [Point { x: 1 }, Point {}];
+    @debug(points);
+    // Elements are evaluated left to right.
+    const order: [i32, 3] = [say("first", 1), say("second", 2), say("third", 3)];
+    @debug(order);
+    const trailing: [i32, 2] = [
+        1,
+        2,
+    ];
+    @debug(trailing);
+    return (a[0] + filled[0] + grid[2][1] + trailing[0] - 3 + 3) as! u8;
+}

@@ -1,0 +1,42 @@
+// error: 20:8
+// warning: 23:9
+// error: 23:21
+// warning: 24:9
+// error: 24:23
+// warning: 26:9
+// error: 26:22
+// error: 29:14
+// error: 32:12
+// error: 34:12
+// error: 35:12
+// error: 36:12
+// error: 37:12
+// error: 38:12
+// error: 39:12
+// error: 40:14
+// Array lengths are constant usizes of at least 1, and indexes are usize.
+const LEN: i32 = 2;
+
+struct Self { items: [Self, 2] }
+
+run main() -> u8 {
+    var zero: [i32, 0];
+    var signed: [i32, LEN];
+    const n: usize = 2;
+    var local: [i32, n];
+    var a: [i32, 3];
+    const i: u8 = 1;
+    @debug(a[i]);
+    @debug(a[i as usize]);
+    var p: *i32 = &a[0];
+    @debug(p[0]);
+    const pa: *[i32, 3] = &a;
+    @debug(pa[0]);
+    @debug(pa[1..]);
+    @debug(pa.len());
+    @debug(p.len());
+    @debug(i.len());
+    @debug(n[0]);
+    @debug(a.len);
+    return 0;
+}

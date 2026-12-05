@@ -4,8 +4,9 @@ use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
-    self, Arm, BinOp, Enum, Expr, ExprKind, FieldInit, Func, Ident, Pattern, PatternKind, Pointer,
-    Program, Stmt, StmtKind, Struct, Type, UnaryOp, Value,
+    self, Arm, Array, ArrayExpr, BinOp, ConstSlice, Enum, Expr, ExprKind, FieldInit, Func, Ident,
+    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Type, UnaryOp, Value,
+    intern,
 };
 use crate::diag::{Diagnostic, Span};
 
@@ -19,8 +20,13 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         structs: mem::take(&mut program.structs),
         enum_eval: Vec::new(),
         struct_eval: Vec::new(),
+        enum_declared: Vec::new(),
+        struct_declared: Vec::new(),
         type_names: mem::take(&mut program.type_names),
         pointers: mem::take(&mut program.pointers),
+        slices: mem::take(&mut program.slices),
+        array_exprs: mem::take(&mut program.array_exprs),
+        arrays: Vec::new(),
         locals: HashMap::new(),
         scopes: Vec::new(),
         func: String::new(),
@@ -34,7 +40,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         const_ctx: None,
     };
     s.declare_items(program);
-    program.struct_order = s.containment();
+    s.containment();
     // Enum values, field defaults and global consts may refer to each other in any order, so each
     // is evaluated on first use.
     for i in 0..s.enums.len() {
@@ -53,6 +59,9 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
     program.structs = s.structs;
     program.type_names = s.type_names;
     program.pointers = s.pointers;
+    program.slices = s.slices;
+    program.array_exprs = s.array_exprs;
+    program.arrays = s.arrays;
 }
 
 struct Sema<'a> {
@@ -67,8 +76,16 @@ struct Sema<'a> {
     enum_eval: Vec<Eval>,
     /// Whether each struct's field fills are computed.
     struct_eval: Vec<Eval>,
+    /// Whether each enum and struct had its own rules checked and its types resolved, which
+    /// happens on first use, since an array length may need one before the others. A use
+    /// while its types are resolved is a cycle through an array length.
+    enum_declared: Vec<Eval>,
+    struct_declared: Vec<Eval>,
     type_names: Vec<String>,
     pointers: Vec<Pointer>,
+    slices: Vec<Slice>,
+    array_exprs: Vec<ArrayExpr>,
+    arrays: Vec<Array>,
     locals: HashMap<String, Local>,
     /// Names declared in each open scope, innermost last.
     scopes: Vec<Vec<String>>,
@@ -124,6 +141,8 @@ struct GlobalSlot {
     name: String,
     ty: Type,
     ty_span: Span,
+    /// Whether `ty` is resolved and checked, as for `Sema::struct_declared`.
+    declared: Eval,
     state: GlobalState,
 }
 
@@ -205,17 +224,12 @@ impl Sema<'_> {
                 let message = format!("global const '{}' must be all caps", g.name.name);
                 self.error(g.name.span, message);
             }
-            if g.ty == Type::Void {
-                self.error(g.ty_span, "global const cannot have type void");
-            }
-            if let Type::Ptr(_) = g.ty {
-                self.error(g.ty_span, "global const cannot have a pointer type");
-            }
             items.push((g.name.clone(), Name::Const(self.globals.len())));
             self.globals.push(GlobalSlot {
                 name: g.name.name,
                 ty: g.ty,
                 ty_span: g.ty_span,
+                declared: Eval::Unchecked,
                 state: GlobalState::Unchecked(g.init),
             });
         }
@@ -237,17 +251,20 @@ impl Sema<'_> {
                 }
             }
         }
-        // Type names resolve once every name is known. Pointer types are resolved here, in
-        // place, before sema adds any, so each stays in `pointers` once. Unknown names are
-        // reported where each type is written.
-        for k in 0..self.pointers.len() {
-            if let Type::Named(id) = self.pointers[k].to {
-                match self.names.get(&self.type_names[id]) {
-                    Some(&Name::Enum(i)) => self.pointers[k].to = Type::Enum(i),
-                    Some(&Name::Struct(i)) => self.pointers[k].to = Type::Struct(i),
-                    _ => {}
-                }
-            }
+        // Type names resolve once every name is known. An array length may use any constant,
+        // so everything a constant needs is resolved on first use, in any order from here.
+        self.enum_eval = vec![Eval::Unchecked; self.enums.len()];
+        self.struct_eval = vec![Eval::Unchecked; self.structs.len()];
+        self.enum_declared = vec![Eval::Unchecked; self.enums.len()];
+        self.struct_declared = vec![Eval::Unchecked; self.structs.len()];
+        for i in 0..self.enums.len() {
+            self.declare_enum(i);
+        }
+        for i in 0..self.structs.len() {
+            self.declare_struct(i);
+        }
+        for i in 0..self.globals.len() {
+            self.global_type(i);
         }
         for f in &mut program.funcs {
             for p in &mut f.params {
@@ -260,28 +277,84 @@ impl Sema<'_> {
                 is_run: f.is_run,
             });
         }
-        for i in 0..self.globals.len() {
-            let mut ty = self.globals[i].ty;
-            self.resolve(&mut ty, self.globals[i].ty_span);
-            self.globals[i].ty = ty;
-        }
-        for i in 0..self.enums.len() {
-            self.declare_enum(i);
-        }
-        for i in 0..self.structs.len() {
-            self.declare_struct(i);
-        }
-        self.enum_eval = vec![Eval::Unchecked; self.enums.len()];
-        self.struct_eval = vec![Eval::Unchecked; self.structs.len()];
     }
 
-    /// Turns a `Type::Named` into the enum or struct it names. An unknown name is reported and
-    /// stays `Named`, which later checks skip.
-    fn resolve(&mut self, ty: &mut Type, span: Span) {
-        if let Type::Ptr(k) = *ty {
-            let mut to = self.pointers[k].to;
-            self.resolve(&mut to, span);
+    /// Resolves global const `i`'s type and checks it, once.
+    fn global_type(&mut self, i: usize) {
+        if self.globals[i].declared != Eval::Unchecked {
             return;
+        }
+        self.globals[i].declared = Eval::InProgress;
+        let (mut ty, span) = (self.globals[i].ty, self.globals[i].ty_span);
+        self.resolve(&mut ty, span);
+        self.globals[i].ty = ty;
+        self.globals[i].declared = Eval::Done;
+        if ty == Type::Void {
+            self.error(span, "global const cannot have type void");
+        }
+        if let Type::Ptr(_) = ty {
+            self.error(span, "global const cannot have a pointer type");
+        }
+    }
+
+    /// Evaluates an array type's length, a constant `usize` of at least 1.
+    fn array_len(&mut self, len: &mut Expr) -> Option<u64> {
+        let saved = (
+            mem::take(&mut self.untaken),
+            self.const_ctx.replace("array length"),
+        );
+        self.check(len, Type::Usize);
+        (self.untaken, self.const_ctx) = saved;
+        let n = len.value.as_ref()?.int();
+        if n == 0 {
+            self.error(len.span, "array length must be at least 1");
+            return None;
+        }
+        Some(n as u64)
+    }
+
+    /// Turns the type names in a written type into the enums and structs they name, and array
+    /// types into `Type::Array`s, evaluating their lengths. Pointer and slice types are looked
+    /// up again with their resolved parts. An unknown name is reported and stays `Named`, and an
+    /// array type whose length has an error stays `ArrayExpr`; later checks skip both.
+    fn resolve(&mut self, ty: &mut Type, span: Span) {
+        match *ty {
+            Type::Ptr(k) => {
+                let Pointer { mut to, is_const } = self.pointers[k];
+                self.resolve(&mut to, span);
+                *ty = Type::Ptr(intern(&mut self.pointers, Pointer { to, is_const }));
+                return;
+            }
+            Type::Slice(k) => {
+                let Slice { mut elem, is_const } = self.slices[k];
+                self.resolve(&mut elem, span);
+                *ty = Type::Slice(intern(&mut self.slices, Slice { elem, is_const }));
+                return;
+            }
+            Type::ArrayExpr(id) => {
+                if let Some(resolved) = self.array_exprs[id].resolved {
+                    if let Some(t) = resolved {
+                        *ty = t;
+                    }
+                    return;
+                }
+                // A use of the type while its length is evaluated is a cycle, which the global
+                // const it goes through reports.
+                self.array_exprs[id].resolved = Some(None);
+                let mut elem = self.array_exprs[id].elem;
+                self.resolve(&mut elem, self.array_exprs[id].elem_span);
+                let placeholder = Expr::new(ExprKind::Int(0), span);
+                let mut len = mem::replace(&mut self.array_exprs[id].len, placeholder);
+                let n = self.array_len(&mut len);
+                self.array_exprs[id].len = len;
+                if let Some(len) = n {
+                    let t = Type::Array(intern(&mut self.arrays, Array { elem, len }));
+                    self.array_exprs[id].resolved = Some(Some(t));
+                    *ty = t;
+                }
+                return;
+            }
+            _ => {}
         }
         let Type::Named(id) = *ty else {
             return;
@@ -331,19 +404,36 @@ impl Sema<'_> {
                 let star = if p.is_const { "*const " } else { "*" };
                 format!("{star}{}", self.type_name(p.to))
             }
+            Type::Array(k) => {
+                let a = self.arrays[k];
+                format!("[{}, {}]", self.type_name(a.elem), a.len)
+            }
+            Type::Slice(k) => {
+                let s = self.slices[k];
+                let qualifier = if s.is_const { "const " } else { "" };
+                format!("[{qualifier}{}]", self.type_name(s.elem))
+            }
+            Type::ArrayExpr(id) => {
+                format!("[{}, ?]", self.type_name(self.array_exprs[id].elem))
+            }
             _ => ty.to_string(),
         }
     }
 
-    /// Checks an enum's own rules. Its values are computed on first use, by `enum_values`.
+    /// Checks an enum's own rules, once. Its values are computed on first use, by `enum_values`.
     fn declare_enum(&mut self, i: usize) {
+        if self.enum_declared[i] != Eval::Unchecked {
+            return;
+        }
+        self.enum_declared[i] = Eval::InProgress;
         let name = self.enums[i].name.clone();
         self.type_naming("enum", &name);
         let mut backing = self.enums[i].backing;
         let span = self.enums[i].backing_span;
         self.resolve(&mut backing, span);
         self.enums[i].backing = backing;
-        if !is_unsigned(backing) && !matches!(backing, Type::Named(_)) {
+        self.enum_declared[i] = Eval::Done;
+        if !is_unsigned(backing) && !unknown(backing) {
             let message = format!(
                 "enum backing type must be an unsigned integer, found {}",
                 self.type_name(backing)
@@ -372,8 +462,13 @@ impl Sema<'_> {
         }
     }
 
-    /// Checks a struct's own rules. Its field fills are computed on first use, by `struct_fills`.
+    /// Checks a struct's own rules, once. Its field fills are computed on first use, by
+    /// `struct_fills`.
     fn declare_struct(&mut self, i: usize) {
+        if self.struct_declared[i] != Eval::Unchecked {
+            return;
+        }
+        self.struct_declared[i] = Eval::InProgress;
         let name = self.structs[i].name.clone();
         self.type_naming("struct", &name);
         if self.structs[i].fields.is_empty() {
@@ -410,6 +505,7 @@ impl Sema<'_> {
             }
             self.structs[i].fields[k].ty = ty;
         }
+        self.struct_declared[i] = Eval::Done;
     }
 
     /// Enums, structs and variants are named like `HttpRequest` or `Vec2`.
@@ -425,38 +521,33 @@ impl Sema<'_> {
         }
     }
 
-    /// Finds the structs that contain themselves by value, and returns every struct after the
-    /// structs it contains.
-    fn containment(&mut self) -> Vec<usize> {
+    /// Finds the structs that contain themselves by value, directly or in arrays.
+    fn containment(&mut self) {
         let mut state = vec![Eval::Unchecked; self.structs.len()];
-        let mut order = Vec::new();
         for i in 0..self.structs.len() {
-            self.visit(i, &mut state, &mut Vec::new(), &mut order);
+            self.visit(i, &mut state, &mut Vec::new());
         }
-        order
     }
 
-    /// Depth-first search over by-value struct fields. `InProgress` structs are on `stack`. A
-    /// field that closes a cycle is reported and turned back into an unresolved name, so every
-    /// later walk over fields terminates.
-    fn visit(
-        &mut self,
-        i: usize,
-        state: &mut [Eval],
-        stack: &mut Vec<usize>,
-        order: &mut Vec<usize>,
-    ) {
+    /// Depth-first search over by-value struct fields, through arrays. `InProgress` structs are
+    /// on `stack`. A field that closes a cycle is reported and turned back into an unresolved
+    /// name, so every later walk over fields terminates.
+    fn visit(&mut self, i: usize, state: &mut [Eval], stack: &mut Vec<usize>) {
         if state[i] != Eval::Unchecked {
             return;
         }
         state[i] = Eval::InProgress;
         stack.push(i);
         for k in 0..self.structs[i].fields.len() {
-            let Type::Struct(j) = self.structs[i].fields[k].ty else {
+            let mut ty = self.structs[i].fields[k].ty;
+            while let Type::Array(a) = ty {
+                ty = self.arrays[a].elem;
+            }
+            let Type::Struct(j) = ty else {
                 continue;
             };
             if state[j] != Eval::InProgress {
-                self.visit(j, state, stack, order);
+                self.visit(j, state, stack);
                 continue;
             }
             let start = stack
@@ -485,7 +576,6 @@ impl Sema<'_> {
         }
         stack.pop();
         state[i] = Eval::Done;
-        order.push(i);
     }
 
     /// Computes enum `i`'s variant values and default on first use. A use while they are being
@@ -493,6 +583,11 @@ impl Sema<'_> {
     fn enum_values(&mut self, i: usize, span: Span) -> bool {
         match self.enum_eval[i] {
             Eval::Done => return true,
+            _ if self.enum_declared[i] == Eval::InProgress => {
+                let message = format!("enum '{}' depends on itself", self.enums[i].name.name);
+                self.error(span, message);
+                return false;
+            }
             Eval::InProgress => {
                 let message = format!("enum '{}' depends on itself", self.enums[i].name.name);
                 self.error(span, message);
@@ -500,6 +595,7 @@ impl Sema<'_> {
             }
             Eval::Unchecked => {}
         }
+        self.declare_enum(i);
         self.enum_eval[i] = Eval::InProgress;
         let saved = (
             mem::take(&mut self.untaken),
@@ -567,6 +663,11 @@ impl Sema<'_> {
     fn struct_fills(&mut self, i: usize, span: Span) -> bool {
         match self.struct_eval[i] {
             Eval::Done => return true,
+            _ if self.struct_declared[i] == Eval::InProgress => {
+                let message = format!("struct '{}' depends on itself", self.structs[i].name.name);
+                self.error(span, message);
+                return false;
+            }
             Eval::InProgress => {
                 let message = format!(
                     "defaults of struct '{}' depend on themselves",
@@ -577,6 +678,7 @@ impl Sema<'_> {
             }
             Eval::Unchecked => {}
         }
+        self.declare_struct(i);
         self.struct_eval[i] = Eval::InProgress;
         let saved = (
             mem::take(&mut self.untaken),
@@ -608,14 +710,20 @@ impl Sema<'_> {
     /// The value something of type `ty` starts with when nothing sets it, or `None` if it must be
     /// set. `span` is where a cycle is reported.
     fn zero(&mut self, ty: Type, span: Span) -> Option<Value> {
-        let ready = match ty {
+        let mut inner = ty;
+        while let Type::Array(k) = inner {
+            inner = self.arrays[k].elem;
+        }
+        let ready = match inner {
             Type::Enum(j) => self.enum_values(j, span),
             Type::Struct(j) => self.struct_fills(j, span),
             _ => true,
         };
-        ready
-            .then(|| ast::fill(ty, &self.enums, &self.structs))
-            .flatten()
+        ready.then(|| self.fill(ty)).flatten()
+    }
+
+    fn fill(&self, ty: Type) -> Option<Value> {
+        ast::fill(ty, &self.enums, &self.structs, &self.arrays)
     }
 
     fn reserved(&mut self, name: &Ident) -> bool {
@@ -630,6 +738,7 @@ impl Sema<'_> {
         if !matches!(self.globals[i].state, GlobalState::Unchecked(_)) {
             return;
         }
+        self.global_type(i);
         let GlobalState::Unchecked(mut init) =
             mem::replace(&mut self.globals[i].state, GlobalState::InProgress)
         else {
@@ -864,10 +973,20 @@ impl Sema<'_> {
 
     /// Reports a `var` without an initializer whose type has no value to start with.
     fn uninitialized(&mut self, name: &Ident, ty: Type) {
-        if ast::fill(ty, &self.enums, &self.structs).is_some() {
+        if self.fill(ty).is_some() {
             return;
         }
-        let reason = match ty {
+        // Void and unknown types were already reported.
+        let Some(reason) = self.no_fill(ty) else {
+            return;
+        };
+        let message = format!("variable '{}' must be initialized: {reason}", name.name);
+        self.error(name.span, message);
+    }
+
+    /// Why a type that has no fill has none.
+    fn no_fill(&self, ty: Type) -> Option<String> {
+        Some(match ty {
             Type::Enum(i) => format!("enum '{}' has no default", self.enums[i].name.name),
             Type::Struct(i) => {
                 let field = self.structs[i]
@@ -875,14 +994,15 @@ impl Sema<'_> {
                     .iter()
                     .find(|f| f.fill.is_none())
                     .expect("a struct without a fill has a field without one");
+                if unknown(field.ty) {
+                    return None;
+                }
                 format!("field '{}' is required", field.name.name)
             }
             Type::Ptr(_) => "a pointer has no zero value".to_string(),
-            // Void and unknown types were already reported.
-            _ => return,
-        };
-        let message = format!("variable '{}' must be initialized: {reason}", name.name);
-        self.error(name.span, message);
+            Type::Array(k) => return self.no_fill(self.arrays[k].elem),
+            _ => return None,
+        })
     }
 
     /// Checks `target = value`, or `op=`.
@@ -901,6 +1021,7 @@ impl Sema<'_> {
             let (what, span) = match &target.kind {
                 ExprKind::Name(name) => (format!("'{name}'"), target.span),
                 ExprKind::Field { name, .. } => (format!("'{}'", name.name), name.span),
+                ExprKind::Index { .. } => ("the element".to_string(), target.span),
                 _ => ("the pointee".to_string(), target.span),
             };
             let message = format!(
@@ -937,7 +1058,7 @@ impl Sema<'_> {
                     unreachable!("only structs have fields")
                 };
                 let field = &self.structs[i].fields[k];
-                if matches!(field.ty, Type::Named(_)) {
+                if unknown(field.ty) {
                     return None;
                 }
                 let readonly = base_place.readonly.or_else(|| {
@@ -963,6 +1084,42 @@ impl Sema<'_> {
                 let place = Place { ty: p.to, readonly };
                 (place, None)
             }
+            ExprKind::Index { base, index } => {
+                let base_place = if base.is_place() {
+                    self.place(base, assign)
+                } else {
+                    match self.expr(base, None) {
+                        Some(Type::Array(_)) => {
+                            let message = if assign {
+                                "cannot assign to an element of a temporary array"
+                            } else {
+                                "cannot take the address of an element of a temporary array"
+                            };
+                            self.error(base.span, message);
+                            None
+                        }
+                        ty => ty.map(|ty| Place { ty, readonly: None }),
+                    }
+                };
+                let Some(base_place) = base_place else {
+                    self.check(index, Type::Usize);
+                    return None;
+                };
+                let elem = self.element(base, base_place.ty, index)?;
+                // An element of a slice is reached through the slice's pointer, so the binding
+                // the slice is in doesn't matter, only the slice's own type.
+                let readonly = match base_place.ty {
+                    Type::Slice(k) => {
+                        self.mark_used(base);
+                        self.slices[k].is_const.then(|| {
+                            let ty = self.type_name(base_place.ty);
+                            (span, format!("cannot assign through {ty}"))
+                        })
+                    }
+                    _ => base_place.readonly,
+                };
+                (Place { ty: elem, readonly }, None)
+            }
             _ => unreachable!("not a place"),
         };
         e.ty = Some(place.ty);
@@ -977,10 +1134,13 @@ impl Sema<'_> {
         span: Span,
         assign: bool,
     ) -> Option<(Place, Option<Value>)> {
+        if self.local_in_const(name, span) {
+            return None;
+        }
         if let Some(local) = self.locals.get_mut(name) {
             local.used |= !assign;
             // An unknown type was already reported.
-            if matches!(local.ty, Type::Named(_)) {
+            if unknown(local.ty) {
                 return None;
             }
             let readonly = match local.kind {
@@ -1024,7 +1184,7 @@ impl Sema<'_> {
         };
         let p = self.pointers[k];
         // An unknown type was already reported.
-        if matches!(p.to, Type::Named(_)) {
+        if unknown(p.to) {
             return None;
         }
         Some((ty, p))
@@ -1045,7 +1205,7 @@ impl Sema<'_> {
             to: place.ty,
             is_const: place.readonly.is_some(),
         };
-        Some(ast::pointer(&mut self.pointers, p))
+        Some(Type::Ptr(intern(&mut self.pointers, p)))
     }
 
     /// Reports `base.name` where `base` is a pointer. There's no auto-dereference.
@@ -1073,8 +1233,38 @@ impl Sema<'_> {
                 Some((what, name))
             }
             ExprKind::Field { base, .. } => self.local_root(base),
+            // An element of a slice lives wherever the slice points.
+            ExprKind::Index { base, .. } if matches!(base.ty, Some(Type::Array(_))) => {
+                self.local_root(base)
+            }
             _ => None,
         }
+    }
+
+    /// Marks the local that place `e` is in as used.
+    fn mark_used(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Name(name) => {
+                if let Some(local) = self.locals.get_mut(name) {
+                    local.used = true;
+                }
+            }
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => self.mark_used(base),
+            _ => {}
+        }
+    }
+
+    /// Reports `name` if it's a local used in a constant expression, which only global consts
+    /// may be. A constant is evaluated where it's first used, which may be inside a function.
+    fn local_in_const(&mut self, name: &str, span: Span) -> bool {
+        let Some(ctx) = self.const_ctx else {
+            return false;
+        };
+        if !self.locals.contains_key(name) {
+            return false;
+        }
+        self.error(span, format!("{ctx} cannot use local '{name}'"));
+        true
     }
 
     /// The index of field `name` in struct type `ty`, or `None` after reporting why there is none.
@@ -1087,7 +1277,7 @@ impl Sema<'_> {
                 }
                 format!("struct '{}' has no field '{}'", s.name.name, name.name)
             }
-            Type::Named(_) => return None,
+            Type::Named(_) | Type::ArrayExpr(_) => return None,
             _ => format!("{} has no fields", self.type_name(ty)),
         };
         self.error(name.span, message);
@@ -1096,6 +1286,9 @@ impl Sema<'_> {
 
     /// The name of a `const` field anywhere inside `ty`, including in nested structs.
     fn const_field(&self, ty: Type) -> Option<String> {
+        if let Type::Array(k) = ty {
+            return self.const_field(self.arrays[k].elem);
+        }
         let Type::Struct(i) = ty else {
             return None;
         };
@@ -1121,6 +1314,13 @@ impl Sema<'_> {
                     && let Some((what, name)) = self.local_root(operand)
                 {
                     let message = format!("cannot return the address of {what} '{name}'");
+                    self.error(e.span, message);
+                }
+                if let ExprKind::Slice { base, .. } = &e.kind
+                    && matches!(base.ty, Some(Type::Array(_)))
+                    && let Some((what, name)) = self.local_root(base)
+                {
+                    let message = format!("cannot return a slice of {what} '{name}'");
                     self.error(e.span, message);
                 }
             }
@@ -1189,7 +1389,7 @@ impl Sema<'_> {
             self.recursed = true;
             self.self_call.get_or_insert(name.span);
         }
-        if matches!(sig.ret, Type::Named(_)) {
+        if unknown(sig.ret) {
             return None;
         }
         Some(sig.ret)
@@ -1218,12 +1418,11 @@ impl Sema<'_> {
     /// Checks `e` against the type it must have.
     fn check(&mut self, e: &mut Expr, want: Type) {
         // An unknown type was already reported.
-        if matches!(want, Type::Named(_)) {
+        if unknown(want) {
             return;
         }
         if let Some(got) = self.expr(e, Some(want))
-            && got != want
-            && !self.adds_const(got, want)
+            && !self.converts(got, want)
         {
             let message = format!(
                 "expected {}, found {}",
@@ -1234,11 +1433,20 @@ impl Sema<'_> {
         }
     }
 
-    /// Whether `from` is `*T` and `to` is `*const T`, the one implicit conversion.
+    /// Whether a value of type `from` can be used where `to` is expected.
+    fn converts(&self, from: Type, to: Type) -> bool {
+        from == to || self.adds_const(from, to)
+    }
+
+    /// Whether `from` is `*T` and `to` is `*const T`, or `from` is `[T]` and `to` is
+    /// `[const T]`, the implicit conversions.
     fn adds_const(&self, from: Type, to: Type) -> bool {
         match (from, to) {
             (Type::Ptr(a), Type::Ptr(b)) => {
                 self.pointers[a].to == self.pointers[b].to && self.pointers[b].is_const
+            }
+            (Type::Slice(a), Type::Slice(b)) => {
+                self.slices[a].elem == self.slices[b].elem && self.slices[b].is_const
             }
             _ => false,
         }
@@ -1349,7 +1557,7 @@ impl Sema<'_> {
                     unreachable!("only structs have fields")
                 };
                 let ty = self.structs[i].fields[k].ty;
-                if matches!(ty, Type::Named(_)) {
+                if unknown(ty) {
                     return None;
                 }
                 let value = match &base.value {
@@ -1365,17 +1573,289 @@ impl Sema<'_> {
             }
             ExprKind::Deref { operand } => (self.pointee(operand)?.1.to, None),
             ExprKind::Addr { operand } => (self.addr(operand)?, None),
+            ExprKind::Str(bytes) => {
+                let k = intern(
+                    &mut self.slices,
+                    Slice {
+                        elem: Type::U8,
+                        is_const: true,
+                    },
+                );
+                let value = Value::Slice(ConstSlice::Str(bytes.clone()));
+                (Type::Slice(k), Some(value))
+            }
+            ExprKind::ArrayLit(elems) => {
+                let (ty, elem, len) = self.array_type(span, hint)?;
+                for e in elems.iter_mut() {
+                    self.check(e, elem);
+                }
+                if elems.len() as u64 != len {
+                    let found = elems.len();
+                    self.error(span, format!("expected {len} elements, found {found}"));
+                    return None;
+                }
+                let value = elems
+                    .iter()
+                    .map(|e| e.value.clone())
+                    .collect::<Option<Vec<Value>>>()
+                    .map(Value::Array);
+                (ty, value)
+            }
+            ExprKind::ArrayFill(v) => {
+                let (ty, elem, len) = self.array_type(span, hint)?;
+                self.check(v, elem);
+                let value = v.value.clone().map(|v| Value::Fill(Box::new(v), len));
+                (ty, value)
+            }
+            ExprKind::Index { base, index } => {
+                let Some(ty) = self.expr(base, None) else {
+                    self.check(index, Type::Usize);
+                    return None;
+                };
+                let elem = self.element(base, ty, index)?;
+                let value = match (&base.value, &index.value) {
+                    _ if self.untaken > 0 => None,
+                    (Some(a @ (Value::Array(_) | Value::Fill(..))), Some(i)) => {
+                        Some(a.elem(i.int() as u64).clone())
+                    }
+                    _ => None,
+                };
+                (elem, value)
+            }
+            ExprKind::Slice {
+                base,
+                lo,
+                hi,
+                inclusive,
+            } => self.slice(base, lo.as_deref_mut(), hi.as_deref_mut(), *inclusive)?,
+            ExprKind::Len { base } => {
+                let ty = self.expr(base, None)?;
+                let value = match ty {
+                    // The length is part of the type, but a call in the base still runs.
+                    Type::Array(k) => {
+                        (!has_call(base)).then(|| Value::Int(self.arrays[k].len.into()))
+                    }
+                    Type::Slice(_) => {
+                        if let Some(ctx) = self.const_ctx {
+                            self.error(span, format!("{ctx} cannot read a slice's length"));
+                            return None;
+                        }
+                        None
+                    }
+                    _ => {
+                        let what = self.type_name(ty);
+                        let message = if self.points_to_sequence(ty) {
+                            format!("{what} has no length; dereference it with '*' first")
+                        } else {
+                            format!("{what} has no length")
+                        };
+                        self.error(span, message);
+                        return None;
+                    }
+                };
+                (Type::Usize, value)
+            }
         };
         e.ty = Some(ty);
         e.value = value;
         Some(ty)
     }
 
+    /// The array type an array literal at `span` takes from `hint`, with its element type and
+    /// length.
+    fn array_type(&mut self, span: Span, hint: Option<Type>) -> Option<(Type, Type, u64)> {
+        let ty = hint.expect("untyped literals without a hint are rejected above");
+        let Type::Array(k) = ty else {
+            if !unknown(ty) {
+                let message = format!("expected {}, found array literal", self.type_name(ty));
+                self.error(span, message);
+            }
+            return None;
+        };
+        let Array { elem, len } = self.arrays[k];
+        Some((ty, elem, len))
+    }
+
+    /// Checks `index` into `base`, of type `ty`, and returns the element type.
+    fn element(&mut self, base: &Expr, ty: Type, index: &mut Expr) -> Option<Type> {
+        self.check(index, Type::Usize);
+        let (elem, len) = match ty {
+            Type::Array(k) => (self.arrays[k].elem, Some(self.arrays[k].len)),
+            Type::Slice(k) => {
+                if let Some(ctx) = self.const_ctx {
+                    self.error(base.span, format!("{ctx} cannot read a slice's elements"));
+                    return None;
+                }
+                (self.slices[k].elem, None)
+            }
+            _ => {
+                self.not_sliceable("index", base, ty);
+                return None;
+            }
+        };
+        // An index of the wrong type was reported by `check`.
+        if index.ty != Some(Type::Usize) {
+            return None;
+        }
+        if let (Some(len), Some(i)) = (len, &index.value)
+            && self.untaken == 0
+            && i.int() >= i128::from(len)
+        {
+            let i = i.int();
+            let message = format!("index out of bounds: index {i}, length {len}");
+            self.error(index.span, message);
+            return None;
+        }
+        (!unknown(elem)).then_some(elem)
+    }
+
+    /// Whether `ty` is a pointer to an array or slice, which there's no auto-dereference for.
+    fn points_to_sequence(&self, ty: Type) -> bool {
+        match ty {
+            Type::Ptr(k) => matches!(self.pointers[k].to, Type::Array(_) | Type::Slice(_)),
+            _ => false,
+        }
+    }
+
+    /// Reports indexing or slicing `base`, of type `ty`, which is neither an array nor a slice.
+    fn not_sliceable(&mut self, what: &str, base: &Expr, ty: Type) {
+        if unknown(ty) {
+            return;
+        }
+        let name = self.type_name(ty);
+        let message = if self.points_to_sequence(ty) {
+            format!("cannot {what} {name}; dereference it with '*' first")
+        } else {
+            format!("cannot {what} {name}")
+        };
+        self.error(base.span, message);
+    }
+
+    /// `base[lo..hi]` and the other range forms.
+    fn slice(
+        &mut self,
+        base: &mut Expr,
+        lo: Option<&mut Expr>,
+        hi: Option<&mut Expr>,
+        inclusive: bool,
+    ) -> Typed {
+        // Slicing an array views it where it is, so like `&` it needs a place.
+        let base_place = if base.is_place() {
+            self.place(base, false)
+        } else {
+            match self.expr(base, None) {
+                Some(Type::Array(_)) => {
+                    self.error(base.span, "cannot slice a temporary array");
+                    None
+                }
+                ty => ty.map(|ty| Place { ty, readonly: None }),
+            }
+        };
+        let (lo_span, hi_span) = (lo.as_ref().map(|e| e.span), hi.as_ref().map(|e| e.span));
+        let mut ends = [None, None];
+        let mut typed = true;
+        for (end, e) in ends.iter_mut().zip([lo, hi]) {
+            if let Some(e) = e {
+                self.check(e, Type::Usize);
+                if e.ty == Some(Type::Usize) {
+                    *end = Some(e.value.as_ref().map(Value::int));
+                } else {
+                    typed = false;
+                }
+            }
+        }
+        let [lo, hi] = ends;
+        let base_place = base_place?;
+        // An end of the wrong type was reported by `check`.
+        if !typed {
+            return None;
+        }
+        let (elem, is_const, len) = match base_place.ty {
+            Type::Array(k) => {
+                let a = self.arrays[k];
+                (a.elem, base_place.readonly.is_some(), Some(a.len))
+            }
+            Type::Slice(k) => (self.slices[k].elem, self.slices[k].is_const, None),
+            ty => {
+                self.not_sliceable("slice", base, ty);
+                return None;
+            }
+        };
+        let op = if inclusive { "..=" } else { ".." };
+        if self.untaken == 0 {
+            let len = len.map(i128::from);
+            let (lo_v, hi_v) = (lo.flatten(), hi.flatten());
+            if let (Some(l), Some(h), Some(span)) = (lo_v, hi_v, lo_span)
+                && l > h
+            {
+                self.error(span, format!("slice range {l}{op}{h} starts after it ends"));
+                return None;
+            }
+            let past = |end: i128, n: i128| if inclusive { end >= n } else { end > n };
+            if let (Some(h), Some(n), Some(span)) = (hi_v, len, hi_span)
+                && past(h, n)
+            {
+                self.error(span, format!("slice end {h} out of bounds for length {n}"));
+                return None;
+            }
+            if let (Some(l), Some(n), Some(span), None) = (lo_v, len, lo_span, hi_span)
+                && l > n
+            {
+                self.error(
+                    span,
+                    format!("slice start {l} out of bounds for length {n}"),
+                );
+                return None;
+            }
+        }
+        let ty = Type::Slice(intern(&mut self.slices, Slice { elem, is_const }));
+        let Some(ctx) = self.const_ctx else {
+            return Some((ty, None));
+        };
+        // A constant slice views a global const, which lives for the whole program.
+        let global = match &base.kind {
+            ExprKind::Name(name) => match self.names.get(name) {
+                Some(Name::Const(_)) => Some(name.clone()),
+                _ => None,
+            },
+            _ => None,
+        };
+        let (Some(name), Some(n), Some(value)) = (global, len, base.value.clone()) else {
+            self.error(
+                base.span,
+                format!("{ctx} can only slice a global const array"),
+            );
+            return None;
+        };
+        let n = n as i128;
+        let lo = lo.unwrap_or(Some(0));
+        let hi = match hi {
+            Some(h) if inclusive => h.map(|h| h + 1),
+            Some(h) => h,
+            None => Some(n),
+        };
+        let (Some(lo), Some(hi)) = (lo, hi) else {
+            // An end that isn't constant was already reported.
+            return None;
+        };
+        let value = Value::Slice(ConstSlice::Global {
+            name,
+            ty: base_place.ty,
+            value: Box::new(value),
+            lo: lo as u64,
+            len: (hi - lo) as u64,
+        });
+        Some((ty, Some(value)))
+    }
+
     fn name(&mut self, name: &str, span: Span) -> Typed {
+        if self.local_in_const(name, span) {
+            return None;
+        }
         if let Some(local) = self.locals.get_mut(name) {
             local.used = true;
             // An unknown type was already reported.
-            if matches!(local.ty, Type::Named(_)) {
+            if unknown(local.ty) {
                 return None;
             }
             return Some((local.ty, local.value.clone()));
@@ -1481,6 +1961,11 @@ impl Sema<'_> {
         self.check_global(i);
         let slot = &self.globals[i];
         match &slot.state {
+            _ if slot.declared == Eval::InProgress => {
+                let message = format!("global const '{}' depends on itself", slot.name);
+                self.error(span, message);
+                None
+            }
             GlobalState::Done(value) => value.clone().map(|v| (slot.ty, Some(v))),
             GlobalState::InProgress => {
                 let message = format!("global const '{}' depends on itself", slot.name);
@@ -1522,7 +2007,7 @@ impl Sema<'_> {
                 span,
             )?)),
             Some(Value::Float(v)) => Some(Value::Float(-v)),
-            Some(Value::Struct(_)) => unreachable!("structs are not signed"),
+            Some(_) => unreachable!("only numbers are negated"),
             None => None,
         };
         Some((ty, value))
@@ -1560,22 +2045,27 @@ impl Sema<'_> {
         };
         self.recursed = then_rec && els_rec;
         let (tt, et) = (tt?, et?);
-        if tt != et {
-            let message = format!(
-                "'if' branches have different types: {} and {}",
-                self.type_name(tt),
-                self.type_name(et)
-            );
-            self.error(els.span, message);
-            return None;
-        }
+        // With an expected type, each branch converts to it on its own.
+        let ty = match hint {
+            _ if tt == et => tt,
+            Some(want) if self.converts(tt, want) && self.converts(et, want) => want,
+            _ => {
+                let message = format!(
+                    "'if' branches have different types: {} and {}",
+                    self.type_name(tt),
+                    self.type_name(et)
+                );
+                self.error(els.span, message);
+                return None;
+            }
+        };
         let value = match taken {
             _ if self.untaken > 0 => None,
             Some(1) => then.value.clone(),
             Some(_) => els.value.clone(),
             None => None,
         };
-        Some((tt, value))
+        Some((ty, value))
     }
 
     fn match_expr(
@@ -1596,21 +2086,30 @@ impl Sema<'_> {
         let (ty, mut all_recursed) =
             self.branch(&mut arms[first].body, hint, skipped(first), recursed);
         let mut mismatch = false;
+        // With an expected type, each arm converts to it on its own.
+        let mut result = ty;
         for (i, arm) in arms.iter_mut().enumerate() {
             if i == first {
                 continue;
             }
-            let hint = match ty {
+            let arm_hint = match ty {
                 Some(ty) => Some(ty),
                 // Checking an untyped arm without a type would only repeat the first error.
                 None if untyped(&arm.body) => continue,
                 None => hint,
             };
-            let (t, arm_recursed) = self.branch(&mut arm.body, hint, skipped(i), recursed);
+            let (t, arm_recursed) = self.branch(&mut arm.body, arm_hint, skipped(i), recursed);
             all_recursed &= arm_recursed;
             if let (Some(ty), Some(t)) = (ty, t)
                 && t != ty
             {
+                if let Some(want) = hint
+                    && self.converts(ty, want)
+                    && self.converts(t, want)
+                {
+                    result = Some(want);
+                    continue;
+                }
                 let message = format!(
                     "'match' arms have different types: {} and {}",
                     self.type_name(ty),
@@ -1621,7 +2120,7 @@ impl Sema<'_> {
             }
         }
         self.recursed = all_recursed;
-        let ty = ty?;
+        let ty = result?;
         if mismatch {
             return None;
         }
@@ -1653,7 +2152,12 @@ impl Sema<'_> {
             }
         }
         let ty = ty?;
-        if ty.is_float() || matches!(ty, Type::Struct(_) | Type::Ptr(_)) {
+        if ty.is_float()
+            || matches!(
+                ty,
+                Type::Struct(_) | Type::Ptr(_) | Type::Array(_) | Type::Slice(_)
+            )
+        {
             let message = format!("cannot match on {}", self.type_name(ty));
             self.error(scrutinee.span, message);
             return None;
@@ -1852,8 +2356,7 @@ impl Sema<'_> {
         } else if op.is_comparison() {
             let (lt, rt) = self.operands(lhs, rhs, None)?;
             let equality = matches!(op, BinOp::Eq | BinOp::Ne);
-            let allowed =
-                lt.is_integer() || lt.is_float() || (equality && !matches!(lt, Type::Struct(_)));
+            let allowed = lt.is_integer() || lt.is_float() || (equality && !is_aggregate(lt));
             // `*T` and `*const T` compare as addresses.
             let same =
                 lt == rt || (equality && (self.adds_const(lt, rt) || self.adds_const(rt, lt)));
@@ -2122,7 +2625,7 @@ impl Sema<'_> {
                 }
                 Value::Int(r)
             }
-            (Value::Struct(_), _) => unreachable!("structs don't convert"),
+            _ => unreachable!("only numbers convert"),
         }
     }
 }
@@ -2158,7 +2661,14 @@ fn class(ty: Type) -> Option<Class> {
         Type::F32 => Class::Float(24),
         Type::F64 => Class::Float(53),
         Type::Bool => Class::Bool,
-        Type::Void | Type::Named(_) | Type::Enum(_) | Type::Struct(_) | Type::Ptr(_) => {
+        Type::Void
+        | Type::Named(_)
+        | Type::Enum(_)
+        | Type::Struct(_)
+        | Type::Ptr(_)
+        | Type::Array(_)
+        | Type::Slice(_)
+        | Type::ArrayExpr(_) => {
             return None;
         }
     })
@@ -2169,7 +2679,7 @@ fn class(ty: Type) -> Option<Class> {
 /// if it needs `as!`.
 fn conversion(from: Type, to: Type) -> Option<Conversion> {
     // Not even to the same type.
-    if matches!(from, Type::Struct(_) | Type::Ptr(_)) {
+    if is_aggregate(from) || matches!(from, Type::Ptr(_)) {
         return None;
     }
     if from == to {
@@ -2213,7 +2723,8 @@ fn arithmetic(op: BinOp, ty: Type) -> bool {
     ty.is_integer() || (ty.is_float() && op != BinOp::Rem)
 }
 
-/// Whether `e` is built only from number literals, so its type must come from context.
+/// Whether `e` is built only from number literals, or is an array literal, so its type must come
+/// from context.
 fn untyped(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) => true,
@@ -2224,8 +2735,14 @@ fn untyped(e: &Expr) -> bool {
         ExprKind::Binary { op, lhs, rhs, .. } => op.is_arithmetic() && untyped(lhs) && untyped(rhs),
         ExprKind::If { then, els, .. } => untyped(then) && untyped(els),
         ExprKind::Match { arms, .. } => arms.iter().all(|a| untyped(&a.body)),
+        ExprKind::ArrayLit(_) | ExprKind::ArrayFill(_) => true,
         _ => false,
     }
+}
+
+/// Whether `ty` is a struct, array or slice, which no operator applies to.
+fn is_aggregate(ty: Type) -> bool {
+    matches!(ty, Type::Struct(_) | Type::Array(_) | Type::Slice(_))
 }
 
 fn is_unsigned(ty: Type) -> bool {
@@ -2251,5 +2768,46 @@ fn has_float(e: &Expr) -> bool {
         ExprKind::If { then, els, .. } => has_float(then) || has_float(els),
         ExprKind::Match { arms, .. } => arms.iter().any(|a| has_float(&a.body)),
         _ => false,
+    }
+}
+
+/// Whether `ty` is an unknown name or an array type whose length had an error, which was
+/// already reported, so later checks skip it.
+fn unknown(ty: Type) -> bool {
+    matches!(ty, Type::Named(_) | Type::ArrayExpr(_))
+}
+
+/// Whether evaluating `e` calls a function.
+fn has_call(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Call { .. } | ExprKind::Builtin { .. } => true,
+        ExprKind::Int(_)
+        | ExprKind::Float(_)
+        | ExprKind::Char(_)
+        | ExprKind::Str(_)
+        | ExprKind::Bool(_)
+        | ExprKind::Name(_)
+        | ExprKind::Variant { .. } => false,
+        ExprKind::Unary { operand, .. }
+        | ExprKind::Cast { operand, .. }
+        | ExprKind::Deref { operand }
+        | ExprKind::Addr { operand }
+        | ExprKind::ArrayFill(operand)
+        | ExprKind::Field { base: operand, .. }
+        | ExprKind::Len { base: operand } => has_call(operand),
+        ExprKind::Binary { lhs, rhs, .. }
+        | ExprKind::Index {
+            base: lhs,
+            index: rhs,
+        } => has_call(lhs) || has_call(rhs),
+        ExprKind::If { cond, then, els } => has_call(cond) || has_call(then) || has_call(els),
+        ExprKind::Match { scrutinee, arms } => {
+            has_call(scrutinee) || arms.iter().any(|a| has_call(&a.body))
+        }
+        ExprKind::StructLit { fields, .. } => fields.iter().any(|f| has_call(&f.value)),
+        ExprKind::ArrayLit(elems) => elems.iter().any(has_call),
+        ExprKind::Slice { base, lo, hi, .. } => {
+            has_call(base) || [lo, hi].into_iter().flatten().any(|e| has_call(e))
+        }
     }
 }

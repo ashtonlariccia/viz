@@ -1,4 +1,4 @@
-use crate::ast::{Pointer, Type, UnaryOp, Value};
+use crate::ast::{Array, Pointer, Slice, Type, UnaryOp, Value};
 
 pub struct Program {
     pub funcs: Vec<Func>,
@@ -7,12 +7,16 @@ pub struct Program {
     pub enums: Vec<Enum>,
     /// Indexed by `Type::Struct`.
     pub structs: Vec<Struct>,
-    /// Every struct index, each after the structs it contains by value.
-    pub struct_order: Vec<usize>,
     /// Indexed by `Type::Ptr`.
     pub pointers: Vec<Pointer>,
-    /// Indexed by `Root::Global`.
+    /// Indexed by `Type::Array`.
+    pub arrays: Vec<Array>,
+    /// Indexed by `Type::Slice`.
+    pub slices: Vec<Slice>,
+    /// Indexed by `Root::Global`, each after the globals its value points into.
     pub globals: Vec<Global>,
+    /// The bytes of every string literal, each once.
+    pub strings: Vec<Vec<u8>>,
 }
 
 pub struct Enum {
@@ -28,12 +32,19 @@ pub struct Struct {
     pub fields: Vec<(String, Type)>,
 }
 
-/// Where a place starts, then a field inside it through nested structs: `fields` holds the field
-/// index at each level.
+/// Where a place starts, then a path of fields and array elements inside it.
 #[derive(Clone)]
 pub struct Place {
     pub root: Root,
-    pub fields: Vec<usize>,
+    pub path: Vec<Step>,
+}
+
+#[derive(Clone, Copy)]
+pub enum Step {
+    /// A field, by index in its struct.
+    Field(usize),
+    /// An element of an array, at the index in the temporary, which is in bounds.
+    Index(Temp),
 }
 
 #[derive(Clone, Copy)]
@@ -43,9 +54,14 @@ pub enum Root {
     Deref(Temp),
     /// An index into `Program::globals`.
     Global(usize),
+    /// An element of the slice in `slice`, at the index in `index`, which is in bounds.
+    Elem {
+        slice: Temp,
+        index: Temp,
+    },
 }
 
-/// A global const whose address is taken, so it needs storage.
+/// A global const whose address is taken or that is sliced, so it needs storage.
 pub struct Global {
     pub name: String,
     pub ty: Type,
@@ -115,6 +131,7 @@ pub enum Inst {
         rhs: Temp,
     },
     /// Converts `src` to the type of `dst`. Integer targets wrap; float to integer saturates.
+    /// Also `*T` to `*const T` and `[T]` to `[const T]`.
     Cast {
         dst: Temp,
         src: Temp,
@@ -126,6 +143,23 @@ pub enum Inst {
     },
     /// `@debug`: prints the value and a newline to stdout.
     Debug {
+        src: Temp,
+    },
+    /// Sets every element of array `dst` to `src`.
+    Fill {
+        dst: Temp,
+        src: Temp,
+    },
+    /// The slice of elements `lo..hi` of `src`, an array or slice place. The range is in bounds.
+    Slice {
+        dst: Temp,
+        src: Place,
+        lo: Temp,
+        hi: Temp,
+    },
+    /// The length of slice `src`.
+    Len {
+        dst: Temp,
         src: Temp,
     },
 }
@@ -153,6 +187,23 @@ pub enum Term {
         then: BlockId,
         els: BlockId,
     },
-    /// Division by zero.
-    Trap,
+    Trap(Trap),
+}
+
+#[derive(Clone, Copy)]
+pub enum Trap {
+    DivZero,
+    /// An index that is not below the length. Both are `usize`.
+    Index {
+        index: Temp,
+        len: Temp,
+    },
+    /// A slice range that is reversed or past the length, as written: `lo..hi`, or `lo..=hi`
+    /// if `inclusive`. All three are `usize`.
+    Slice {
+        lo: Temp,
+        hi: Temp,
+        len: Temp,
+        inclusive: bool,
+    },
 }

@@ -62,6 +62,7 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
     let src = fs::read_to_string(file).unwrap();
     let mut exit_code = None;
     let mut trap = false;
+    let mut trap_message = None;
     let mut stdout = None;
     let mut want = Vec::new();
     for line in src.lines() {
@@ -74,6 +75,9 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
             exit_code = Some(code.map_err(|e| format!("bad 'expect:' header: {e}"))?);
         } else if header == "trap" {
             trap = true;
+        } else if let Some(message) = header.strip_prefix("trap:") {
+            trap = true;
+            trap_message = Some(message.trim().to_string());
         } else if let Some(line) = header.strip_prefix("stdout:") {
             let out: &mut String = stdout.get_or_insert_default();
             out.push_str(line.trim());
@@ -123,6 +127,13 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
     if trap {
         if run.status.signal() != Some(SIGABRT) || !run_stderr.starts_with("vz: trap: ") {
             return Err(format!("expected a trap, got {}\n{run_stderr}", run.status));
+        }
+        if let Some(message) = trap_message
+            && run_stderr != format!("vz: trap: {message}\n")
+        {
+            return Err(format!(
+                "expected trap message {message:?}, got {run_stderr:?}"
+            ));
         }
     } else if run.status.code() != exit_code {
         return Err(format!(
@@ -205,7 +216,7 @@ struct Kind {
     global: &'static str,
 }
 
-const KINDS: [Kind; 9] = [
+const KINDS: [Kind; 13] = [
     Kind {
         ty: "i32",
         var: "i",
@@ -248,7 +259,19 @@ const KINDS: [Kind; 9] = [
         local: "cp",
         global: "&GI",
     },
-    // Untyped literals take their type from context, a path of their own.
+    Kind {
+        ty: "[i32, 2]",
+        var: "a",
+        local: "ca",
+        global: "GA",
+    },
+    Kind {
+        ty: "[const i32]",
+        var: "sl",
+        local: "csl",
+        global: "GSL",
+    },
+    // Literals, a path of their own: numbers and array literals take their type from context.
     Kind {
         ty: "i32",
         var: "3",
@@ -261,6 +284,18 @@ const KINDS: [Kind; 9] = [
         local: "2.5",
         global: "2.5",
     },
+    Kind {
+        ty: "[i32, 2]",
+        var: "[1, 2]",
+        local: "[1, 2]",
+        global: "[1, 2]",
+    },
+    Kind {
+        ty: "[const u8]",
+        var: "\"ab\"",
+        local: "\"ab\"",
+        global: "\"ab\"",
+    },
 ];
 
 const BINARY: [&str; 13] = [
@@ -269,7 +304,7 @@ const BINARY: [&str; 13] = [
 const UNARY: [&str; 4] = ["-", "!", "*", "&"];
 const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
 const CASTS: [&str; 2] = ["as", "as!"];
-const TARGETS: [&str; 8] = [
+const TARGETS: [&str; 10] = [
     "i32",
     "u8",
     "f64",
@@ -278,6 +313,8 @@ const TARGETS: [&str; 8] = [
     "Point",
     "*i32",
     "*const i32",
+    "[i32, 2]",
+    "[const i32]",
 ];
 
 const MATRIX_DECLS: &str = "\
@@ -289,6 +326,8 @@ const GF: f64 = 1.5;
 const GB: bool = true;
 const GE: Mode = Mode::Write;
 const GS: Point = Point { x: 1, y: 2 };
+const GA: [i32, 2] = [1, 2];
+const GSL: [const i32] = GA[..];
 ";
 
 const MATRIX_LOCALS: &str = "\
@@ -299,6 +338,8 @@ const MATRIX_LOCALS: &str = "\
     var e: Mode = Mode::Write;
     var s: Point = Point { x: 1, y: 2 };
     var p: *i32 = &i;
+    var a: [i32, 2] = [1, 2];
+    var sl: [const i32] = a[..];
     const ci: i32 = 7;
     const cu: u8 = 200;
     const cf: f64 = 1.5;
@@ -306,6 +347,8 @@ const MATRIX_LOCALS: &str = "\
     const ce: Mode = Mode::Write;
     const cs: Point = Point { x: 1, y: 2 };
     const cp: *i32 = &i;
+    const ca: [i32, 2] = [1, 2];
+    const csl: [const i32] = a[..];
 ";
 
 /// Every operator against every type kind, in four contexts: runtime operands, folded local

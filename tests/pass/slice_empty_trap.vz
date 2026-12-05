@@ -1,0 +1,11 @@
+// trap: index out of bounds: index 0, length 0
+// stdout: 0
+// stdout: []
+// A slice without an initializer is empty, and any index traps.
+run main() -> u8 {
+    var s: [i32];
+    @debug(s.len());
+    @debug(s);
+    @debug(s[0]);
+    return 0;
+}

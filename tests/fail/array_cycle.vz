@@ -1,0 +1,20 @@
+// error: 5:18
+// error: 8:18
+// error: 14:18
+// A cycle through an array length is reported, like a cycle between global consts.
+const N: usize = M.len();
+const M: [i32, N] = [0, ..];
+
+const G: usize = Holder {}.items.len();
+
+struct Holder { items: [i32, G] }
+
+enum Size: [u8, K] { Small }
+
+const K: usize = Size::Small as usize;
+
+run main() -> u8 {
+    var h: Holder;
+    @debug(h);
+    return 0;
+}

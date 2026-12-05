@@ -1,0 +1,43 @@
+// error: 11:12
+// error: 15:12
+// error: 20:12
+// error: 25:12
+// error: 30:12
+// Returning a slice of a local array or a by-value array parameter would dangle.
+struct Buf { data: [u8, 4] }
+
+fn local() -> [const u8] {
+    var buf: [u8, 4];
+    return buf[..];
+}
+
+fn param(arr: [u8, 4]) -> [const u8] {
+    return arr[1..];
+}
+
+fn field() -> [u8] {
+    var b: Buf;
+    return b.data[..2];
+}
+
+fn element() -> *u8 {
+    var buf: [u8, 4];
+    return &buf[1];
+}
+
+fn nested() -> [const u8] {
+    var grid: [[u8, 2], 2];
+    return grid[1][..];
+}
+
+fn fine(xs: [u8]) -> [u8] {
+    return xs[1..];
+}
+
+fn literal() -> [const u8] {
+    return "fine";
+}
+
+run main() -> u8 {
+    return 0;
+}

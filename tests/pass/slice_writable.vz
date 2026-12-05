@@ -1,0 +1,66 @@
+// expect: 0
+// stdout: [1, 50, 3]
+// stdout: 50
+// stdout: [1, 50, 7]
+// stdout: 58
+// stdout: [9, 50, 7]
+// stdout: [9, 50, 7, 0]
+// stdout: 2
+// stdout: 3
+// Writing through `[T]`, sharing between slices, and `[T]` to `[const T]`.
+fn total(xs: [const i32]) -> i32 {
+    var sum: i32;
+    var i: usize;
+    while (i < xs.len()) : (i += 1) {
+        sum += xs[i];
+    }
+    return sum;
+}
+
+fn set_last(xs: [i32], v: i32) -> void {
+    xs[xs.len() - 1] = v;
+}
+
+fn view(xs: [i32]) -> [const i32] {
+    return xs;
+}
+
+fn pick(c: bool, a: [i32], b: [const i32]) -> [const i32] {
+    return if (c) a else b;
+}
+
+run main() -> u8 {
+    var a: [i32, 3] = [1, 2, 3];
+    const s: [i32] = a[..];
+    const t: [i32] = a[1..];
+    // Two slices of one array see each other's writes.
+    t[0] = 50;
+    @debug(a);
+    @debug(s[1]);
+    set_last(s, 7);
+    @debug(a);
+    @debug(total(s));
+    // A `const` binding of a `[T]` still writes through.
+    const first: *i32 = &s[0];
+    *first = 9;
+    @debug(view(s));
+    var b: [i32, 4];
+    b[..3][0] = 9;
+    var c: [i32] = b[1..];
+    c[0] = 50;
+    c = c[1..];
+    c[0] = 7;
+    @debug(b);
+    // Each branch converts on its own when there's an expected type.
+    const k: [const i32] = a[1..];
+    const chosen: [const i32] = if (b[0] == 9) s[..2] else k;
+    @debug(chosen.len());
+    var x: i32 = 1;
+    const y: i32 = 2;
+    const pp: *const i32 = match (x) {
+        1 => &x,
+        else => &y,
+    };
+    @debug(*pp + pick(true, s, k).len() as! i32 - 1);
+    return 0;
+}

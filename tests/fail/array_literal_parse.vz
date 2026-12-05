@@ -1,0 +1,15 @@
+// error: 8:30
+// error: 9:34
+// error: 10:13
+// error: 11:13
+// error: 13:18
+// `[]`, `[a, b, ..]`, `[const T, N]`, and `x[lo..=]` don't parse.
+run main() -> u8 {
+    const empty: [i32, 1] = [];
+    const two: [i32, 4] = [1, 2, ..];
+    var c: [const i32, 2];
+    var v: [void, 2];
+    const a: [i32, 2] = [1, 2];
+    @debug(a[0..=]);
+    return 0;
+}

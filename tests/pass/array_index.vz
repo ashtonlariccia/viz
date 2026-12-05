@@ -1,0 +1,50 @@
+// expect: 42
+// stdout: [10, 2, 3]
+// stdout: [10, 7, 3]
+// stdout: [10, 7, 99]
+// stdout: 6
+// stdout: [[0, 0, 0], [0, 0, 5]]
+// stdout: [10, 7, 100]
+// stdout: Line { points: [Point { x: 0, y: 0 }, Point { x: 0, y: 0 }, Point { x: 0, y: 3 }] }
+// stdout: Line { points: [Point { x: 4, y: 0 }, Point { x: 0, y: 0 }, Point { x: 0, y: 3 }] }
+// stdout: 30
+// stdout: 2
+// Reading and writing elements, through names, fields, pointers and nested arrays.
+struct Point { x: i32, y: i32 }
+
+struct Line { points: [Point, 3] }
+
+const TABLE: [i32, 4] = [10, 20, 30, 40];
+const THIRD: i32 = TABLE[2];
+
+fn bump(p: *[i32, 3], i: usize) -> void {
+    *p[i] += 1;
+}
+
+run main() -> u8 {
+    var a: [i32, 3] = [1, 2, 3];
+    a[0] = 10;
+    @debug(a);
+    var i: usize = 1;
+    a[i] += 5;
+    @debug(a);
+    const p: *i32 = &a[2];
+    *p = 99;
+    @debug(a);
+    @debug(a[0] - a[1] + a[i - 1] - 7);
+    var grid: [[i32, 3], 2];
+    grid[1][2] = 5;
+    @debug(grid);
+    bump(&a, 2);
+    @debug(a);
+    var line: Line;
+    line.points[2].y = 3;
+    @debug(line);
+    const lp: *Line = &line;
+    *lp.points[0].x = 4;
+    @debug(line);
+    @debug(THIRD);
+    const n: u8 = 2;
+    @debug(TABLE[n as usize] / 10 - 1);
+    return (a[1] + grid[1][2] + 30) as! u8;
+}

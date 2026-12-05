@@ -3,8 +3,8 @@
 Viz is a low-level, general-purpose language aiming for a middle ground between C, Rust and Zig.
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a native binary.
 
-**Current version: v0.4.2** (pointers). The long-term priority is runtime speed; for now the
-priority is a small, precise spec.
+**Current version: v0.4.3** (arrays, slices and strings). The long-term priority is runtime
+speed; for now the priority is a small, precise spec.
 
 ## Example
 
@@ -21,24 +21,29 @@ fn grow(item: *Item, by: f64) -> void {
     *item.size *= by;                        // (*item).size
 }
 
-run main() -> u8 {
-    var total: i64;
-    var i: i32;
-    while (i < 4) : (i += 1) {
-        total += i as i64 * 10;
+fn total(counts: [const i64]) -> i64 {
+    var sum: i64;
+    var i: usize;
+    while (i < counts.len()) : (i += 1) {
+        sum += counts[i];
     }
-    @debug(total);                           // 60
-    var item: Item = Item { count: total };
+    return sum;
+}
+
+run main() -> u8 {
+    var counts: [i64, 4] = [0, 10, 20, 30];
+    @debug(total(counts[..]));               // 60
+    var item: Item = Item { count: total(counts[1..]) };
     item.shape = Shape::Square;
     grow(&item, 2.0);
     @debug(item);                            // Item { shape: Square, size: 5.0, count: 60 }
     @debug(item.count as! f64 * item.size);  // 300.0
-    const label: u8 = match (item.shape) {
-        Shape::Circle => 0,
-        Shape::Square => 4,
+    const label: [const u8] = match (item.shape) {
+        Shape::Circle => "circle",
+        Shape::Square => "square",
     };
-    @debug(label);                           // 4
-    return total as! u8;                     // exit code 60
+    @debug(label);                           // square
+    return item.count as! u8;                // exit code 60
 }
 ```
 
@@ -67,12 +72,17 @@ run main() -> u8 {
   `*p` dereferences, with `*p.x` meaning `(*p).x`. There's no null, so every pointer is initialized,
   and no pointer arithmetic or casts. `*T` converts to `*const T` implicitly, and returning the
   address of a local is an error.
+- **Arrays** `[T, N]` are values that copy whole, with literals (`[1, 2, 3]`, `[0, ..]`) and defaults
+  for every element. **Slices** `[T]` and `[const T]` view part of an array (`a[1..3]`, `a[..]`) without
+  copying it. Indexing and slicing are bounds-checked, at compile time when the index is known and with
+  a trap otherwise, and `.len()` gives the length.
+- **Strings** are string literals of type `[const u8]`, with escapes (`\n`, `\x41`) and UTF-8 inside.
 - **Static checks:** shadowing is banned, naming rules are enforced, and every path of a non-void
   function must return. Warnings cover unused variables, ignored return values, unreachable code,
   unconditional recursion and lossy constants.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: strings, arrays, and calling C. See the specs for what's planned.
+Not yet: `undef`, heap memory, modules, and calling C. See the specs for what's planned.
 
 ## Specs
 
@@ -87,6 +97,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.4.md`](v0.4.md) | `match` |
 | [`v0.4.1.md`](v0.4.1.md) | Enums and structs |
 | [`v0.4.2.md`](v0.4.2.md) | Pointers |
+| [`v0.4.3.md`](v0.4.3.md) | Arrays, slices and strings |
 
 ## Building
 

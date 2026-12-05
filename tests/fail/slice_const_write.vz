@@ -1,0 +1,35 @@
+// warning: 18:11
+// error: 18:22
+// error: 19:5
+// error: 25:5
+// error: 26:5
+// error: 27:10
+// warning: 28:11
+// error: 28:22
+// warning: 31:11
+// error: 31:28
+// error: 33:5
+// `[const T]` can't be written through, and never converts to `[T]`.
+fn fill(xs: [i32]) -> void {
+    xs[0] = 1;
+}
+
+fn params(arr: [i32, 2], xs: [const i32]) -> void {
+    const s: [i32] = arr[..];
+    xs[0] = 2;
+}
+
+run main() -> u8 {
+    const fixed: [i32, 2] = [1, 2];
+    const view: [const i32] = fixed[..];
+    view[0] = 5;
+    view[1] += 1;
+    fill(view);
+    const s: [i32] = fixed[..];
+    var a: [i32, 2];
+    const p: *const [i32, 2] = &a;
+    const through: [i32] = *p[..];
+    params(a, a[..]);
+    fixed[0] = 3;
+    return 0;
+}

@@ -1,0 +1,45 @@
+// expect: 0
+// stdout: [1, 2, 3]
+// stdout: [[1, 2], [3, 4]]
+// stdout: [1.5, -0.25]
+// stdout: [Red, Blue]
+// stdout: [true, false]
+// stdout: [2, 3]
+// stdout: [104, 105]
+// stdout: hi
+// stdout: hi
+// stdout: [hi, yo]
+// stdout: Named { name: ok, scores: [9, 8] }
+// stdout: [[1, 2], [3, 4]]
+// @debug of arrays, nested arrays, slices, and u8 slices as text.
+enum Color: u8 { Red, Blue }
+
+struct Named {
+    name: [const u8],
+    scores: [u8, 2],
+}
+
+run main() -> u8 {
+    var a: [i32, 3] = [1, 2, 3];
+    @debug(a);
+    const nested: [[i64, 2], 2] = [[1, 2], [3, 4]];
+    @debug(nested);
+    const floats: [f32, 2] = [1.5, -0.25];
+    @debug(floats);
+    const colors: [Color, 2] = [Color::Red, Color::Blue];
+    @debug(colors);
+    const flags: [bool, 2] = [true, false];
+    @debug(flags);
+    @debug(a[1..]);
+    // A byte array prints numbers; a byte slice prints text.
+    var bytes: [u8, 2] = ['h', 'i'];
+    @debug(bytes);
+    @debug(bytes[..]);
+    const view: [const u8] = bytes[..];
+    @debug(view);
+    const words: [[const u8], 2] = ["hi", "yo"];
+    @debug(words);
+    @debug(Named { name: "ok", scores: [9, 8] });
+    @debug(nested[..]);
+    return 0;
+}

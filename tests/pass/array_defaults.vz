@@ -1,0 +1,39 @@
+// expect: 0
+// stdout: [0, 0, 0]
+// stdout: [0.0, 0.0]
+// stdout: [false, false]
+// stdout: [Point { x: 0, y: 7 }, Point { x: 0, y: 7 }]
+// stdout: [Green, Green, Green]
+// stdout: [[0, 0], [0, 0]]
+// stdout: 0
+// stdout: Holder { items: [0, 0], name: , tag: Green }
+// An array without an initializer gets its element type's default.
+enum Color: u8 { Red, Green, default Green }
+
+struct Point { x: i32, y: i32 = 7 }
+
+struct Holder {
+    items: [u8, 2],
+    name: [const u8],
+    tag: Color,
+}
+
+run main() -> u8 {
+    var ints: [i32, 3];
+    var floats: [f64, 2];
+    var bools: [bool, 2];
+    var points: [Point, 2];
+    var colors: [Color, 3];
+    var nested: [[i64, 2], 2];
+    var slices: [[const u8], 2];
+    var holder: Holder;
+    @debug(ints);
+    @debug(floats);
+    @debug(bools);
+    @debug(points);
+    @debug(colors);
+    @debug(nested);
+    @debug(slices[1].len());
+    @debug(holder);
+    return 0;
+}

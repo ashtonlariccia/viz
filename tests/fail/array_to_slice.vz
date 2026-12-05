@@ -1,0 +1,14 @@
+// error: 11:18
+// warning: 12:11
+// error: 12:28
+// An array never becomes a slice implicitly.
+fn total(xs: [const i32]) -> i32 {
+    return xs[0];
+}
+
+run main() -> u8 {
+    const a: [i32, 3] = [1, 2, 3];
+    @debug(total(a));
+    const s: [const i32] = a;
+    return 0;
+}

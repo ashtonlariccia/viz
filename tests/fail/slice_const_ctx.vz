@@ -1,0 +1,21 @@
+// error: 7:20
+// error: 8:19
+// error: 10:26
+// error: 12:19
+// Constants can't read slices, and can slice only a global const array.
+const NAME: [const u8] = "abc";
+const LEN: usize = NAME.len();
+const FIRST: u8 = NAME[0];
+const ARR: [u8, 3] = [1, 2, 3];
+const PART: [const u8] = NAME[1..];
+const OK: [const u8] = ARR[1..];
+const BAD: [u8] = ARR[..];
+
+struct Point { x: i32 }
+
+const P: Point = Point { x: 1 };
+
+run main() -> u8 {
+    @debug(LEN);
+    return 0;
+}

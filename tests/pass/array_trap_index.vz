@@ -1,0 +1,14 @@
+// trap: index out of bounds: index 7, length 6
+// stdout: before
+// An index that isn't known at compile time is checked at runtime.
+fn pick() -> usize {
+    return 7;
+}
+
+run main() -> u8 {
+    var nums: [i32, 6];
+    @debug("before");
+    nums[pick()] = 1;
+    @debug(nums);
+    return 0;
+}

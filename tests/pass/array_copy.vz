@@ -1,0 +1,42 @@
+// expect: 0
+// stdout: [1, 2, 3]
+// stdout: [9, 2, 3]
+// stdout: [1, 2, 3]
+// stdout: [1, 2, 8]
+// stdout: [1, 2, 3]
+// stdout: [5, 2, 3]
+// stdout: Box { items: [1, 2] }
+// stdout: Box { items: [7, 2] }
+// Arrays are values: assigning, passing and returning copy every element.
+struct Box { items: [i32, 2] }
+
+fn change(a: [i32, 3]) -> [i32, 3] {
+    var copy: [i32, 3] = a;
+    copy[2] = 8;
+    return copy;
+}
+
+fn same(a: [i32, 3]) -> [i32, 3] {
+    return a;
+}
+
+run main() -> u8 {
+    var a: [i32, 3] = [1, 2, 3];
+    var b: [i32, 3] = a;
+    b[0] = 9;
+    @debug(a);
+    @debug(b);
+    const c: [i32, 3] = change(a);
+    @debug(a);
+    @debug(c);
+    var d: [i32, 3] = same(a);
+    d[0] = 5;
+    @debug(a);
+    @debug(d);
+    var box: Box = Box { items: [1, 2] };
+    var other: Box = box;
+    other.items[0] = 7;
+    @debug(box);
+    @debug(other);
+    return 0;
+}

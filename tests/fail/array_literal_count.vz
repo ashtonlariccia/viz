@@ -1,0 +1,18 @@
+// warning: 12:11
+// error: 12:27
+// warning: 13:11
+// error: 13:28
+// error: 14:12
+// warning: 15:11
+// error: 15:24
+// warning: 16:11
+// error: 16:26
+// Array literals must list exactly as many elements as the type says, and need a type.
+run main() -> u8 {
+    const few: [i32, 3] = [1, 2];
+    const many: [i32, 2] = [1, 2, 3];
+    @debug([1, 2]);
+    const wrong: i32 = [1];
+    const slice: [i32] = [1, 2];
+    return 0;
+}
