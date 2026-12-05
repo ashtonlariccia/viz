@@ -8,8 +8,8 @@ the full pipeline end to end.
 
 - `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, `v0.2.1.md` adds the
   temporary `@debug` builtin on top of that, `v0.3.md` adds casts and floats, `v0.4.md` adds `match`,
-  `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, and `v0.4.3.md` adds arrays, slices and
-  strings (its `undef` section is pending).
+  `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, and `v0.4.3.md` adds arrays, slices,
+  strings and `undef`.
   They win over this file, over comments, and over your own ideas.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
   Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
@@ -113,7 +113,8 @@ C silently breaks several v0 rules. The generated code must work around each one
 ## Diagnostics
 
 - Format: `file.vz:LINE:COL: error: message`, then the source line, then a `^` under the column.
-  Warnings use `warning:`. Lines and columns are 1-based. Columns count bytes; source outside
+  Warnings use `warning:`. A note (`note:`, same shape) points at a related place and is printed right after
+  the error it belongs to. Lines and columns are 1-based. Columns count bytes; source outside
   comments is ASCII, so bytes equal characters.
 - Report every error within a phase, then stop before the next phase.
 - Warnings never fail the build. v0 warnings: unused variable, ignored non-void return value,
@@ -129,6 +130,7 @@ Every feature lands with tests. Each test is a `.vz` file with a header comment:
 // expect: 42            tests/pass: must compile, run, and exit with 42
 // error: 3:14           tests/fail: must be rejected with an error at line 3, col 14
 // warning: 5:9          optional, in either folder: a warning must appear here
+// note: 2:9             optional, in either folder: a note must appear here
 // trap                  tests/pass: must compile, then abort at runtime with a trap
 // trap: index out of bounds: index 7, length 6
 //                       the same, and the trap message must be exactly this

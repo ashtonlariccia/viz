@@ -1,0 +1,25 @@
+// error: 12:16
+// error: 13:16
+// error: 14:15
+// error: 15:17
+// error: 16:17
+// An `undef` array must hold numbers: a garbage bool, enum, pointer or struct isn't harmless.
+struct Point { x: i32 }
+
+enum Mode: u8 { Read, Write }
+
+run main() -> u8 {
+    var flags: [bool, 4] = undef;
+    var modes: [[Mode, 2], 2] = undef;
+    var ptrs: [*i32, 2] = undef;
+    var points: [Point, 2] = undef;
+    var slices: [[const u8], 2] = undef;
+    var fine: [[i64, 2], 2] = undef;
+    @debug(flags[0]);
+    @debug(modes[0]);
+    @debug(*(ptrs[0]));
+    @debug(points[0]);
+    @debug(slices[0]);
+    @debug(fine[0]);
+    return 0;
+}

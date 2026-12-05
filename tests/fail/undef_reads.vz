@@ -1,0 +1,100 @@
+// error: 33:12
+// note: 29:9
+// error: 43:12
+// note: 38:9
+// error: 51:12
+// note: 47:9
+// error: 63:12
+// note: 55:9
+// error: 68:5
+// note: 67:9
+// error: 74:22
+// note: 73:9
+// error: 83:12
+// note: 80:9
+// error: 88:10
+// note: 87:9
+// error: 94:9
+// note: 93:9
+// Reading an `undef` variable before it's assigned on every path is an error, reported once.
+struct Point { x: i32, y: i32 }
+
+enum Mode: u8 { Read, Write }
+
+fn take(v: i32) -> void {
+    @debug(v);
+}
+
+fn one_branch(c: bool) -> i32 {
+    var y: i32 = undef;
+    if (c) {
+        y = 1;
+    }
+    @debug(y);
+    return y;
+}
+
+fn missing_arm(m: Mode) -> i32 {
+    var x: i32 = undef;
+    match (m) {
+        Mode::Read => x = 1,
+        Mode::Write => {},
+    }
+    return x;
+}
+
+fn in_loop(c: bool) -> i32 {
+    var x: i32 = undef;
+    while (c) {
+        x = 1;
+    }
+    return x;
+}
+
+fn break_without(c: bool) -> i32 {
+    var x: i32 = undef;
+    while (true) {
+        if (c) {
+            break;
+        }
+        x = 1;
+        break;
+    }
+    return x;
+}
+
+fn compound() -> i32 {
+    var x: i32 = undef;
+    x += 1;
+    return x;
+}
+
+fn address() -> i32 {
+    var x: i32 = undef;
+    const p: *i32 = &x;
+    x = 1;
+    return *p;
+}
+
+fn fields() -> Point {
+    var p: Point = undef;
+    p.x = 1;
+    p.y = 2;
+    return p;
+}
+
+fn argument() -> void {
+    var a: i32 = undef;
+    take(a);
+    a = 1;
+}
+
+fn self_read() -> i32 {
+    var x: i32 = undef;
+    x = x + 1;
+    return x;
+}
+
+run main() -> u8 {
+    return 0;
+}

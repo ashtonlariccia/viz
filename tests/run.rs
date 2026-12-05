@@ -86,6 +86,8 @@ fn run_test(file: &Path, pass: bool, work: &Path) -> Result<(), String> {
             want.push(format!("error {}", at.trim()));
         } else if let Some(at) = header.strip_prefix("warning:") {
             want.push(format!("warning {}", at.trim()));
+        } else if let Some(at) = header.strip_prefix("note:") {
+            want.push(format!("note {}", at.trim()));
         }
     }
     let expects_error = want.iter().any(|w| w.starts_with("error "));

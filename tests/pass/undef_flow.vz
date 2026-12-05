@@ -1,0 +1,74 @@
+// expect: 0
+// stdout: 2
+// stdout: 1
+// stdout: 30
+// stdout: 4
+// stdout: Point { x: 5, y: 6 }
+// stdout: 9
+// An `undef` variable may be read once it's assigned on every path.
+struct Point { x: i32, y: i32 }
+
+enum Mode: u8 { Read, Write, Append }
+
+fn branches(c: bool) -> i32 {
+    var x: i32 = undef;
+    if (c) {
+        x = 1;
+    } else {
+        x = 2;
+    }
+    return x;
+}
+
+fn early(c: bool) -> i32 {
+    var x: i32 = undef;
+    if (c) {
+        return 1;
+    } else {
+        x = 3;
+    }
+    return x;
+}
+
+fn arms(m: Mode) -> i32 {
+    var x: i32 = undef;
+    match (m) {
+        Mode::Read => x = 10,
+        Mode::Write => {
+            x = 20;
+        },
+        Mode::Append => x = 30,
+    }
+    return x;
+}
+
+fn forever(limit: i32) -> i32 {
+    var x: i32 = undef;
+    var i: i32;
+    while (true) : (i += 1) {
+        if (i == limit) {
+            x = i;
+            break;
+        }
+        if (i > 100) {
+            x = 0;
+            break;
+        }
+    }
+    return x;
+}
+
+run main() -> u8 {
+    @debug(branches(false));
+    @debug(early(true));
+    @debug(arms(Mode::Append));
+    @debug(forever(4));
+    var p: Point = undef;
+    p = Point { x: 5, y: 6 };
+    @debug(p);
+    var v: i32 = 9;
+    var q: *i32 = undef;
+    q = &v;
+    @debug(*q);
+    return 0;
+}

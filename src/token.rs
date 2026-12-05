@@ -25,6 +25,7 @@ pub enum TokenKind {
     Struct,
     True,
     False,
+    Undef,
     Void,
     As,
     /// `as!`, with no space before the `!`.

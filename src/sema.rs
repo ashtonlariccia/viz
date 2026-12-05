@@ -1,5 +1,5 @@
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
@@ -36,6 +36,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         escapes: false,
         self_call: None,
         loops: Vec::new(),
+        unassigned: HashSet::new(),
         untaken: 0,
         const_ctx: None,
     };
@@ -101,6 +102,9 @@ struct Sema<'a> {
     /// First reachable call of the current function to itself.
     self_call: Option<Span>,
     loops: Vec<Loop>,
+    /// The `undef` variables that may not be assigned yet at the current point. `undef` arrays
+    /// are never in it.
+    unassigned: HashSet<String>,
     /// Number of branches around the current expression that a constant condition skips. Nothing
     /// inside one is folded, so it raises no constant-expression errors.
     untaken: usize,
@@ -118,9 +122,18 @@ enum Eval {
 
 #[derive(Default)]
 struct Loop {
-    /// `recursed` at each reachable `break`.
-    breaks: Vec<bool>,
-    continues: bool,
+    /// The path at each reachable `break`.
+    breaks: Vec<Path>,
+    /// The reachable `continue`s joined, if there are any.
+    continues: Option<Path>,
+}
+
+/// What sema tracks along one path through a function.
+#[derive(Clone)]
+struct Path {
+    live: bool,
+    recursed: bool,
+    unassigned: HashSet<String>,
 }
 
 enum Name {
@@ -159,6 +172,8 @@ struct Local {
     value: Option<Value>,
     used: bool,
     span: Span,
+    /// Whether a read before assignment was reported, so later ones aren't.
+    reported: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -761,6 +776,7 @@ impl Sema<'_> {
 
     fn func(&mut self, f: &mut Func) {
         self.locals.clear();
+        self.unassigned.clear();
         self.func = f.name.name.clone();
         self.ret = f.ret;
         self.live = true;
@@ -778,6 +794,7 @@ impl Sema<'_> {
                 value: None,
                 used: false,
                 span: p.name.span,
+                reported: false,
             };
             self.declare_local(&p.name, "parameter", local);
         }
@@ -832,10 +849,29 @@ impl Sema<'_> {
         }
     }
 
-    /// Joins the paths that reach the same point. `exits` holds `recursed` for each live path.
-    fn join(&mut self, exits: &[bool]) {
+    fn path(&self) -> Path {
+        Path {
+            live: self.live,
+            recursed: self.recursed,
+            unassigned: self.unassigned.clone(),
+        }
+    }
+
+    fn resume(&mut self, path: Path) {
+        self.live = path.live;
+        self.recursed = path.recursed;
+        self.unassigned = path.unassigned;
+    }
+
+    /// Joins the live paths that reach the same point. A variable is assigned after the join
+    /// only if it is on every path.
+    fn join(&mut self, exits: Vec<Path>) {
         self.live = !exits.is_empty();
-        self.recursed = exits.iter().all(|&r| r);
+        self.recursed = exits.iter().all(|p| p.recursed);
+        self.unassigned = exits.into_iter().flat_map(|p| p.unassigned).collect();
+        // A path from inside a scope that has ended may name its locals.
+        self.unassigned
+            .retain(|name| self.locals.contains_key(name));
     }
 
     fn stmt(&mut self, stmt: &mut Stmt) {
@@ -846,6 +882,7 @@ impl Sema<'_> {
                 ty,
                 ty_span,
                 init,
+                undef,
             } => {
                 self.resolve(ty, *ty_span);
                 let ty = *ty;
@@ -858,6 +895,8 @@ impl Sema<'_> {
                 {
                     self.check(init, ty);
                     value = init.value.clone();
+                } else if *undef {
+                    self.undef_array(ty, *ty_span);
                 } else if init.is_none() {
                     self.uninitialized(name, ty);
                 }
@@ -873,8 +912,13 @@ impl Sema<'_> {
                     value,
                     used: false,
                     span: name.span,
+                    reported: false,
                 };
                 self.declare_local(name, "variable", local);
+                // An `undef` array is never checked: tracking what's filled is the program's job.
+                if *undef && !matches!(ty, Type::Array(_)) {
+                    self.unassigned.insert(name.name.clone());
+                }
             }
             StmtKind::Assign { target, op, value } => self.assign(target, *op, value),
             StmtKind::Return(value) => {
@@ -887,29 +931,33 @@ impl Sema<'_> {
                 let mut exits = Vec::new();
                 for (cond, body) in branches {
                     self.check(cond, Type::Bool);
-                    let (live, recursed) = (self.live, self.recursed);
+                    let before = self.path();
                     self.scoped(body);
                     if self.live {
-                        exits.push(self.recursed);
+                        exits.push(self.path());
                     }
                     // Back to the path where the condition was false.
-                    (self.live, self.recursed) = (live, recursed);
+                    self.resume(before.clone());
                 }
                 if let Some(els) = els {
                     self.scoped(els);
                 }
                 if self.live {
-                    exits.push(self.recursed);
+                    exits.push(self.path());
                 }
-                self.join(&exits);
+                self.join(exits);
             }
             StmtKind::While { cond, step, body } => {
                 self.check(cond, Type::Bool);
-                let (live, recursed) = (self.live, self.recursed);
+                let before = self.path();
+                let live = self.live;
                 self.loops.push(Loop::default());
                 self.scoped(body);
                 let lp = self.loops.pop().expect("pushed above");
-                self.live |= lp.continues;
+                self.live |= lp.continues.is_some();
+                if let Some(c) = lp.continues {
+                    self.unassigned.extend(c.unassigned);
+                }
                 for s in step {
                     let StmtKind::Assign { target, op, value } = &mut s.kind else {
                         unreachable!("the parser only accepts assignments in a step")
@@ -917,37 +965,43 @@ impl Sema<'_> {
                     self.assign(target, *op, value);
                 }
                 let mut exits = lp.breaks;
+                // The body may run zero times, so leaving through the condition is the path
+                // from before the loop.
                 if live && !matches!(cond.kind, ExprKind::Bool(true)) {
-                    exits.push(recursed);
+                    exits.push(before);
                 }
-                self.join(&exits);
+                self.join(exits);
             }
             StmtKind::Match { scrutinee, arms } => {
                 self.match_patterns(stmt.span, scrutinee, arms);
-                let (live, recursed) = (self.live, self.recursed);
+                let before = self.path();
                 let mut exits = Vec::new();
                 for arm in arms {
-                    (self.live, self.recursed) = (live, recursed);
+                    self.resume(before.clone());
                     self.scoped(&mut arm.body);
                     if self.live {
-                        exits.push(self.recursed);
+                        exits.push(self.path());
                     }
                 }
-                self.join(&exits);
+                self.join(exits);
             }
             StmtKind::Break => {
-                let (live, recursed) = (self.live, self.recursed);
+                let path = self.path();
                 match self.loops.last_mut() {
-                    Some(lp) if live => lp.breaks.push(recursed),
+                    Some(lp) if path.live => lp.breaks.push(path),
                     Some(_) => {}
                     None => self.error(stmt.span, "'break' outside a loop"),
                 }
                 self.live = false;
             }
             StmtKind::Continue => {
-                let live = self.live;
+                let path = self.path();
                 match self.loops.last_mut() {
-                    Some(lp) => lp.continues |= live,
+                    Some(lp) if path.live => match &mut lp.continues {
+                        Some(c) => c.unassigned.extend(path.unassigned),
+                        None => lp.continues = Some(path),
+                    },
+                    Some(_) => {}
                     None => self.error(stmt.span, "'continue' outside a loop"),
                 }
                 self.live = false;
@@ -964,11 +1018,49 @@ impl Sema<'_> {
             self.error(name.span, format!("'{}' is already defined", name.name));
             return;
         }
+        // An earlier local of the same name, in a scope that has ended.
+        self.unassigned.remove(&name.name);
         self.locals.insert(name.name.clone(), local);
         self.scopes
             .last_mut()
             .expect("locals are declared in a scope")
             .push(name.name.clone());
+    }
+
+    /// Reports reading `undef` variable `name` at `span` before it's assigned on every path.
+    /// Only the first such read of each variable is reported.
+    fn read_undef(&mut self, name: &str, span: Span) {
+        if !self.live || !self.unassigned.contains(name) {
+            return;
+        }
+        let local = self
+            .locals
+            .get_mut(name)
+            .expect("unassigned names are locals");
+        if mem::replace(&mut local.reported, true) {
+            return;
+        }
+        let message = format!("variable '{name}' may be read before it is assigned");
+        let note = format!("'{name}' is declared here");
+        let error = Diagnostic::error(span, message).with_note(local.span, note);
+        self.diags.push(error);
+    }
+
+    /// Checks the element type of an `undef` array. A garbage number is harmless, but a garbage
+    /// `bool`, enum, pointer or slice is not.
+    fn undef_array(&mut self, ty: Type, span: Span) {
+        let mut elem = ty;
+        while let Type::Array(k) = elem {
+            elem = self.arrays[k].elem;
+        }
+        if elem == ty || elem.is_integer() || elem.is_float() || unknown(elem) {
+            return;
+        }
+        let message = format!(
+            "'undef' array elements must be numbers, found {}",
+            self.type_name(elem)
+        );
+        self.error(span, message);
     }
 
     /// Reports a `var` without an initializer whose type has no value to start with.
@@ -1015,6 +1107,10 @@ impl Sema<'_> {
             return;
         }
         let ty = place.ty;
+        // `x op= v` reads `x` before the value is evaluated.
+        if op.is_some() {
+            self.read_root(target);
+        }
         if op.is_none()
             && let Some(field) = self.const_field(ty)
         {
@@ -1037,6 +1133,21 @@ impl Sema<'_> {
             && value.ty == Some(ty)
         {
             self.op_error(op, op_span, ty, ty);
+        }
+        // Assigning a field doesn't assign the whole of an `undef` struct.
+        if op.is_none()
+            && let ExprKind::Name(name) = &target.kind
+        {
+            self.unassigned.remove(name);
+        }
+    }
+
+    /// Checks that the `undef` variable place `e` is in, if any, is assigned: `e` is read.
+    fn read_root(&mut self, e: &Expr) {
+        match &e.kind {
+            ExprKind::Name(name) => self.read_undef(name, e.span),
+            ExprKind::Field { base, .. } | ExprKind::Index { base, .. } => self.read_root(base),
+            _ => {}
         }
     }
 
@@ -1136,6 +1247,9 @@ impl Sema<'_> {
     ) -> Option<(Place, Option<Value>)> {
         if self.local_in_const(name, span) {
             return None;
+        }
+        if !assign {
+            self.read_undef(name, span);
         }
         if let Some(local) = self.locals.get_mut(name) {
             local.used |= !assign;
@@ -1241,10 +1355,12 @@ impl Sema<'_> {
         }
     }
 
-    /// Marks the local that place `e` is in as used.
+    /// Marks the local that place `e` is in as used, and checks it's assigned if it's `undef`:
+    /// the place is read.
     fn mark_used(&mut self, e: &Expr) {
         match &e.kind {
             ExprKind::Name(name) => {
+                self.read_undef(name, e.span);
                 if let Some(local) = self.locals.get_mut(name) {
                     local.used = true;
                 }
@@ -1629,7 +1745,13 @@ impl Sema<'_> {
                 inclusive,
             } => self.slice(base, lo.as_deref_mut(), hi.as_deref_mut(), *inclusive)?,
             ExprKind::Len { base } => {
-                let ty = self.expr(base, None)?;
+                // An array's length is in its type, so a global const isn't evaluated for it. A
+                // slice's length is read at runtime, which needs its value.
+                let ty = match self.global_path(base) {
+                    Some(Some(ty @ Type::Array(_))) => ty,
+                    Some(None) => return None,
+                    _ => self.expr(base, None)?,
+                };
                 let value = match ty {
                     // The length is part of the type, but a call in the base still runs.
                     Type::Array(k) => {
@@ -1659,6 +1781,59 @@ impl Sema<'_> {
         e.ty = Some(ty);
         e.value = value;
         Some(ty)
+    }
+
+    /// Types `e` without evaluating any global const, if it's a path from one: a global const,
+    /// then fields and elements. Returns `None` if `e` isn't such a path, and `Some(None)` after
+    /// an error.
+    fn global_path(&mut self, e: &mut Expr) -> Option<Option<Type>> {
+        let span = e.span;
+        let ty = match &mut e.kind {
+            ExprKind::Name(name) => {
+                let Some(&Name::Const(i)) = self.names.get(name.as_str()) else {
+                    return None;
+                };
+                if self.locals.contains_key(name.as_str()) {
+                    return None;
+                }
+                self.global_type(i);
+                if self.globals[i].declared == Eval::InProgress {
+                    let message = format!("global const '{name}' depends on itself");
+                    self.error(span, message);
+                    return Some(None);
+                }
+                self.globals[i].ty
+            }
+            ExprKind::Field { base, name, index } => {
+                let Some(base_ty) = self.global_path(base)? else {
+                    return Some(None);
+                };
+                let Some(k) = self.field_index(base_ty, name) else {
+                    return Some(None);
+                };
+                *index = Some(k);
+                let Type::Struct(i) = base_ty else {
+                    unreachable!("only structs have fields")
+                };
+                self.structs[i].fields[k].ty
+            }
+            ExprKind::Index { base, index } => {
+                let Some(base_ty) = self.global_path(base)? else {
+                    self.check(index, Type::Usize);
+                    return Some(None);
+                };
+                let Some(elem) = self.element(base, base_ty, index) else {
+                    return Some(None);
+                };
+                elem
+            }
+            _ => return None,
+        };
+        if unknown(ty) {
+            return Some(None);
+        }
+        e.ty = Some(ty);
+        Some(Some(ty))
     }
 
     /// The array type an array literal at `span` takes from `hint`, with its element type and
@@ -1852,6 +2027,7 @@ impl Sema<'_> {
         if self.local_in_const(name, span) {
             return None;
         }
+        self.read_undef(name, span);
         if let Some(local) = self.locals.get_mut(name) {
             local.used = true;
             // An unknown type was already reported.

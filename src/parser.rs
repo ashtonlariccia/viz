@@ -232,6 +232,9 @@ impl Parser<'_> {
             return Err(Diagnostic::error(name.span, message));
         }
         self.next();
+        if self.peek() == TokenKind::Undef {
+            return Err(self.error_here("a const cannot be 'undef'"));
+        }
         self.expr()
     }
 
@@ -436,13 +439,22 @@ impl Parser<'_> {
                 let name = self.ident("name")?;
                 self.expect(TokenKind::Colon, "':'")?;
                 let (ty, ty_span) = self.ty()?;
+                let mut undef = false;
                 let init = if !mutable {
                     Some(self.const_init(&name)?)
-                } else if self.peek() == TokenKind::Eq {
+                } else if self.peek() != TokenKind::Eq {
+                    None
+                } else if self.tokens[self.pos + 1].kind == TokenKind::Undef {
+                    self.pos += 2;
+                    undef = true;
+                    if self.peek() != TokenKind::Semi {
+                        let message = "'undef' cannot be part of an expression";
+                        return Err(self.error_here(message));
+                    }
+                    None
+                } else {
                     self.next();
                     Some(self.expr()?)
-                } else {
-                    None
                 };
                 StmtKind::Local {
                     mutable,
@@ -450,6 +462,7 @@ impl Parser<'_> {
                     ty,
                     ty_span,
                     init,
+                    undef,
                 }
             }
             TokenKind::If => return self.if_stmt(),
@@ -1015,6 +1028,10 @@ impl Parser<'_> {
                 ExprKind::Str(self.literal(t))
             }
             TokenKind::LBracket => return self.array_lit(),
+            TokenKind::Undef => {
+                let message = "'undef' can only initialize a 'var'";
+                return Err(Diagnostic::error(t.span, message));
+            }
             TokenKind::True | TokenKind::False => {
                 self.next();
                 ExprKind::Bool(t.kind == TokenKind::True)

@@ -292,6 +292,7 @@ fn keyword(s: &str) -> TokenKind {
         "struct" => TokenKind::Struct,
         "true" => TokenKind::True,
         "false" => TokenKind::False,
+        "undef" => TokenKind::Undef,
         "void" => TokenKind::Void,
         "as" => TokenKind::As,
         "i8" => TokenKind::I8,

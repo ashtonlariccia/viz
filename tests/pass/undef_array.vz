@@ -1,0 +1,29 @@
+// expect: 0
+// stdout: [10, 20, 30]
+// stdout: 60
+// stdout: [1.5, 2.5]
+// stdout: 3
+// An `undef` array may be used right away; the program tracks which part is filled.
+fn fill(buf: [u16]) -> usize {
+    var i: usize;
+    while (i < 3) : (i += 1) {
+        buf[i] = (i as! u16 + 1) * 10;
+    }
+    return i;
+}
+
+run main() -> u8 {
+    var buf: [u16, 4096] = undef;
+    const used: usize = fill(buf[..]);
+    @debug(buf[0..used]);
+    @debug(buf[0] + buf[1] + buf[2]);
+    var grid: [[f64, 2], 3] = undef;
+    grid[1][0] = 1.5;
+    grid[1][1] = 2.5;
+    @debug(grid[1]);
+    var bytes: [[u8, 16], 4] = undef;
+    bytes[3][15] = 3;
+    const p: *u8 = &bytes[3][15];
+    @debug(*p);
+    return 0;
+}

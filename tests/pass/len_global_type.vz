@@ -1,0 +1,18 @@
+// expect: 3
+// stdout: [Large, Large, Large]
+// `.len()` of a global const array comes from its type, so this isn't a cycle, though the array's
+// value needs `Size::Large`, and `Size` needs the length.
+enum Size: u8 { Small = COUNT as! u8, Large }
+
+const COUNT: usize = SIZES.len();
+const SIZES: [Size, 3] = [Size::Large, ..];
+
+struct Grid { rows: [[u8, 4], 2] }
+
+const GRID: Grid = Grid {};
+const CELLS: usize = GRID.rows.len() * GRID.rows[1].len();
+
+run main() -> u8 {
+    @debug(SIZES);
+    return Size::Small as u8 + CELLS as! u8 - 8;
+}

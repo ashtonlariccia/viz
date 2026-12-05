@@ -77,12 +77,15 @@ run main() -> u8 {
   copying it. Indexing and slicing are bounds-checked, at compile time when the index is known and with
   a trap otherwise, and `.len()` gives the length.
 - **Strings** are string literals of type `[const u8]`, with escapes (`\n`, `\x41`) and UTF-8 inside.
+- **`undef`** (`var x: T = undef;`) skips the default value. A variable must then be assigned on every
+  path before it's read, which the compiler checks, except for arrays of numbers, which may hold garbage
+  until written.
 - **Static checks:** shadowing is banned, naming rules are enforced, and every path of a non-void
   function must return. Warnings cover unused variables, ignored return values, unreachable code,
   unconditional recursion and lossy constants.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: `undef`, heap memory, modules, and calling C. See the specs for what's planned.
+Not yet: heap memory, modules, and calling C. See the specs for what's planned.
 
 ## Specs
 

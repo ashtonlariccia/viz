@@ -114,6 +114,8 @@ pub enum StmtKind {
         ty: Type,
         ty_span: Span,
         init: Option<Expr>,
+        /// `var x: T = undef;`, which has no `init`.
+        undef: bool,
     },
     /// `op` is set for compound assignment: `target op= value`. The parser only accepts a
     /// target for which `Expr::is_place` holds.

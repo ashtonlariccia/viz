@@ -207,6 +207,16 @@ impl<'a> Builder<'a> {
 
     fn stmt(&mut self, stmt: &'a Stmt) {
         match &stmt.kind {
+            StmtKind::Local {
+                name,
+                ty,
+                undef: true,
+                ..
+            } => {
+                // A C variable with no initializer: what `undef` is for.
+                let dst = self.temp(*ty);
+                self.locals.insert(&name.name, dst);
+            }
             StmtKind::Local { name, ty, init, .. } => {
                 let src = match init {
                     Some(e) => {
