@@ -1,12 +1,11 @@
+// error: 16:14
 // error: 17:14
 // error: 18:14
-// error: 19:14
-// error: 21:14
-// error: 23:9
-// error: 28:11
-// error: 33:11
-// error: 39:29
-// error: 39:36
+// error: 20:14
+// error: 22:9
+// error: 27:11
+// error: 32:11
+// error: 38:29
 run main() -> u8 {
     return 0;
 }

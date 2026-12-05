@@ -1,0 +1,25 @@
+// error: 11:24
+// error: 18:36
+// error: 19:17
+// error: 20:29
+// error: 21:43
+// error: 23:17
+// An error inside parentheses, brackets or braces is reported once: parsing resumes after the
+// matching closer, so the rest of the function is still parsed.
+struct Point { x: i32, y: i32 }
+
+enum Mode: u8 { Read = , Write }
+
+fn f(a: i32, b: i32) -> i32 {
+    return a + b;
+}
+
+run main() -> u8 {
+    const p: Point = Point { x: 1 +, y: 2 };
+    @debug(f(1, , 2));
+    const a: [i32, 2] = [1, ) ];
+    const m: i32 = match (1 as u8) { 0 => { 1 }, else => 2 };
+    @debug(p.x + a[0] + m);
+    @debug(p.y +);
+    return 0;
+}

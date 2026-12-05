@@ -1,11 +1,12 @@
-// error: 10:25
-// error: 12:16
-// error: 15:12
-// error: 19:20
-// error: 20:24
-// error: 21:12
-// error: 22:24
-// error: 23:19
+// error: 11:25
+// error: 13:16
+// error: 16:12
+// error: 20:20
+// error: 21:24
+// error: 22:31
+// error: 23:12
+// error: 24:24
+// error: 25:19
 // `undef` only initializes a `var`.
 struct Point { x: i32 = undef }
 
@@ -18,6 +19,7 @@ fn give() -> i32 {
 run main() -> u8 {
     const c: i32 = undef;
     var a: [i32, 2] = [undef, ..];
+    var p: Point = Point { x: undef };
     @debug(undef);
     var x: i32 = undef + 1;
     var y: i32 = (undef);

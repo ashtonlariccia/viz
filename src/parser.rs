@@ -17,6 +17,7 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         pointers: Vec::new(),
         slices: Vec::new(),
         array_exprs: Vec::new(),
+        closers: closers(tokens),
     };
     let mut program = Program {
         funcs: Vec::new(),
@@ -30,6 +31,7 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         arrays: Vec::new(),
     };
     while p.peek() != TokenKind::Eof {
+        let start = p.pos;
         let item = match p.peek() {
             TokenKind::Fn | TokenKind::Run => p.func().map(|f| program.funcs.push(f)),
             TokenKind::Const => p.global().map(|g| program.globals.push(g)),
@@ -39,6 +41,7 @@ pub fn parse(src: &str, tokens: &[Token], diags: &mut Vec<Diagnostic>) -> Progra
         };
         if let Err(e) = item {
             p.diags.push(e);
+            p.resync(start);
             p.skip_item();
         }
     }
@@ -58,6 +61,33 @@ struct Parser<'a> {
     pointers: Vec<Pointer>,
     slices: Vec<Slice>,
     array_exprs: Vec<ArrayExpr>,
+    /// For each `(`, `[` or `{` token, the index of the token that closes it, if one does.
+    closers: Vec<Option<usize>>,
+}
+
+/// For each `(`, `[` or `{` token, the index of the token that closes it. A closer that doesn't
+/// match the innermost open delimiter closes the nearest one it matches, leaving those inside it
+/// unclosed, and a closer that matches none is ignored.
+fn closers(tokens: &[Token]) -> Vec<Option<usize>> {
+    let mut closers = vec![None; tokens.len()];
+    let mut open: Vec<usize> = Vec::new();
+    for (i, t) in tokens.iter().enumerate() {
+        let opener = match t.kind {
+            TokenKind::LParen | TokenKind::LBracket | TokenKind::LBrace => {
+                open.push(i);
+                continue;
+            }
+            TokenKind::RParen => TokenKind::LParen,
+            TokenKind::RBracket => TokenKind::LBracket,
+            TokenKind::RBrace => TokenKind::LBrace,
+            _ => continue,
+        };
+        if let Some(at) = open.iter().rposition(|&o| tokens[o].kind == opener) {
+            closers[open[at]] = Some(i);
+            open.truncate(at);
+        }
+    }
+    closers
 }
 
 /// Whether a token starts a top-level item, where error recovery stops.
@@ -99,6 +129,23 @@ impl Parser<'_> {
             name: self.src[t.span.start..t.span.end].to_string(),
             span: t.span,
         })
+    }
+
+    /// After an error in what starts at token `start`, moves past the closer of the outermost
+    /// `(`, `[` or `{` opened since `start` and still open, so the skipping that follows can't
+    /// take that closer for the end of the enclosing block.
+    fn resync(&mut self, start: usize) {
+        let mut i = start;
+        while i < self.pos {
+            match self.closers[i] {
+                Some(close) if close >= self.pos => {
+                    self.pos = close + 1;
+                    return;
+                }
+                Some(close) => i = close + 1,
+                None => i += 1,
+            }
+        }
     }
 
     /// Skips to the next item at brace depth zero.
@@ -185,10 +232,12 @@ impl Parser<'_> {
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
             && !starts_item(self.peek())
         {
+            let start = self.pos;
             match self.stmt() {
                 Ok(s) => stmts.push(s),
                 Err(e) => {
                     self.diags.push(e);
+                    self.resync(start);
                     self.skip_stmt();
                 }
             }
@@ -593,10 +642,12 @@ impl Parser<'_> {
         while !matches!(self.peek(), TokenKind::RBrace | TokenKind::Eof)
             && !starts_item(self.peek())
         {
+            let start = self.pos;
             match self.stmt_arm() {
                 Ok(arm) => arms.push(arm),
                 Err(e) => {
                     self.diags.push(e);
+                    self.resync(start);
                     self.skip_arm();
                 }
             }
