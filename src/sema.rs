@@ -1171,7 +1171,18 @@ impl Sema<'_> {
         self.globals[i].declared = Eval::InProgress;
         let outer = self.swap_ctx(Ctx::default());
         let (mut ty, span) = (self.globals[i].ty, self.globals[i].ty_span);
-        self.resolve(&mut ty, span);
+        if ty == Type::Infer {
+            // The type comes from the initializer, so it's checked now.
+            self.check_global(i);
+            ty = self.globals[i].ty;
+        } else {
+            let shape = match &self.globals[i].state {
+                GlobalState::Unchecked(init) => literal_len(Some(init)),
+                _ => literal_len(None),
+            };
+            ty = self.counted(ty, shape, span);
+            self.resolve(&mut ty, span);
+        }
         self.globals[i].ty = ty;
         self.globals[i].declared = Eval::Done;
         if ty == Type::Void {
@@ -1207,6 +1218,7 @@ impl Sema<'_> {
     /// with its type arguments that instantiation.
     fn resolve(&mut self, ty: &mut Type, span: Span) {
         match *ty {
+            Type::Infer => return,
             Type::Meta => {
                 let message = "'type' is only allowed for type parameters and type aliases";
                 self.error(span, message);
@@ -1229,6 +1241,12 @@ impl Sema<'_> {
                 // In a generic, the element type depends on the type arguments, so it's resolved
                 // again for each instantiation.
                 let generic = !self.bindings.is_empty();
+                if self.array_exprs[id].len.is_none() {
+                    let message = "'_' is only allowed as the length of an annotation with an array literal initializer";
+                    self.error(span, message);
+                    *ty = self.opaque;
+                    return;
+                }
                 if !generic && let Some(resolved) = self.array_exprs[id].resolved {
                     if let Some(t) = resolved {
                         *ty = t;
@@ -1242,10 +1260,10 @@ impl Sema<'_> {
                 }
                 let mut elem = self.array_exprs[id].elem;
                 self.resolve(&mut elem, self.array_exprs[id].elem_span);
-                let placeholder = Expr::new(ExprKind::Int(0), span);
+                let placeholder = Some(Expr::new(ExprKind::Int(0), span));
                 let mut len = mem::replace(&mut self.array_exprs[id].len, placeholder);
                 let outside = self.enter(self.array_exprs[id].module);
-                let n = self.array_len(&mut len);
+                let n = self.array_len(len.as_mut().expect("'_' is reported above"));
                 self.leave(outside);
                 self.array_exprs[id].len = len;
                 if let Some(len) = n
@@ -1264,6 +1282,10 @@ impl Sema<'_> {
         let Type::Named(id) = *ty else {
             return;
         };
+        // What stands for an unknown type stays unknown.
+        if *ty == self.opaque {
+            return;
+        }
         let TypeName { module, path, args } = &self.type_names[id];
         let (module, path, args) = (*module, path.clone(), args.clone());
         let name = path_text(&path);
@@ -1499,7 +1521,7 @@ impl Sema<'_> {
                             module: self.module,
                             elem,
                             elem_span: elems[0].span,
-                            len: len.clone(),
+                            len: Some(len.clone()),
                             resolved: None,
                         });
                         Type::ArrayExpr(self.array_exprs.len() - 1)
@@ -1711,7 +1733,8 @@ impl Sema<'_> {
                 init,
                 ..
             } => {
-                self.names_type(*ty, *ty_span);
+                let ty = self.counted(*ty, literal_len(init.as_ref()), *ty_span);
+                self.names_type(ty, *ty_span);
                 if let Some(init) = init {
                     self.names_expr(init, scopes);
                 }
@@ -2326,6 +2349,10 @@ impl Sema<'_> {
             return;
         }
         self.global_type(i);
+        // Inferring the type checked the initializer.
+        if !matches!(self.globals[i].state, GlobalState::Unchecked(_)) {
+            return;
+        }
         let GlobalState::Unchecked(mut init) =
             mem::replace(&mut self.globals[i].state, GlobalState::InProgress)
         else {
@@ -2337,7 +2364,10 @@ impl Sema<'_> {
         let ctx = self.const_ctx.replace("global const initializer");
         let outer = self.swap_ctx(Ctx::default());
         let outside = self.enter(self.globals[i].module);
-        let value = if ty == Type::Void || matches!(ty, Type::Ptr(_)) {
+        let value = if ty == Type::Infer {
+            self.globals[i].ty = self.infer_type(&mut init).unwrap_or(self.opaque);
+            init.value
+        } else if ty == Type::Void || matches!(ty, Type::Ptr(_)) {
             None
         } else {
             self.check(&mut init, ty);
@@ -2348,6 +2378,110 @@ impl Sema<'_> {
         self.leave(outside);
         self.globals[i].state = GlobalState::Done(value);
         self.swap_ctx(outer);
+    }
+
+    /// The type of `e`, the initializer of a declaration with no type written, checked. Literals
+    /// with nothing else to type them take `i32` or `f64`. The type must be built in.
+    fn infer_type(&mut self, e: &mut Expr) -> Option<Type> {
+        let ty = match &e.kind {
+            ExprKind::ArrayFill(_) => {
+                let message = "cannot infer the length of a fill literal; annotate it";
+                self.error(e.span, message);
+                return None;
+            }
+            ExprKind::ArrayLit(_) => self.infer_array(e)?,
+            _ if untyped(e) => {
+                let ty = if has_float(e) { Type::F64 } else { Type::I32 };
+                self.expr(e, Some(ty))?
+            }
+            _ => self.expr(e, None)?,
+        };
+        if !self.built_in(ty) {
+            let message = format!(
+                "cannot infer type {}, which isn't built in; annotate it",
+                self.type_name(ty)
+            );
+            self.error(e.span, message);
+            return None;
+        }
+        Some(ty)
+    }
+
+    /// The type of array literal `e`, checked: its elements' type, which they must agree on, taken
+    /// from the first that has one, and its length.
+    fn infer_array(&mut self, e: &mut Expr) -> Option<Type> {
+        let ExprKind::ArrayLit(elems) = &mut e.kind else {
+            unreachable!("only array literals")
+        };
+        let typed = elems.iter().position(|el| !untyped(el));
+        let (elem, done) = match typed {
+            Some(k) => (self.expr(&mut elems[k], None)?, Some(k)),
+            None if matches!(
+                elems[0].kind,
+                ExprKind::ArrayLit(_) | ExprKind::ArrayFill(_)
+            ) =>
+            {
+                (self.infer_type(&mut elems[0])?, Some(0))
+            }
+            None if elems.iter().any(has_float) => (Type::F64, None),
+            None => (Type::I32, None),
+        };
+        for (k, el) in elems.iter_mut().enumerate() {
+            if Some(k) != done {
+                self.check(el, elem);
+            }
+        }
+        let len = elems.len() as u64;
+        let value = elems
+            .iter()
+            .map(|e| e.value.clone())
+            .collect::<Option<Vec<Value>>>()
+            .map(Value::Array);
+        let ty = Type::Array(intern(&mut self.arrays, Array { elem, len }));
+        e.ty = Some(ty);
+        e.value = value;
+        Some(ty)
+    }
+
+    /// Whether `ty` is built in: an integer, a float, `bool`, or a pointer, array or slice of a
+    /// built-in type. Only these are inferred.
+    fn built_in(&self, ty: Type) -> bool {
+        match ty {
+            Type::Ptr(k) => self.built_in(self.pointers[k].to),
+            Type::Array(k) => self.built_in(self.arrays[k].elem),
+            Type::Slice(k) => self.built_in(self.slices[k].elem),
+            _ => ty.is_integer() || ty.is_float() || ty == Type::Bool,
+        }
+    }
+
+    /// Written type `ty` with a `_` array length, if it's at the outermost level, replaced by the
+    /// length of the array literal that initializes it, `shape`. Otherwise reports why it can't
+    /// be counted.
+    fn counted(&mut self, ty: Type, shape: Result<usize, &'static str>, span: Span) -> Type {
+        let Type::ArrayExpr(id) = ty else {
+            return ty;
+        };
+        if self.array_exprs[id].len.is_some() {
+            return ty;
+        }
+        let n = match shape {
+            Ok(n) => n,
+            Err(message) => {
+                self.error(span, message);
+                return self.opaque;
+            }
+        };
+        let a = &self.array_exprs[id];
+        let len = Expr::new(ExprKind::Int(n as u64), span);
+        let counted = ArrayExpr {
+            module: a.module,
+            elem: a.elem,
+            elem_span: a.elem_span,
+            len: Some(len),
+            resolved: None,
+        };
+        self.array_exprs.push(counted);
+        Type::ArrayExpr(self.array_exprs.len() - 1)
     }
 
     fn func(&mut self, f: &mut Func) {
@@ -2461,7 +2595,19 @@ impl Sema<'_> {
                 init,
                 undef,
             } => {
-                self.resolve(ty, *ty_span);
+                let inferred = *ty == Type::Infer;
+                if inferred {
+                    *ty = match init.as_mut() {
+                        Some(init) => self.infer_type(init).unwrap_or(self.opaque),
+                        None => {
+                            self.error(*ty_span, "'undef' needs a type annotation");
+                            self.opaque
+                        }
+                    };
+                } else {
+                    *ty = self.counted(*ty, literal_len(init.as_ref()), *ty_span);
+                    self.resolve(ty, *ty_span);
+                }
                 let ty = *ty;
                 if ty == Type::Void {
                     self.error(*ty_span, "variable cannot have type void");
@@ -2470,7 +2616,9 @@ impl Sema<'_> {
                 if let Some(init) = init
                     && ty != Type::Void
                 {
-                    self.check(init, ty);
+                    if !inferred {
+                        self.check(init, ty);
+                    }
                     value = init.value.clone();
                 } else if *undef {
                     self.undef_array(ty, *ty_span);
@@ -5300,6 +5448,7 @@ fn class(ty: Type) -> Option<Class> {
         Type::Bool => Class::Bool,
         Type::Void
         | Type::Meta
+        | Type::Infer
         | Type::Named(_)
         | Type::Enum(_)
         | Type::Struct(_)
@@ -5541,5 +5690,15 @@ fn path_span(path: &[Ident]) -> Span {
     Span {
         start: path[0].span.start,
         end: path[path.len() - 1].span.end,
+    }
+}
+
+/// The number of elements of `init` if it's an array literal, which a `_` array length counts,
+/// or why it can't be counted.
+fn literal_len(init: Option<&Expr>) -> Result<usize, &'static str> {
+    match init.map(|e| &e.kind) {
+        Some(ExprKind::ArrayLit(elems)) => Ok(elems.len()),
+        Some(ExprKind::ArrayFill(_)) => Err("'_' cannot count the elements of a fill literal"),
+        _ => Err("'_' needs an array literal initializer"),
     }
 }

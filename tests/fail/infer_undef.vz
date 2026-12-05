@@ -1,0 +1,8 @@
+// error: 5:9
+// warning: 5:9
+// `undef` always needs an annotation.
+run main() -> u8 {
+    var x = undef;
+    x = 1;
+    return 0;
+}

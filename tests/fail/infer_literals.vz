@@ -1,0 +1,21 @@
+// warning: 13:9
+// error: 13:15
+// warning: 16:9
+// error: 16:21
+// warning: 17:9
+// error: 17:16
+// error: 18:12
+// warning: 19:9
+// error: 19:15
+// A literal that doesn't fit i32 needs an annotation, array elements must agree, a fill literal's
+// length can't be inferred, and literal defaults apply only to inferred declarations.
+run main() -> u8 {
+    var big = 2147483648;
+    const u: u8 = 1;
+    const i: i32 = 2;
+    var mixed = [u, i];
+    var fill = [5, ..];
+    @debug(5);
+    var cmp = 1 < 2;
+    return 0;
+}

@@ -323,12 +323,24 @@ impl Parser<'_> {
         Ok(true)
     }
 
+    /// The `: T` after the name of a const or var, `name`. Without one, a `=` must follow, and the
+    /// type is `Type::Infer`, at the name.
+    fn annotation(&mut self, name: &Ident) -> Result<(Type, Span), Diagnostic> {
+        match self.peek() {
+            TokenKind::Colon => {
+                self.next();
+                self.ty()
+            }
+            TokenKind::Eq => Ok((Type::Infer, name.span)),
+            _ => Err(self.error_here("expected ':' or '='")),
+        }
+    }
+
     /// A global const, or a type alias: `const NAME: type = T;`.
     fn global(&mut self, is_pub: bool) -> Result<(), Diagnostic> {
         self.next();
         let name = self.ident("name")?;
-        self.expect(TokenKind::Colon, "':'")?;
-        let (ty, ty_span) = self.ty()?;
+        let (ty, ty_span) = self.annotation(&name)?;
         if ty == Type::Meta {
             if self.peek() != TokenKind::Eq {
                 let message = format!("const '{}' must be initialized", name.name);
@@ -535,7 +547,16 @@ impl Parser<'_> {
             return Ok((Type::Slice(k), Span { start, end }));
         }
         self.next();
-        let len = self.expr()?;
+        // `_`: the length is counted from the initializer.
+        let len = if self.peek() == TokenKind::Ident
+            && self.text(self.tokens[self.pos].span) == "_"
+            && self.tokens[self.pos + 1].kind == TokenKind::RBracket
+        {
+            self.next();
+            None
+        } else {
+            Some(self.expr()?)
+        };
         let end = self.expect(TokenKind::RBracket, "']'")?.span.end;
         if let Some(span) = const_span {
             let message = "array elements cannot be const; the binding decides";
@@ -799,8 +820,7 @@ impl Parser<'_> {
             TokenKind::Const | TokenKind::Var => {
                 let mutable = self.next().kind == TokenKind::Var;
                 let name = self.ident("name")?;
-                self.expect(TokenKind::Colon, "':'")?;
-                let (ty, ty_span) = self.ty()?;
+                let (ty, ty_span) = self.annotation(&name)?;
                 if ty == Type::Meta {
                     let message = if mutable {
                         "a variable cannot have type 'type'"

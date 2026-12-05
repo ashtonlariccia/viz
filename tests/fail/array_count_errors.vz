@@ -1,0 +1,20 @@
+// warning: 12:9
+// error: 12:12
+// warning: 15:9
+// error: 15:15
+// warning: 16:9
+// error: 16:18
+// warning: 17:9
+// error: 17:15
+// warning: 18:9
+// error: 18:16
+// `_` is only an array length counted from an array literal initializer, at the outermost level.
+fn take(a: [i32, _]) -> void {}
+
+run main() -> u8 {
+    var fill: [i32, _] = [0, ..];
+    var nested: [[i32, _], 2] = [[1], [2]];
+    var none: [i32, _];
+    var later: [i32, _] = undef;
+    return 0;
+}

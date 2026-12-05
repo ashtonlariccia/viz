@@ -1,0 +1,96 @@
+// expect: 0
+// stdout: 45
+// stdout: 2.5
+// stdout: 65
+// stdout: hello
+// stdout: true
+// stdout: 4
+// stdout: 5
+// stdout: [1, 2, 3]
+// stdout: [65, 66]
+// stdout: [[1, 2], [3, 4]]
+// stdout: [1, 65]
+// stdout: [1.5, 2.0]
+// stdout: 1
+// stdout: 2.0
+// stdout: 3
+// stdout: -2147483648
+// stdout: [2, 3]
+// stdout: 9
+// stdout: hi
+// stdout: 7
+// stdout: 2
+// A declaration without a type takes its initializer's type when it's built in: literals give
+// i32, f64, u8 and [const u8], and any expression its own type, through `try` too.
+error Oops { Bad }
+
+const BYTE: type = u8;
+const N = 40;
+const NAMES = "hi";
+
+fn fetch(fail: bool) -> !u64 {
+    if (fail) {
+        return Oops::Bad;
+    }
+    return 9;
+}
+
+fn get() -> !u64 {
+    const t = try fetch(false);
+    return t;
+}
+
+fn twice(T: type, a: T) -> T {
+    var copy = a;
+    copy = a + a;
+    return copy;
+}
+
+run main() -> u8 {
+    var a = 5;
+    var b = 2.5;
+    const c = 'A';
+    const s = "hello";
+    const t = true;
+    const u: u64 = 3;
+    var d = u + 1;
+    var p = &a;
+    var arr = [1, 2, 3];
+    const k: BYTE = 'B';
+    var bytes = [c, k];
+    var grid = [[1, 2], [3, 4]];
+    var mixed = [1, c];
+    var floats = [1.5, 2];
+    const cond = a > 2;
+    var e = if (cond) 1 else 2;
+    var f = if (cond) 2.0 else 3.5;
+    var m = match (a) {
+        5 => 3,
+        else => 4,
+    };
+    var neg = -2147483648;
+    var sl = arr[1..];
+    @debug(a + N);
+    @debug(b);
+    @debug(c);
+    @debug(s);
+    @debug(t);
+    @debug(d);
+    @debug(*p);
+    @debug(arr);
+    @debug(bytes);
+    @debug(grid);
+    @debug(mixed);
+    @debug(floats);
+    @debug(e);
+    @debug(f);
+    @debug(m);
+    @debug(neg);
+    @debug(sl);
+    const fetched = get() catch 0;
+    @debug(fetched);
+    @debug(NAMES);
+    @debug(twice(i32, 3) + 1);
+    @debug(twice(u8, 1));
+    return 0;
+}

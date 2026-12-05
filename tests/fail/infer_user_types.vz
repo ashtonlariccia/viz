@@ -1,0 +1,36 @@
+// error: 21:16
+// error: 24:15
+// note: 33:22
+// warning: 29:11
+// error: 29:15
+// warning: 30:11
+// error: 30:15
+// warning: 31:11
+// error: 31:15
+// warning: 32:11
+// error: 32:15
+// warning: 34:11
+// error: 34:17
+// Only built-in types are inferred: a struct, enum, error set or generic struct instance needs an
+// annotation, also inside a generic copy where `T` is one.
+struct Point { x: i32 }
+struct Box(T: type) { v: T }
+enum Mode: u8 { Read, Write }
+error Oops { Bad }
+
+const ORIGIN = Point { x: 0 };
+
+fn copy(T: type, a: T) -> T {
+    const b = a;
+    return b;
+}
+
+run main() -> u8 {
+    const p = Point { x: 1 };
+    const m = Mode::Read;
+    const e = Oops::Bad;
+    const b = Box(i32) { v: 1 };
+    const q: Point = copy(Point, Point { x: 2 });
+    const ptr = &q;
+    return 0;
+}

@@ -1,0 +1,24 @@
+// expect: 0
+// stdout: 3
+// stdout: [4, 8, 15]
+// stdout: 2
+// stdout: [Point { x: 1 }, Point { x: 2 }]
+// stdout: 2
+// stdout: [[1, 2], [3, 4]]
+// `[T, _]` counts the elements of the array literal that initializes it.
+struct Point { x: i32 }
+
+const PRIMES: [u8, _] = [2, 3];
+
+run main() -> u8 {
+    var xs: [i32, _] = [4, 8, 15];
+    @debug(xs.len());
+    @debug(xs);
+    const pts: [Point, _] = [Point { x: 1 }, Point { x: 2 }];
+    @debug(pts.len());
+    @debug(pts);
+    @debug(PRIMES.len());
+    const rows: [[i32, 2], _] = [[1, 2], [3, 4]];
+    @debug(rows);
+    return 0;
+}

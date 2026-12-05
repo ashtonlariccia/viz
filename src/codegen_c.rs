@@ -832,7 +832,7 @@ fn ctype(ty: Type) -> &'static str {
         Type::Void => "void",
         // An error is its code.
         Type::Error(_) => "uint16_t",
-        Type::Meta => unreachable!("sema rejects type-typed values"),
+        Type::Meta | Type::Infer => unreachable!("sema rejects or replaces these"),
         Type::Named(_)
         | Type::Enum(_)
         | Type::Struct(_)

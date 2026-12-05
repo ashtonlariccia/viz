@@ -183,6 +183,7 @@ pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> O
         Type::F32 | Type::F64 => Some(Value::Float(0.0)),
         Type::Void
         | Type::Meta
+        | Type::Infer
         | Type::Named(_)
         | Type::Ptr(_)
         | Type::ArrayExpr(_)
@@ -660,6 +661,8 @@ pub enum Type {
     F64,
     Bool,
     Void,
+    /// No type written: `var x = 5;`. Sema replaces it with the initializer's type.
+    Infer,
     /// `type`, written as the type of a parameter or global const. Allowed only there.
     Meta,
     /// A type name the parser read, an index into `Program::type_names`. Sema resolves it to
@@ -710,7 +713,8 @@ pub struct ArrayExpr {
     pub module: usize,
     pub elem: Type,
     pub elem_span: Span,
-    pub len: Expr,
+    /// `None` for `_`, a length counted from the initializer.
+    pub len: Option<Expr>,
     /// Set by sema the first time the type is resolved: the `Type::Array`, or `None` if the
     /// type has an error.
     pub resolved: Option<Option<Type>>,
@@ -746,6 +750,7 @@ impl Type {
             | Type::Bool
             | Type::Void
             | Type::Meta
+            | Type::Infer
             | Type::Named(_)
             | Type::Enum(_)
             | Type::Struct(_)
@@ -791,6 +796,7 @@ impl fmt::Display for Type {
             Type::Bool => "bool",
             Type::Void => "void",
             Type::Meta => "type",
+            Type::Infer => "_",
             Type::Named(_)
             | Type::Enum(_)
             | Type::Struct(_)
