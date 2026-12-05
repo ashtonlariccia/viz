@@ -25,7 +25,8 @@ executable that links no C library (§15). A native backend replaces the C backe
    `defer`s registered in it (§6.6).
 5. No exceptions. Control flow goes only where the code says. Errors are values (§12).
 6. Function return types are always written.
-7. Copies of large values are always explicit. *(Open: structs and arrays copy implicitly; see §18.)*
+7. No hidden copies. Values are copied only where the source shows it: assignment, passing an argument,
+   returning. Nothing copies behind your back. Large values are passed by pointer (or slice) by convention.
 8. Integer overflow wraps (two's complement), except under `try` or `catch`, where it is checked (§12.3).
 9. Unsafe operations are marked by their spelling, `as!` and the `@` builtins, so every unsafe spot is visible
    and searchable. There is no `unsafe` block.
@@ -611,8 +612,9 @@ return match (c) { true => 1, false => 0 };
 - A statement that starts with `match` is always the statement form.
 - An arm body is a block `{ ... }`, which is its own scope (`{}` means "do nothing", and the comma after a block arm is
   optional), or a **single simple statement** followed by a comma: an assignment, a compound assignment, a call
-  (including `@debug`), `return`, `break`, or `continue`. Anything else (`var`, `if`, `while`, a nested `match`)
-  needs a block.
+  (including `@debug`), a call under `try`, `catch` or postfix `!` (`try f()`, `f() catch 0`, `f() catch (e) { }`,
+  `f()!`), a `try` assignment (`try x += 1`), `return`, `break`, or `continue`. Anything else (`var`, `if`, `while`, a
+  nested `match`, `defer`) needs a block.
 
 **Expression form:**
 
@@ -1946,11 +1948,8 @@ Header lines beyond those in `CLAUDE.md`:
 
 ## 18. Deferred and open items
 
-**Open** items need a decision. The others have a status.
-
 | Item | Status |
 | --- | --- |
-| **Design rule 7** ("copies of large values are always explicit") | **Open.** Structs (v0.4.1) and arrays (v0.4.3) copy implicitly on assignment, passing and return; v0.4.2 kept value semantics with a pass-by-pointer convention. Reword or drop the rule |
 | Hex, binary, octal literals; digit separators | Deferred |
 | UTF-8 char type | Deferred |
 | Multi-line / raw string literals | Later |

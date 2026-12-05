@@ -1,0 +1,20 @@
+// error: 11:14
+// error: 12:14
+// error: 13:14
+// Only calls and assignments may follow `try` in a match arm, `!` only follows a call, and a
+// `defer` arm needs braces.
+fn f() -> !void {}
+
+fn arms(x: u8) -> !void {
+    var xs: [u8, 2] = [1, 2];
+    match (x) {
+        0 => try xs[0],
+        1 => xs[0]!,
+        2 => defer f()!,
+        else => try f(),
+    }
+}
+
+run main() -> u8 {
+    return 0;
+}

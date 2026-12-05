@@ -1,0 +1,41 @@
+// expect: 0
+// stdout: 99
+// stdout: Bad::Input
+// stdout: 8
+// stdout: 6
+// A statement-form match arm may be a single call under `try`, postfix `!` or `catch`, or a
+// `try` assignment.
+error Bad { Input }
+
+fn check(n: i32) -> !void {
+    if (n == 3 || n == 4) { return Bad::Input; }
+}
+
+fn value(n: i32) -> !i32 {
+    if (n == 6) { return Bad::Input; }
+    return n;
+}
+
+fn sum(xs: [i32]) -> !i32 {
+    var total: i32;
+    var i: usize;
+    while (i < xs.len()) : (i += 1) {
+        match (xs[i]) {
+            0 => try check(xs[i]),
+            1 => try total += value(xs[i]),
+            2 => check(xs[i])!,
+            3 => check(xs[i]) catch @debug(99 as i32),
+            4 => check(xs[i]) catch (e) { @debug(e); },
+            5 => try xs[i] += 1,
+            else => total += value(xs[i]) catch 7,
+        }
+    }
+    return total;
+}
+
+run main() -> !u8 {
+    var xs: [i32, 7] = [0, 1, 2, 3, 4, 5, 6];
+    @debug(try sum(xs[..]));
+    @debug(xs[5]);
+    return 0;
+}
