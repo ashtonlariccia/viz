@@ -422,6 +422,10 @@ pub enum ExprKind {
     Len {
         base: Box<Expr>,
     },
+    /// `base.ptr()`.
+    Ptr {
+        base: Box<Expr>,
+    },
 }
 
 pub struct FieldInit {
@@ -496,6 +500,7 @@ pub enum Type {
     I16,
     I32,
     I64,
+    Isize,
     U8,
     U16,
     U32,
@@ -576,7 +581,7 @@ impl Type {
             Type::I8 => (i8::MIN.into(), i8::MAX.into()),
             Type::I16 => (i16::MIN.into(), i16::MAX.into()),
             Type::I32 => (i32::MIN.into(), i32::MAX.into()),
-            Type::I64 => (i64::MIN.into(), i64::MAX.into()),
+            Type::I64 | Type::Isize => (i64::MIN.into(), i64::MAX.into()),
             Type::U8 => (0, u8::MAX.into()),
             Type::U16 => (0, u16::MAX.into()),
             Type::U32 => (0, u32::MAX.into()),
@@ -596,7 +601,10 @@ impl Type {
     }
 
     pub fn is_signed(self) -> bool {
-        matches!(self, Type::I8 | Type::I16 | Type::I32 | Type::I64)
+        matches!(
+            self,
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Isize
+        )
     }
 
     pub fn is_integer(self) -> bool {
@@ -615,6 +623,7 @@ impl fmt::Display for Type {
             Type::I16 => "i16",
             Type::I32 => "i32",
             Type::I64 => "i64",
+            Type::Isize => "isize",
             Type::U8 => "u8",
             Type::U16 => "u16",
             Type::U32 => "u32",

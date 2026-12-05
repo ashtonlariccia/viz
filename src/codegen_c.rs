@@ -3,79 +3,15 @@ use std::fmt::Write;
 use crate::ast::{ConstSlice, Type, UnaryOp, Value};
 use crate::ir::{BinOp, Enum, Func, Inst, Place, Program, Root, Step, Term, Trap};
 
-const PRELUDE: &str = "\
-#include <inttypes.h>
-#include <math.h>
-#include <stdarg.h>
-#include <stddef.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <stdlib.h>
-#include <string.h>
+/// Startup, syscalls, traps and `@debug` output, in place of a C library.
+const RUNTIME: &str = include_str!("runtime.c");
 
-_Noreturn static void vzrt_trap(const char *fmt, ...) {
-    va_list args;
-    fflush(stdout);
-    fputs(\"vz: trap: \", stderr);
-    va_start(args, fmt);
-    vfprintf(stderr, fmt, args);
-    va_end(args);
-    fputc('\\n', stderr);
-    abort();
-}
-
-/* What an empty slice points at. C makes NULL + 0 undefined, and slicing an empty slice does
-   exactly that. */
-static max_align_t vzrt_empty;
-
-/* Prints the shortest decimal that reads back as the same value. %g switches to an exponent
-   once the exponent reaches the precision, so a whole number below 1e16 is written out instead:
-   its shortest digits, then zeros. */
-static void vzrt_debug_float(double v, int is_f32) {
-    char buf[40];
-    int max = is_f32 ? 9 : 17;
-    int p = 1;
-    if (v != v) {
-        fputs(\"nan\", stdout);
-        return;
-    }
-    for (; p < max; p++) {
-        snprintf(buf, sizeof buf, \"%.*g\", p, v);
-        if ((is_f32 ? strtof(buf, NULL) : strtod(buf, NULL)) == v) {
-            break;
-        }
-    }
-    snprintf(buf, sizeof buf, \"%.*e\", p - 1, v);
-    char *e = strchr(buf, 'e');
-    if (e && atoi(e + 1) >= p && atoi(e + 1) < 16) {
-        char full[40];
-        int n = 0;
-        for (char *c = buf; c < e; c++) {
-            if (*c != '.') {
-                full[n++] = *c;
-            }
-        }
-        for (int zeros = atoi(e + 1) - p + 1; zeros > 0; zeros--) {
-            full[n++] = '0';
-        }
-        strcpy(full + n, \".0\");
-        fputs(full, stdout);
-        return;
-    }
-    snprintf(buf, sizeof buf, \"%.*g\", p, v);
-    if (!strpbrk(buf, \".ein\")) {
-        strcat(buf, \".0\");
-    }
-    fputs(buf, stdout);
-}
-
-";
-
-const INTEGERS: [Type; 9] = [
+const INTEGERS: [Type; 10] = [
     Type::I8,
     Type::I16,
     Type::I32,
     Type::I64,
+    Type::Isize,
     Type::U8,
     Type::U16,
     Type::U32,
@@ -84,7 +20,7 @@ const INTEGERS: [Type; 9] = [
 ];
 
 pub fn emit(program: &Program) -> String {
-    let mut out = String::from(PRELUDE);
+    let mut out = format!("{RUNTIME}\n");
     for from in [Type::F32, Type::F64] {
         for to in INTEGERS {
             saturate(&mut out, from, to);
@@ -147,7 +83,7 @@ pub fn emit(program: &Program) -> String {
     }
     writeln!(
         out,
-        "\nint main(void) {{ return (int)vz_{}(); }}",
+        "\nuint8_t vzrt_run(void) {{ return vz_{}(); }}",
         program.run
     )
     .unwrap();
@@ -163,11 +99,16 @@ fn saturate(out: &mut String, from: Type, to: Type) {
         // usize may be 32-bit. SIZE_MAX converts to exactly 2^32 or 2^64, or stays exact, and
         // either is a correct bound.
         (format!("({cf})SIZE_MAX"), "SIZE_MAX".to_string())
+    } else if to == Type::Isize {
+        // The same for isize, whose INTPTR_MIN is a power of two in either width.
+        (format!("({cf})INTPTR_MAX"), "INTPTR_MAX".to_string())
     } else {
         let high = format!("0x1p{}", (max + 1).trailing_zeros());
         (high, literal(to, Value::Int(max)))
     };
-    let low = if min == 0 {
+    let low = if to == Type::Isize {
+        format!("({cf})INTPTR_MIN")
+    } else if min == 0 {
         "-1.0".to_string()
     } else {
         format!("-0x1p{}", (-min).trailing_zeros())
@@ -217,23 +158,22 @@ fn func(out: &mut String, p: &Program, f: &Func) {
             Term::Br { cond, then, els } => {
                 format!("if (t{}) goto b{}; else goto b{};", cond.0, then.0, els.0)
             }
-            Term::Trap(Trap::DivZero) => "vzrt_trap(\"division by zero\");".to_string(),
-            Term::Trap(Trap::Index { index, len }) => format!(
-                "vzrt_trap(\"index out of bounds: index %zu, length %zu\", t{}, t{});",
-                index.0, len.0
-            ),
+            Term::Trap(Trap::DivZero) => "vzrt_trap_div();".to_string(),
+            Term::Trap(Trap::Index { index, len }) => {
+                format!("vzrt_trap_index(t{}, t{});", index.0, len.0)
+            }
             Term::Trap(Trap::Slice {
                 lo,
                 hi,
                 len,
                 inclusive,
-            }) => {
-                let op = if *inclusive { "..=" } else { ".." };
-                format!(
-                    "vzrt_trap(\"slice out of bounds: range %zu{op}%zu, length %zu\", t{}, t{}, t{});",
-                    lo.0, hi.0, len.0
-                )
-            }
+            }) => format!(
+                "vzrt_trap_slice(t{}, t{}, t{}, {});",
+                lo.0,
+                hi.0,
+                len.0,
+                u8::from(*inclusive)
+            ),
         };
         writeln!(out, "    {term}").unwrap();
     }
@@ -266,6 +206,25 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
             format!("t{d}.ptr = {src}.{member} + t{l}; t{d}.len = t{h} - t{l};")
         }
         Inst::Len { dst, src } => format!("t{} = t{}.len;", dst.0, src.0),
+        Inst::Ptr { dst, src } => {
+            let (src, ty) = place(p, f, src);
+            let member = if let Type::Array(_) = ty { "e" } else { "ptr" };
+            format!("t{} = {src}.{member};", dst.0)
+        }
+        Inst::Syscall { dst, args } => {
+            // Signed integers are sign-extended to 64 bits, unsigned ones zero-extended, and
+            // pointers passed as their address. Missing arguments are 0.
+            let mut regs: Vec<String> = args
+                .iter()
+                .map(|a| match f.temps[a.0] {
+                    Type::Ptr(_) => format!("(uint64_t)(uintptr_t)t{}", a.0),
+                    ty if ty.is_signed() => format!("(uint64_t)(int64_t)t{}", a.0),
+                    _ => format!("(uint64_t)t{}", a.0),
+                })
+                .collect();
+            regs.resize(7, "0".to_string());
+            format!("t{} = (intptr_t)vzrt_syscall({});", dst.0, regs.join(", "))
+        }
         // Signed overflow is UB in C, and narrow types promote to int, so `+ - *` and
         // negation are done in uint64_t and converted back to the Viz type.
         Inst::Unary {
@@ -334,7 +293,10 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
         }
         Inst::Debug { src } => {
             let t = src.0;
-            format!("{} putchar('\\n');", print(p, f.temps[t], &format!("t{t}")))
+            format!(
+                "{} vzrt_out(\"\\n\", 1);",
+                print(p, f.temps[t], &format!("t{t}"))
+            )
         }
     }
 }
@@ -342,20 +304,23 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
 /// A C statement that prints `value`, of type `ty`, without a newline.
 fn print(p: &Program, ty: Type, value: &str) -> String {
     match ty {
-        Type::Bool => format!("fputs({value} ? \"true\" : \"false\", stdout);"),
-        Type::Usize => format!("printf(\"%zu\", {value});"),
+        Type::Bool => format!("vzrt_debug_bool({value});"),
         Type::F32 => format!("vzrt_debug_float({value}, 1);"),
         Type::F64 => format!("vzrt_debug_float({value}, 0);"),
-        Type::Enum(i) => format!("fputs(vzrt_name_{}({value}), stdout);", p.enums[i].name),
+        Type::Enum(i) => format!("vzrt_name_{}({value});", p.enums[i].name),
         Type::Struct(_) | Type::Array(_) | Type::Slice(_) => {
             let name = debug_name(p, ty).expect("an aggregate");
             format!("{name}({value});")
         }
-        // Not `%p`, whose format varies by libc.
-        Type::Ptr(_) => format!("printf(\"0x%\" PRIxPTR, (uintptr_t){value});"),
-        ty if ty.is_signed() => format!("printf(\"%\" PRId64, (int64_t){value});"),
-        _ => format!("printf(\"%\" PRIu64, (uint64_t){value});"),
+        Type::Ptr(_) => format!("vzrt_debug_ptr((uintptr_t){value});"),
+        ty if ty.is_signed() => format!("vzrt_debug_i64((int64_t){value});"),
+        _ => format!("vzrt_debug_u64((uint64_t){value});"),
     }
+}
+
+/// A C statement that writes `text`, which needs no escaping, to stdout.
+fn puts(text: &str) -> String {
+    format!("vzrt_out(\"{text}\", {});", text.len())
 }
 
 /// The C lvalue for a place, and its type: its root, then each field's member or array element.
@@ -527,7 +492,7 @@ fn ctype_of(p: &Program, ty: Type) -> String {
     }
 }
 
-/// An enum's C type, a constant for each variant, and a function that names a value.
+/// An enum's C type, a constant for each variant, and a function that prints a value's name.
 /// C's `enum` is always `int`-sized, so the backing type is a plain typedef instead.
 fn enum_defs(out: &mut String, e: &Enum) {
     let name = &e.name;
@@ -552,12 +517,12 @@ fn enum_defs(out: &mut String, e: &Enum) {
     let (last, rest) = e.variants.split_last().expect("enums have variants");
     let mut body = String::new();
     for (v, _) in rest {
-        write!(body, "v == vzv_{name}.vz_{v} ? \"{v}\" : ").unwrap();
+        write!(body, "if (v == vzv_{name}.vz_{v}) {} else ", puts(v)).unwrap();
     }
-    write!(body, "\"{}\"", last.0).unwrap();
+    body.push_str(&puts(&last.0));
     writeln!(
         out,
-        "static const char *vzrt_name_{name}(vz_{name} v) {{ return {body}; }}\n"
+        "static void vzrt_name_{name}(vz_{name} v) {{ {body} }}\n"
     )
     .unwrap();
 }
@@ -663,15 +628,15 @@ fn debug_def(out: &mut String, p: &Program, ty: Type) {
                 } else {
                     ", ".to_string()
                 };
-                writeln!(out, "    fputs(\"{before}{name}: \", stdout);").unwrap();
+                writeln!(out, "    {}", puts(&format!("{before}{name}: "))).unwrap();
                 writeln!(out, "    {}", print(p, *ty, &format!("v.vz_{name}"))).unwrap();
             }
-            writeln!(out, "    fputs(\" }}\", stdout);\n}}\n").unwrap();
+            writeln!(out, "    {}\n}}\n", puts(" }")).unwrap();
             return;
         }
         Type::Array(k) => (p.arrays[k].elem, p.arrays[k].len.to_string(), "v.e[i]"),
         Type::Slice(k) if p.slices[k].elem == Type::U8 => {
-            writeln!(out, "    fwrite(v.ptr, 1, v.len, stdout);\n}}\n").unwrap();
+            writeln!(out, "    vzrt_out(v.ptr, v.len);\n}}\n").unwrap();
             return;
         }
         Type::Slice(k) => (p.slices[k].elem, "v.len".to_string(), "v.ptr[i]"),
@@ -679,12 +644,12 @@ fn debug_def(out: &mut String, p: &Program, ty: Type) {
     };
     writeln!(
         out,
-        "    fputs(\"[\", stdout);
+        "    vzrt_out(\"[\", 1);
     for (size_t i = 0; i < {len}; i++) {{
-        if (i > 0) fputs(\", \", stdout);
+        if (i > 0) vzrt_out(\", \", 2);
         {}
     }}
-    fputs(\"]\", stdout);
+    vzrt_out(\"]\", 1);
 }}
 ",
         print(p, elem, at)
@@ -695,9 +660,14 @@ fn debug_def(out: &mut String, p: &Program, ty: Type) {
 fn literal(ty: Type, value: Value) -> String {
     let value = match value {
         Value::Int(v) => v,
-        Value::Float(v) if v.is_nan() => return "NAN".to_string(),
+        Value::Float(v) if v.is_nan() => return "__builtin_nanf(\"\")".to_string(),
         Value::Float(v) if v.is_infinite() => {
-            return if v > 0.0 { "INFINITY" } else { "-INFINITY" }.to_string();
+            return if v > 0.0 {
+                "__builtin_inff()"
+            } else {
+                "-__builtin_inff()"
+            }
+            .to_string();
         }
         Value::Float(v) => {
             let suffix = if ty == Type::F32 { "f" } else { "" };
@@ -740,6 +710,7 @@ fn ctype(ty: Type) -> &'static str {
         Type::I16 => "int16_t",
         Type::I32 => "int32_t",
         Type::I64 => "int64_t",
+        Type::Isize => "intptr_t",
         Type::U8 | Type::Bool => "uint8_t",
         Type::U16 => "uint16_t",
         Type::U32 => "uint32_t",
@@ -767,6 +738,7 @@ fn unsigned_ctype(ty: Type) -> &'static str {
         Type::I16 | Type::U16 => "uint16_t",
         Type::I32 | Type::U32 => "uint32_t",
         Type::I64 | Type::U64 => "uint64_t",
+        Type::Isize => "uintptr_t",
         Type::Usize => "size_t",
         _ => unreachable!("not an integer type"),
     }

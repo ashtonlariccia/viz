@@ -1,0 +1,7 @@
+// expect: 0
+// stdout: true
+run main() -> u8 {
+    const pid: isize = @syscall_x86_64(39);
+    @debug(pid > 0);
+    return 0;
+}

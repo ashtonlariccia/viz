@@ -43,6 +43,14 @@ fn main() -> ExitCode {
         }
     }
     total += 1;
+    match static_elf(&work.join("static_elf")) {
+        Ok(()) => println!("ok   static, freestanding binary"),
+        Err(e) => {
+            failed += 1;
+            println!("FAIL static, freestanding binary: {e}");
+        }
+    }
+    total += 1;
     match default_std(&work.join("default_std")) {
         Ok(()) => println!("ok   stdlib in the repo"),
         Err(e) => {
@@ -225,6 +233,63 @@ run main() -> u8 {
     Ok(())
 }
 
+/// A compiled program must be a static executable with no C library: no `PT_INTERP` segment
+/// asks for a dynamic loader, and no `DT_NEEDED` entry names a shared library.
+fn static_elf(dir: &Path) -> Result<(), String> {
+    const SRC: &str = "\
+run main() -> u8 {
+    @debug(1.5 as f64);
+    return 0;
+}
+";
+    const PT_DYNAMIC: u64 = 2;
+    const PT_INTERP: u64 = 3;
+    const DT_NEEDED: u64 = 1;
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("elf.vz");
+    fs::write(&file, SRC).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "vzc failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let elf = fs::read(dir.join("elf")).unwrap();
+    // A little-endian integer of `len` bytes at `at`.
+    let field = |at: u64, len: u64| -> Result<u64, String> {
+        let bytes = elf
+            .get(at as usize..(at + len) as usize)
+            .ok_or_else(|| format!("truncated ELF file: {len} bytes at {at}"))?;
+        Ok(bytes.iter().rev().fold(0, |v, &b| v << 8 | u64::from(b)))
+    };
+    // A 64-bit little-endian ELF file.
+    if elf.get(..6) != Some(b"\x7fELF\x02\x01") {
+        return Err("not a 64-bit little-endian ELF file".to_string());
+    }
+    let (phoff, phentsize, phnum) = (field(0x20, 8)?, field(0x36, 2)?, field(0x38, 2)?);
+    for i in 0..phnum {
+        let ph = phoff + i * phentsize;
+        match field(ph, 4)? {
+            PT_INTERP => return Err("it has a PT_INTERP segment".to_string()),
+            PT_DYNAMIC => {
+                let (offset, size) = (field(ph + 8, 8)?, field(ph + 32, 8)?);
+                for entry in (offset..offset + size).step_by(16) {
+                    if field(entry, 8)? == DT_NEEDED {
+                        return Err("it has a DT_NEEDED entry".to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Turns `root:3:14: error: ...` into `error 3:14`, and `<root's dir>/geo.vz:3:14: error: ...`
 /// into `error geo.vz:3:14`.
 fn location(line: &str, root: &Path) -> Option<String> {
@@ -258,7 +323,7 @@ struct Kind {
     global: &'static str,
 }
 
-const KINDS: [Kind; 13] = [
+const KINDS: [Kind; 14] = [
     Kind {
         ty: "i32",
         var: "i",
@@ -270,6 +335,12 @@ const KINDS: [Kind; 13] = [
         var: "u",
         local: "cu",
         global: "GU",
+    },
+    Kind {
+        ty: "isize",
+        var: "z",
+        local: "cz",
+        global: "GZ",
     },
     Kind {
         ty: "f64",
@@ -346,9 +417,10 @@ const BINARY: [&str; 13] = [
 const UNARY: [&str; 4] = ["-", "!", "*", "&"];
 const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
 const CASTS: [&str; 2] = ["as", "as!"];
-const TARGETS: [&str; 10] = [
+const TARGETS: [&str; 11] = [
     "i32",
     "u8",
+    "isize",
     "f64",
     "bool",
     "Mode",
@@ -364,6 +436,7 @@ enum Mode: u8 { Read, Write }
 struct Point { x: i32, y: i32 }
 const GI: i32 = 7;
 const GU: u8 = 200;
+const GZ: isize = -5;
 const GF: f64 = 1.5;
 const GB: bool = true;
 const GE: Mode = Mode::Write;
@@ -375,6 +448,7 @@ const GSL: [const i32] = GA[..];
 const MATRIX_LOCALS: &str = "\
     var i: i32 = 7;
     var u: u8 = 200;
+    var z: isize = -5;
     var f: f64 = 1.5;
     var b: bool = true;
     var e: Mode = Mode::Write;
@@ -384,6 +458,7 @@ const MATRIX_LOCALS: &str = "\
     var sl: [const i32] = a[..];
     const ci: i32 = 7;
     const cu: u8 = 200;
+    const cz: isize = -5;
     const cf: f64 = 1.5;
     const cb: bool = true;
     const ce: Mode = Mode::Write;
@@ -394,8 +469,8 @@ const MATRIX_LOCALS: &str = "\
 ";
 
 /// The names `MATRIX_DECLS` declares.
-const DEFS: [&str; 10] = [
-    "Mode", "Point", "GI", "GU", "GF", "GB", "GE", "GS", "GA", "GSL",
+const DEFS: [&str; 11] = [
+    "Mode", "Point", "GI", "GU", "GZ", "GF", "GB", "GE", "GS", "GA", "GSL",
 ];
 
 /// `src` with each name in `DEFS` qualified as `defs::name`.
@@ -451,9 +526,10 @@ run main() -> u8 {
     Ok(())
 }
 
-/// Every operator against every type kind, in four contexts: runtime operands, folded local
-/// consts, an initializer whose declared type is a hint, and a global const initializer
-/// (compound assignment uses the first and second, plus global consts as targets). Each
+/// Every operator, and `@syscall_x86_64` with each argument, against every type kind, in four
+/// contexts: runtime operands, folded local consts, an initializer whose declared type is a
+/// hint, and a global const initializer (compound assignment uses the first and second, plus
+/// global consts as targets). Each
 /// case must compile and run, or be rejected with diagnostics. Never a panic, a `cc` failure,
 /// or a crash. Returns the number of cases and a description of each bug. If `modular`, the types
 /// and global consts come from another module, named as `defs::Point`.
@@ -481,6 +557,10 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
                 exprs.push((format!("($0) {op} {to}"), vec![k], to));
             }
         }
+    }
+    // getpid ignores its arguments, so any value is safe to pass.
+    for k in &KINDS {
+        exprs.push(("@syscall_x86_64(39, $0)".to_string(), vec![k], "isize"));
     }
     let fill = |template: &str, operands: &[&Kind], at: fn(&Kind) -> &str| {
         let mut e = template.to_string();

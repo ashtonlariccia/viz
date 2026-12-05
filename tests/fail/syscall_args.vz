@@ -1,0 +1,45 @@
+// error: 19:20
+// error: 29:25
+// error: 30:25
+// error: 31:25
+// error: 32:25
+// error: 33:25
+// error: 34:25
+// error: 35:25
+// error: 36:25
+// error: 37:5
+// error: 38:5
+// error: 39:21
+// error: 40:21
+// warning: 41:11
+// error: 41:20
+enum Mode: u8 { Read, Write }
+struct Point { x: i32, y: i32 }
+
+const PID: isize = @syscall_x86_64(39);
+
+run main() -> u8 {
+    var b: bool = true;
+    var f: f64 = 1.5;
+    var e: Mode = Mode::Read;
+    var s: Point = Point { x: 1, y: 2 };
+    var a: [u8, 2] = [1, 2];
+    const sl: [const u8] = "ab";
+    var i: i32 = 1;
+    @syscall_x86_64(39, b);
+    @syscall_x86_64(39, f);
+    @syscall_x86_64(39, e);
+    @syscall_x86_64(39, s);
+    @syscall_x86_64(39, a);
+    @syscall_x86_64(39, sl);
+    @syscall_x86_64(39, 2.5);
+    @syscall_x86_64(39, 5000000000);
+    @syscall_x86_64(39, 1, 2, 3, 4, 5, 6, 7);
+    @syscall_x86_64();
+    @syscall_x86_64(&i);
+    @syscall_x86_64(b);
+    const r: i64 = @syscall_x86_64(39);
+    // Each allowed kind, after a cast where one is needed.
+    @syscall_x86_64(39, b as u8, e as u8, &i, sl.ptr(), sl.len(), -100);
+    return 0;
+}

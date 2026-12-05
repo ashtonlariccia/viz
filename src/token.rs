@@ -40,6 +40,7 @@ pub enum TokenKind {
     U16,
     U32,
     U64,
+    Isize,
     Usize,
     F32,
     F64,

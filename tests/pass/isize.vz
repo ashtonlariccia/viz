@@ -1,0 +1,67 @@
+// expect: 0
+// stdout: -2147483648
+// stdout: 2147483647
+// stdout: 5000000000
+// stdout: -5000000000
+// stdout: 5000000001
+// stdout: -9223372036854775808
+// stdout: -9223372036854775808
+// stdout: 0
+// stdout: 9223372036854775807
+// stdout: -5
+// stdout: -70000
+// stdout: 65535
+// stdout: 200
+// stdout: 1
+// stdout: -1
+// stdout: 255
+// stdout: 18446744073709551615
+// stdout: -1.0
+// stdout: 25000000000
+// stdout: 9223372036854775807
+// stdout: -9223372036854775808
+// stdout: 2
+run main() -> u8 {
+    const lo: isize = -2147483648;
+    const hi: isize = 2147483647;
+    @debug(lo);
+    @debug(hi);
+    // Only `as!` makes a constant outside the 32-bit range, and arithmetic on it is then checked
+    // against 64 bits.
+    const big: isize = 5000000000 as! isize;
+    @debug(big);
+    @debug(-big);
+    @debug(big + 1);
+
+    var min: isize = -9223372036854775808 as! isize;
+    var neg1: isize = -1;
+    @debug(min);
+    @debug(min / neg1);
+    @debug(min % neg1);
+    @debug(min - 1);
+
+    var b: i8 = -5;
+    var i: i32 = -70000;
+    var u: u16 = 65535;
+    var c: u8 = 200;
+    @debug(b as isize);
+    @debug(i as isize);
+    @debug(u as isize);
+    @debug(c as isize);
+    @debug(true as isize);
+    @debug(neg1 as i64);
+    @debug(neg1 as! u8);
+    @debug(neg1 as! usize);
+    @debug(neg1 as! f64);
+    var f: f64 = 2.5e10;
+    var huge: f64 = 1e30;
+    @debug(f as! isize);
+    @debug(huge as! isize);
+    @debug(-huge as! isize);
+
+    match (neg1) {
+        -1 => @debug(2 as isize),
+        else => @debug(3 as isize),
+    }
+    return 0;
+}

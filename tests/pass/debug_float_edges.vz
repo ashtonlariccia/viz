@@ -1,0 +1,77 @@
+// expect: 0
+// stdout: 5e-324
+// stdout: 1e-323
+// stdout: 5e-323
+// stdout: 1e-322
+// stdout: 2.225073858507201e-308
+// stdout: 2.2250738585072014e-308
+// stdout: 1e-45
+// stdout: 3e-45
+// stdout: 3e-44
+// stdout: 1e-43
+// stdout: 1.1754942e-38
+// stdout: 1.1754944e-38
+// stdout: 1e+22
+// stdout: 1e+23
+// stdout: 0.001
+// stdout: 1e-07
+// stdout: 1e+21
+// stdout: 9999999999999998.0
+// stdout: 1e+16
+// stdout: 10000000000000002.0
+// stdout: 1234567890123456.8
+// stdout: 16777216.0
+// stdout: 16777216.0
+// stdout: 0.3
+// stdout: 0.30000001192092896
+// stdout: 0.30000000000000004
+// stdout: 1.7976931348623157e+308
+// stdout: 3.4028235e+38
+// stdout: 7.120236347223045e-307
+// stdout: 4.35
+// stdout: -1.5e-10
+run main() -> u8 {
+    // Subnormals: the smallest ones, which have few digits to round, and both sides of the
+    // smallest normal.
+    @debug(5e-324 as f64);
+    @debug(1e-323 as f64);
+    @debug(5e-323 as f64);
+    @debug(1e-322 as f64);
+    @debug(2.225073858507201e-308 as f64);
+    @debug(2.2250738585072014e-308 as f64);
+    @debug(1e-45 as f32);
+    @debug(3e-45 as f32);
+    @debug(3e-44 as f32);
+    @debug(1e-43 as f32);
+    @debug(1.1754942e-38 as f32);
+    @debug(1.1754944e-38 as f32);
+
+    // Powers of ten, exact and not.
+    @debug(1e22 as f64);
+    @debug(1e23 as f64);
+    @debug(1e-3 as f64);
+    @debug(1e-7 as f64);
+    @debug(1e21 as f64);
+
+    // The 1e16 cutoff for writing whole numbers out.
+    @debug(9999999999999998.0 as f64);
+    @debug(1e16 as f64);
+    @debug(10000000000000002.0 as f64);
+    @debug(1234567890123456.8 as f64);
+    @debug(16777216.0 as f32);
+    @debug(16777217.0 as! f32);
+
+    // f32 and f64 shortest forms of the same value.
+    const third: f32 = 0.3;
+    @debug(third);
+    @debug(third as f64);
+    @debug(0.1 as f64 + 0.2 as f64);
+
+    @debug(1.7976931348623157e308 as f64);
+    @debug(3.4028235e38 as f32);
+    // A power of two, where the gap below is half the gap above.
+    @debug(7.120236347223045e-307 as f64);
+    @debug(4.35 as f64);
+    @debug(-1.5e-10 as f64);
+    return 0;
+}

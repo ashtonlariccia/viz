@@ -9,12 +9,13 @@ the full pipeline end to end.
 - `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, `v0.2.1.md` adds the
   temporary `@debug` builtin on top of that, `v0.3.md` adds casts and floats, `v0.4.md` adds `match`,
   `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, `v0.4.3.md` adds arrays, slices,
-  strings and `undef`, and `v0.4.4.md` adds modules and imports.
+  strings and `undef`, `v0.4.4.md` adds modules and imports, and `v0.4.5.md` adds raw syscalls, `isize`
+  and freestanding binaries.
   They win over this file, over comments, and over your own ideas.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
   Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
   as the code.
-- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2, v0.4.3 and v0.4.4 specify. Deferred features (see "Deferred and open items" in `v0.md`)
+- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2, v0.4.3, v0.4.4 and v0.4.5 specify. Deferred features (see "Deferred and open items" in `v0.md`)
   get no code, stubs, or keywords. No speculative generality.
 - `README.md` describes the current language. Whenever a version lands, update its current version,
   feature list, specs table and example in the same change.
@@ -68,6 +69,7 @@ src/
   ir.rs         IR types
   lower.rs      AST → IR
   codegen_c.rs  IR → C source
+  runtime.c     the C runtime emitted into every program: _start, syscalls, traps, @debug output
 tests/
   pass/         programs that must compile and exit with a given code
   fail/         programs that must be rejected at a given location
@@ -105,9 +107,11 @@ C silently breaks several v0 rules. The generated code must work around each one
   - C's truncation toward zero already matches the spec.
 - **Names:** prefix every Viz identifier (e.g. `vz_`) so a Viz name can never collide with a C keyword
   or libc symbol.
-- **Entry point:** emit `int main(void) { return (int)vz_<run-name>(); }`.
+- **Entry point:** the runtime's `_start` calls `uint8_t vzrt_run(void) { return vz_<run-name>(); }`, which
+  codegen emits, and exits with its result. There is no C `main` and no C library.
 - **Global consts** are folded at compile time; emit literals (or `static const`).
-- Invoke `cc -std=c11 -O2 -ffp-contract=off` from PATH on `<name>.vz.c` in the current directory, and keep it.
+- Invoke `cc -std=c11 -O2 -ffp-contract=off -nostdlib -static -ffreestanding -fno-stack-protector -fno-builtin`
+  from PATH on `<name>.vz.c` in the current directory, and keep it.
   These are internal flags; `vzc` itself takes none in v0. Never use `-ffast-math`. When targeting 32-bit x86,
   `-msse2 -mfpmath=sse` are also required, so float math doesn't run at 80-bit x87 precision.
   Tests only run on x86_64, so vzc doesn't pass them yet.

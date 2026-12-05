@@ -1,9 +1,10 @@
 # Viz
 
 Viz is a low-level, general-purpose language aiming for a middle ground between C, Rust and Zig.
-Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a native binary.
+Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a static Linux x86_64
+binary that links no C library.
 
-**Current version: v0.4.4** (modules and imports). The long-term priority is runtime
+**Current version: v0.4.5** (OS access). The long-term priority is runtime
 speed; for now the priority is a small, precise spec.
 
 ## Example
@@ -47,15 +48,15 @@ run main() -> u8 {
         inv::Shape::Circle => "circle",
         inv::Shape::Square => "square",
     };
-    @debug(label);                           // square
+    @syscall_x86_64(1, 1, label.ptr(), label.len());   // write(1, ...): square
     return item.count as! u8;                // exit code 60
 }
 ```
 
 ## The language today
 
-- **Types:** `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `usize` (32 or 64 bits), `f32`, `f64`,
-  `bool`, and `void` for return types.
+- **Types:** `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `isize` and `usize` (32 or 64 bits),
+  `f32`, `f64`, `bool`, and `void` for return types.
 - **Declarations:** functions with explicit return types, called in any order; one `run` entry point
   whose `u8` result is the exit code; global `const` evaluated at compile time; local `const` and
   zero-initialized `var`. Every binding is annotated.
@@ -92,6 +93,10 @@ run main() -> u8 {
   single item (`use "./geo.vz"::distance;`), every file in a directory (`use "./shapes/*";`), or a
   standard library module (`use stdio;`), renamed with `as`. Everything is private unless marked `pub`.
   Modules may import each other, and the whole program still compiles into one binary.
+- **OS access:** `@syscall_x86_64(number, args...)` makes a raw Linux syscall with up to six integer
+  or pointer arguments and returns the kernel's `isize` result (`-errno` on failure). `a.ptr()` gives a
+  pointer to an array's or slice's first element, to pass with `a.len()`. Programs are static
+  executables with no C library: their own startup code, syscalls and output.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
 Not yet: heap memory, a standard library, and calling C. See the specs for what's planned.
@@ -111,11 +116,12 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.4.2.md`](v0.4.2.md) | Pointers |
 | [`v0.4.3.md`](v0.4.3.md) | Arrays, slices and strings |
 | [`v0.4.4.md`](v0.4.4.md) | Modules and imports |
+| [`v0.4.5.md`](v0.4.5.md) | Raw syscalls, `.ptr()`, `isize`, freestanding binaries |
 
 ## Building
 
-Needs a Rust toolchain and a C compiler on `PATH` as `cc`. With Nix and direnv, `direnv allow`
-loads the toolchain from `flake.nix`.
+Needs Linux on x86_64, a Rust toolchain, and a C compiler on `PATH` as `cc` (used only to compile;
+programs link no C library). With Nix and direnv, `direnv allow` loads the toolchain from `flake.nix`.
 
 ```
 cargo build --release

@@ -167,6 +167,17 @@ pub enum Inst {
         dst: Temp,
         src: Temp,
     },
+    /// A pointer to the first element of `src`, an array or slice place.
+    Ptr {
+        dst: Temp,
+        src: Place,
+    },
+    /// `@syscall_x86_64`: the syscall numbered `args[0]`, with the rest as its arguments, each an
+    /// integer or pointer passed as 64 bits. `dst` gets the raw result.
+    Syscall {
+        dst: Temp,
+        args: Vec<Temp>,
+    },
 }
 
 #[derive(Clone, Copy)]

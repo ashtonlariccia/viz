@@ -1,0 +1,75 @@
+// expect: 0
+// stdout: true
+// stdout: 255
+// stdout: -22
+// stdout: 65535
+// stdout: -22
+// stdout: 4294967295
+// stdout: -22
+// stdout: 4611686018427387904
+// stdout: -22
+// stdout: 5000000000
+// stdout: -22
+// stdout: 7
+// stdout: 0
+// stdout: 3
+// stdout: 4
+// stdout: 4
+// stdout: 0
+// stdout: 3
+// stdout: abc
+// stdout: 4
+// stdout: 305419896
+// stdout: 4
+// stdout: 305419896
+
+// lseek on a memfd returns the offset it was given, so it shows how each argument was extended
+// to 64 bits: a negative offset is EINVAL (-22).
+run main() -> u8 {
+    const fd: isize = @syscall_x86_64(319, "viz".ptr(), 0);     // memfd_create
+    @debug(fd >= 0);
+    var a: u8 = 255;
+    var b: i8 = -1;
+    var c: u16 = 65535;
+    var d: i16 = -1;
+    var e: u32 = 4294967295;
+    var f: i32 = -1;
+    var g: u64 = 4611686018427387904;
+    var h: i64 = -1;
+    var i: usize = 5000000000 as! usize;
+    var j: isize = -1;
+    var k: isize = 7;
+    @debug(@syscall_x86_64(8, fd, a, 0));
+    @debug(@syscall_x86_64(8, fd, b, 0));
+    @debug(@syscall_x86_64(8, fd, c, 0));
+    @debug(@syscall_x86_64(8, fd, d, 0));
+    @debug(@syscall_x86_64(8, fd, e, 0));
+    @debug(@syscall_x86_64(8, fd, f, 0));
+    @debug(@syscall_x86_64(8, fd, g, 0));
+    @debug(@syscall_x86_64(8, fd, h, 0));
+    @debug(@syscall_x86_64(8, fd, i, 0));
+    @debug(@syscall_x86_64(8, fd, j, 0));
+    @debug(@syscall_x86_64(8, fd, k, 0));
+
+    // Pointers: *const u8, *u32, *const u32 to write, then *u8 and *u32 to read back.
+    @debug(@syscall_x86_64(8, fd, 0, 0));
+    const text: [const u8] = "abc";
+    @debug(@syscall_x86_64(1, fd, text.ptr(), text.len()));
+    var x: u32 = 305419896;
+    @debug(@syscall_x86_64(1, fd, &x, 4));
+    const px: *const u32 = &x;
+    @debug(@syscall_x86_64(1, fd, px, 4));
+    @debug(@syscall_x86_64(8, fd, 0, 0));
+    var buf: [u8, 3] = undef;
+    @debug(@syscall_x86_64(0, fd, buf.ptr(), buf.len()));
+    @debug(buf[..]);
+    var y: u32;
+    @debug(@syscall_x86_64(0, fd, &y, 4));
+    @debug(y);
+    var z: u32;
+    const pz: *u32 = &z;
+    @debug(@syscall_x86_64(0, fd, pz, 4));
+    @debug(z);
+    @syscall_x86_64(3, fd);
+    return 0;
+}

@@ -1,0 +1,8 @@
+// expect: 0
+// stdout: -9
+run main() -> u8 {
+    const msg: [const u8] = "lost";
+    // EBADF
+    @debug(@syscall_x86_64(1, 999, msg.ptr(), msg.len()));
+    return 0;
+}

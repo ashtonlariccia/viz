@@ -1,0 +1,9 @@
+// expect: 0
+// stdout: to stdout
+run main() -> u8 {
+    const err: [const u8] = "to stderr\n";
+    const out: [const u8] = "to stdout\n";
+    @syscall_x86_64(1, 2, err.ptr(), err.len());
+    @syscall_x86_64(1, 1, out.ptr(), out.len());
+    return 0;
+}

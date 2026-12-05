@@ -265,7 +265,9 @@ impl<'a> Builder<'a> {
                 self.finish(Term::Ret(t));
             }
             StmtKind::Expr(e) => match &e.kind {
-                ExprKind::Builtin { name, args } => self.builtin(name, args),
+                ExprKind::Builtin { name, args } => {
+                    self.builtin(name, args);
+                }
                 _ => {
                     self.call(e);
                 }
@@ -412,11 +414,19 @@ impl<'a> Builder<'a> {
         dst
     }
 
-    fn builtin(&mut self, name: &Ident, args: &[Expr]) {
+    /// Returns the result of a builtin that has one.
+    fn builtin(&mut self, name: &Ident, args: &[Expr]) -> Option<Temp> {
         match name.name.as_str() {
             "debug" => {
                 let src = self.expr(&args[0]);
                 self.push(Inst::Debug { src });
+                None
+            }
+            "syscall_x86_64" => {
+                let args = args.iter().map(|a| self.expr(a)).collect();
+                let dst = self.temp(Type::Isize);
+                self.push(Inst::Syscall { dst, args });
+                Some(dst)
             }
             _ => unreachable!("sema rejects unknown builtins"),
         }
@@ -499,7 +509,9 @@ impl<'a> Builder<'a> {
                 dst
             }
             ExprKind::Call { .. } => self.call(e).expect("sema rejects void calls as values"),
-            ExprKind::Builtin { .. } => unreachable!("sema rejects void builtins as values"),
+            ExprKind::Builtin { name, args } => self
+                .builtin(name, args)
+                .expect("sema rejects void builtins as values"),
             ExprKind::Unary { op, operand } => {
                 let src = self.expr(operand);
                 let dst = self.temp(ty);
@@ -651,6 +663,18 @@ impl<'a> Builder<'a> {
                 }
                 let dst = self.temp(ty);
                 self.push(Inst::Len { dst, src });
+                dst
+            }
+            ExprKind::Ptr { base } => {
+                let src = match base.ty {
+                    Some(Type::Array(_)) => self.place(base),
+                    _ => Place {
+                        root: Root::Temp(self.expr(base)),
+                        path: Vec::new(),
+                    },
+                };
+                let dst = self.temp(ty);
+                self.push(Inst::Ptr { dst, src });
                 dst
             }
             ExprKind::Cast { operand, .. } => {

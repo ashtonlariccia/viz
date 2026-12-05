@@ -37,8 +37,20 @@ fn compile(path: &Path) -> Result<(), String> {
         format!("vzc: error: cannot write '{name}': {e}\n")
     })?;
     let status = Command::new("cc")
-        // No FMA contraction, so runtime float math matches the compile-time folder.
-        .args(["-std=c11", "-O2", "-ffp-contract=off", "-o"])
+        // No FMA contraction, so runtime float math matches the compile-time folder. No C
+        // library: the runtime in the generated C provides startup, memcpy and the rest, and
+        // the stack protector would call into libc on failure.
+        .args([
+            "-std=c11",
+            "-O2",
+            "-ffp-contract=off",
+            "-nostdlib",
+            "-static",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-fno-builtin",
+            "-o",
+        ])
         .arg(&binary)
         .arg(&c_file)
         .status()

@@ -1,0 +1,39 @@
+// error: 13:22
+// error: 14:23
+// error: 15:33
+// error: 19:24
+// error: 21:24
+// error: 23:22
+// error: 24:22
+// error: 25:22
+// error: 27:24
+// error: 28:24
+// error: 29:5
+run main() -> u8 {
+    const a: isize = 2147483648;
+    const b: isize = -2147483649;
+    const c: isize = 2147483647 + 1;
+    const big: isize = 5000000000 as! isize;
+    const ok: isize = big * 2;
+    var d: i64 = 1;
+    const e: isize = d as isize;
+    var f: u32 = 1;
+    const g: isize = f as isize;
+    var h: isize = 1;
+    const i: i32 = h as i32;
+    const j: f64 = h as f64;
+    const k: u64 = h as u64;
+    var l: usize = 1;
+    const m: isize = l as isize;
+    const n: usize = h as usize;
+    match (h) {
+        0 => @debug(h),
+        1 => @debug(h),
+    }
+    @debug(a + b + c + ok + e + g + m);
+    @debug(i);
+    @debug(j);
+    @debug(k);
+    @debug(n);
+    return 0;
+}

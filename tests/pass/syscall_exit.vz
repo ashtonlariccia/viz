@@ -1,0 +1,9 @@
+// expect: 42
+// stdout: before
+run main() -> u8 {
+    @debug("before");
+    // exit_group, with its result ignored and no warning.
+    @syscall_x86_64(231, 42);
+    @debug("after");
+    return 0;
+}

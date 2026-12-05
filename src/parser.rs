@@ -383,6 +383,7 @@ impl Parser<'_> {
             TokenKind::U16 => Type::U16,
             TokenKind::U32 => Type::U32,
             TokenKind::U64 => Type::U64,
+            TokenKind::Isize => Type::Isize,
             TokenKind::Usize => Type::Usize,
             TokenKind::F32 => Type::F32,
             TokenKind::F64 => Type::F64,
@@ -1046,8 +1047,8 @@ impl Parser<'_> {
         Ok(Expr::new(kind, span))
     }
 
-    /// A primary expression or a dereference, then any `.field`s, `.len()`s, and `[...]`s, which
-    /// bind tighter than unary operators.
+    /// A primary expression or a dereference, then any `.field`s, `.len()`s, `.ptr()`s, and
+    /// `[...]`s, which bind tighter than unary operators.
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut e = if self.peek() == TokenKind::Star {
             self.deref()?
@@ -1060,10 +1061,17 @@ impl Parser<'_> {
                 TokenKind::Dot => {
                     self.next();
                     let name = self.ident("field name")?;
-                    if name.name == "len" && self.peek() == TokenKind::LParen {
+                    if matches!(name.name.as_str(), "len" | "ptr")
+                        && self.peek() == TokenKind::LParen
+                    {
                         self.next();
                         let end = self.expect(TokenKind::RParen, "')'")?.span.end;
-                        let kind = ExprKind::Len { base: Box::new(e) };
+                        let base = Box::new(e);
+                        let kind = if name.name == "len" {
+                            ExprKind::Len { base }
+                        } else {
+                            ExprKind::Ptr { base }
+                        };
                         Expr::new(kind, Span { start, end })
                     } else {
                         let span = Span {
@@ -1431,6 +1439,7 @@ mod tests {
                 format!("(slice {} {}{op}{})", show(base), end(lo), end(hi))
             }
             ExprKind::Len { base } => format!("(len {})", show(base)),
+            ExprKind::Ptr { base } => format!("(ptr {})", show(base)),
             ExprKind::ArrayLit(elems) => {
                 let elems: Vec<String> = elems.iter().map(show).collect();
                 format!("[{}]", elems.join(" "))
@@ -1545,6 +1554,8 @@ mod tests {
         assert_eq!(expr("*p.len()"), "(len (deref p))");
         assert_eq!(expr("a[1..].len() - 1"), "(- (len (slice a 1.._)) 1)");
         assert_eq!(expr("s.len"), "(. s len)");
+        assert_eq!(expr("s.ptr()"), "(ptr s)");
+        assert_eq!(expr("s.ptr"), "(. s ptr)");
     }
 
     #[test]

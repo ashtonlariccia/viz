@@ -305,6 +305,7 @@ pub fn keyword(s: &str) -> TokenKind {
         "u16" => TokenKind::U16,
         "u32" => TokenKind::U32,
         "u64" => TokenKind::U64,
+        "isize" => TokenKind::Isize,
         "usize" => TokenKind::Usize,
         "f32" => TokenKind::F32,
         "f64" => TokenKind::F64,

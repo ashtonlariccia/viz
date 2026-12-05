@@ -928,8 +928,8 @@ impl Sema<'_> {
         let backing = self.enums[i].backing;
         if is_unsigned(backing) {
             let (_, mut max) = backing.range().expect("unsigned types are integers");
-            if backing == Type::Usize {
-                max = USIZE32_MAX;
+            if let Some((_, high)) = narrow(backing) {
+                max = high;
             }
             // The next automatic value, or `None` after an error.
             let mut next = Some(0);
@@ -1651,6 +1651,48 @@ impl Sema<'_> {
         Some(Type::Ptr(intern(&mut self.pointers, p)))
     }
 
+    /// Types `base.ptr()`: `*T` if the elements can be written, as through `&base[0]`, and
+    /// `*const T` if not. Like `&`, an array base needs a place.
+    fn ptr(&mut self, base: &mut Expr) -> Option<Type> {
+        let place = if base.is_place() {
+            self.place(base, false)?
+        } else {
+            let ty = self.expr(base, None)?;
+            if let Type::Array(_) = ty {
+                self.error(base.span, "cannot take the address of a temporary array");
+                return None;
+            }
+            Place { ty, readonly: None }
+        };
+        let p = match place.ty {
+            Type::Array(k) => Pointer {
+                to: self.arrays[k].elem,
+                is_const: place.readonly.is_some(),
+            },
+            // The elements are reached through the slice's pointer, so only its type matters.
+            Type::Slice(k) => Pointer {
+                to: self.slices[k].elem,
+                is_const: self.slices[k].is_const,
+            },
+            ty => {
+                if !unknown(ty) {
+                    let what = self.type_name(ty);
+                    let message = if self.points_to_sequence(ty) {
+                        format!("{what} has no '.ptr()'; dereference it with '*' first")
+                    } else {
+                        format!("{what} has no '.ptr()'")
+                    };
+                    self.error(base.span, message);
+                }
+                return None;
+            }
+        };
+        if unknown(p.to) {
+            return None;
+        }
+        Some(Type::Ptr(intern(&mut self.pointers, p)))
+    }
+
     /// Reports `base.name` where `base` is a pointer. There's no auto-dereference.
     fn field_of_pointer(&mut self, base: &Expr, name: &Ident) {
         let ty = self.type_name(base.ty.expect("typed by the caller"));
@@ -1765,6 +1807,13 @@ impl Sema<'_> {
                     let message = format!("cannot return the address of {what} '{name}'");
                     self.error(e.span, message);
                 }
+                if let ExprKind::Ptr { base } = &e.kind
+                    && matches!(base.ty, Some(Type::Array(_)))
+                    && let Some((what, name)) = self.local_root(base)
+                {
+                    let message = format!("cannot return a pointer into {what} '{name}'");
+                    self.error(e.span, message);
+                }
                 if let ExprKind::Slice { base, .. } = &e.kind
                     && matches!(base.ty, Some(Type::Array(_)))
                     && let Some((what, name)) = self.local_root(base)
@@ -1868,6 +1917,42 @@ impl Sema<'_> {
                     self.expr(arg, None);
                 }
                 Some(Type::Void)
+            }
+            "syscall_x86_64" => {
+                if let Some(ctx) = self.const_ctx {
+                    self.error(name.span, format!("{ctx} cannot make syscalls"));
+                    return None;
+                }
+                if std::env::consts::ARCH != "x86_64" {
+                    self.error(name.span, "'@syscall_x86_64' requires an x86_64 target");
+                }
+                if args.is_empty() || args.len() > 7 {
+                    let message = format!(
+                        "'@syscall_x86_64' takes a number and 0 to 6 arguments, found {} values",
+                        args.len()
+                    );
+                    self.error(name.span, message);
+                }
+                // Untyped literals take the result type, so negative values like -100 work.
+                for (n, arg) in args.iter_mut().enumerate() {
+                    let Some(ty) = self.expr(arg, Some(Type::Isize)) else {
+                        continue;
+                    };
+                    if n == 0 && !ty.is_integer() {
+                        let message = format!(
+                            "syscall number must be an integer, found {}",
+                            self.type_name(ty)
+                        );
+                        self.error(arg.span, message);
+                    } else if !ty.is_integer() && !matches!(ty, Type::Ptr(_)) {
+                        let message = format!(
+                            "syscall argument must be an integer or a pointer, found {}",
+                            self.type_name(ty)
+                        );
+                        self.error(arg.span, message);
+                    }
+                }
+                Some(Type::Isize)
             }
             _ => {
                 self.error(name.span, format!("unknown builtin '@{}'", name.name));
@@ -2037,13 +2122,16 @@ impl Sema<'_> {
                 };
                 (ty, value)
             }
-            ExprKind::Deref { .. } | ExprKind::Addr { .. } if self.const_ctx.is_some() => {
+            ExprKind::Deref { .. } | ExprKind::Addr { .. } | ExprKind::Ptr { .. }
+                if self.const_ctx.is_some() =>
+            {
                 let ctx = self.const_ctx.expect("checked by the guard");
                 self.error(span, format!("{ctx} cannot use pointers"));
                 return None;
             }
             ExprKind::Deref { operand } => (self.pointee(operand)?.1.to, None),
             ExprKind::Addr { operand } => (self.addr(operand)?, None),
+            ExprKind::Ptr { base } => (self.ptr(base)?, None),
             ExprKind::Str(bytes) => {
                 let k = intern(
                     &mut self.slices,
@@ -2521,6 +2609,14 @@ impl Sema<'_> {
         {
             let v = i128::from(v);
             let (min, _) = ty.range().expect("signed types are integers");
+            if let Some((low, _)) = narrow(ty)
+                && -v < low
+            {
+                let message =
+                    format!("integer literal {v} out of range for {ty}, which may be 32-bit");
+                self.error(operand.span, message);
+                return None;
+            }
             if -v < min {
                 self.error(
                     operand.span,
@@ -2540,7 +2636,7 @@ impl Sema<'_> {
             Some(Value::Int(v)) => Some(Value::Int(self.in_range(
                 v.checked_neg(),
                 ty,
-                false,
+                is_wide(v, ty),
                 span,
             )?)),
             Some(Value::Float(v)) => Some(Value::Float(-v)),
@@ -2749,9 +2845,9 @@ impl Sema<'_> {
                 None if has_else => self.warning(arms[last].span, "unreachable code"),
                 _ => {}
             }
-        } else if ty == Type::Usize {
+        } else if narrow(ty).is_some() {
             if !has_else {
-                self.error(span, "match on usize needs an 'else' arm");
+                self.error(span, format!("match on {ty} needs an 'else' arm"));
             }
         } else {
             let (min, max) = ty.range().unwrap_or((0, 1));
@@ -2980,7 +3076,7 @@ impl Sema<'_> {
             BinOp::And => return Some(Value::Int((l != 0 && r != 0).into())),
             BinOp::Or => return Some(Value::Int((l != 0 || r != 0).into())),
         };
-        let wide = l > USIZE32_MAX || r > USIZE32_MAX;
+        let wide = is_wide(l, ty) || is_wide(r, ty);
         Some(Value::Int(self.in_range(value, ty, wide, span)?))
     }
 
@@ -3010,18 +3106,19 @@ impl Sema<'_> {
         Some(Value::Float(v))
     }
 
-    /// `value` is `None` if it overflowed i128. `usize` may be 32-bit, so a usize result above
-    /// u32::MAX is an overflow unless an operand is `wide`: already above it, which only `as!`
-    /// can make.
+    /// `value` is `None` if it overflowed i128. `usize` and `isize` may be 32-bit, so a result
+    /// outside their 32-bit range is an overflow unless an operand is `wide`: already outside it,
+    /// which only `as!` can make.
     fn in_range(&mut self, value: Option<i128>, ty: Type, wide: bool, span: Span) -> Option<i128> {
-        let (min, mut max) = ty.range().expect("arithmetic is only on integers");
-        if ty == Type::Usize && !wide {
-            max = USIZE32_MAX;
-        }
+        let (min, max) = ty.range().expect("arithmetic is only on integers");
+        let (low, high) = match narrow(ty) {
+            Some(range) if !wide => range,
+            _ => (min, max),
+        };
         match value {
-            Some(v) if (min..=max).contains(&v) => Some(v),
-            Some(v) if ty == Type::Usize && v > max && v <= u64::MAX.into() => {
-                let message = "overflow in constant expression: usize may be 32-bit";
+            Some(v) if (low..=high).contains(&v) => Some(v),
+            Some(v) if (min..=max).contains(&v) => {
+                let message = format!("overflow in constant expression: {ty} may be 32-bit");
                 self.error(span, message);
                 None
             }
@@ -3051,9 +3148,10 @@ impl Sema<'_> {
             self.error(span, message);
             return None;
         };
-        if ty == Type::Usize && v > USIZE32_MAX {
-            let message =
-                format!("integer literal {v} out of range for usize, which may be 32-bit");
+        if let Some((_, high)) = narrow(ty)
+            && v > high
+        {
+            let message = format!("integer literal {v} out of range for {ty}, which may be 32-bit");
             self.error(span, message);
             return None;
         }
@@ -3172,7 +3270,20 @@ impl Sema<'_> {
     }
 }
 
-const USIZE32_MAX: i128 = u32::MAX as i128;
+/// The range of `usize` or `isize` on a 32-bit target, which their constants stay in unless
+/// `as!` made one wider.
+fn narrow(ty: Type) -> Option<(i128, i128)> {
+    match ty {
+        Type::Usize => Some((0, u32::MAX.into())),
+        Type::Isize => Some((i32::MIN.into(), i32::MAX.into())),
+        _ => None,
+    }
+}
+
+/// Whether `v`, of type `ty`, is outside the 32-bit range of `usize` or `isize`.
+fn is_wide(v: i128, ty: Type) -> bool {
+    narrow(ty).is_some_and(|(low, high)| !(low..=high).contains(&v))
+}
 
 #[derive(PartialEq)]
 enum Conversion {
@@ -3181,11 +3292,11 @@ enum Conversion {
 }
 
 /// Number types by the values they hold: unsigned types by their smallest and largest width
-/// (`usize` is 32 or 64 bits), signed types by width, floats by mantissa bits.
+/// (`usize` is 32 or 64 bits), signed types likewise (`isize`), floats by mantissa bits.
 enum Class {
     Bool,
     Unsigned(u32, u32),
-    Signed(u32),
+    Signed(u32, u32),
     Float(u32),
 }
 
@@ -3196,10 +3307,11 @@ fn class(ty: Type) -> Option<Class> {
         Type::U32 => Class::Unsigned(32, 32),
         Type::U64 => Class::Unsigned(64, 64),
         Type::Usize => Class::Unsigned(32, 64),
-        Type::I8 => Class::Signed(8),
-        Type::I16 => Class::Signed(16),
-        Type::I32 => Class::Signed(32),
-        Type::I64 => Class::Signed(64),
+        Type::I8 => Class::Signed(8, 8),
+        Type::I16 => Class::Signed(16, 16),
+        Type::I32 => Class::Signed(32, 32),
+        Type::I64 => Class::Signed(64, 64),
+        Type::Isize => Class::Signed(32, 64),
         Type::F32 => Class::Float(24),
         Type::F64 => Class::Float(53),
         Type::Bool => Class::Bool,
@@ -3228,16 +3340,16 @@ fn conversion(from: Type, to: Type) -> Option<Conversion> {
         return Some(Conversion::Lossless);
     }
     let lossless = match (class(from)?, class(to)?) {
-        (Class::Bool, Class::Unsigned(..) | Class::Signed(_)) => true,
+        (Class::Bool, Class::Unsigned(..) | Class::Signed(..)) => true,
         (Class::Bool, _) | (_, Class::Bool) => return None,
         (Class::Unsigned(_, from), Class::Unsigned(to, _)) => from <= to,
         // The sign bit leaves one bit less for the value.
-        (Class::Unsigned(_, from), Class::Signed(to)) => from < to,
-        (Class::Signed(from), Class::Signed(to)) => from <= to,
-        (Class::Signed(_), Class::Unsigned(..)) => false,
+        (Class::Unsigned(_, from), Class::Signed(to, _)) => from < to,
+        (Class::Signed(_, from), Class::Signed(to, _)) => from <= to,
+        (Class::Signed(..), Class::Unsigned(..)) => false,
         (Class::Unsigned(_, from), Class::Float(mantissa)) => from <= mantissa,
-        (Class::Signed(from), Class::Float(mantissa)) => from - 1 <= mantissa,
-        (Class::Float(_), Class::Unsigned(..) | Class::Signed(_)) => false,
+        (Class::Signed(_, from), Class::Float(mantissa)) => from - 1 <= mantissa,
+        (Class::Float(_), Class::Unsigned(..) | Class::Signed(..)) => false,
         (Class::Float(from), Class::Float(to)) => from <= to,
     };
     Some(if lossless {
@@ -3337,7 +3449,8 @@ fn has_call(e: &Expr) -> bool {
         | ExprKind::Addr { operand }
         | ExprKind::ArrayFill(operand)
         | ExprKind::Field { base: operand, .. }
-        | ExprKind::Len { base: operand } => has_call(operand),
+        | ExprKind::Len { base: operand }
+        | ExprKind::Ptr { base: operand } => has_call(operand),
         ExprKind::Binary { lhs, rhs, .. }
         | ExprKind::Index {
             base: lhs,
