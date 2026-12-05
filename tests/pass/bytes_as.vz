@@ -1,0 +1,55 @@
+// expect: 0
+// stdout: 4
+// stdout: 8589934593
+// stdout: 0
+// stdout: 3
+// stdout: 2
+// stdout: Fault::BadCast
+// stdout: Fault::BadCast
+// stdout: 99
+// stdout: 7
+// `@bytes_as` views bytes as typed elements in place. A wrong length or a misaligned start is
+// `Fault::BadCast` under `try` and `catch`. An empty slice is never misaligned.
+
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn show(b: [u8]) -> !void {
+    const pts: [Point] = try @bytes_as(Point, b);
+    @debug(pts.len());
+}
+
+run main() -> u8 {
+    // u64 elements, so the bytes are aligned for a Point.
+    var words: [u64, 4] = [0, ..];
+    const bytes: [u8] = @as_bytes(words[..]);
+    const pts: [Point] = @bytes_as(Point, bytes);
+    @debug(pts.len());
+    pts[1] = Point { x: 1, y: 2 };
+    // The same memory: little-endian x, then y.
+    @debug(words[1]);
+    @debug(@bytes_as(Point, bytes[3..3]).len());
+    const ro: [const u8] = bytes[8..];
+    const cpts: [const Point] = @bytes_as(Point, ro);
+    @debug(cpts.len());
+    show(bytes[0..16]) catch (e) {
+        @debug(e);
+    };
+    show(bytes[0..10]) catch (e) {
+        @debug(e);
+    };
+    show(bytes[1..9]) catch (e) {
+        @debug(e);
+    };
+    // `Fault::BadCast` is the only error it can produce.
+    const twelve: [u8] = bytes[0..12];
+    const n: usize = @bytes_as(Point, twelve).len() catch {
+        Fault::BadCast => 99,
+    };
+    @debug(n);
+    const shifted: [u8] = bytes[1..9];
+    @debug(@bytes_as(Point, shifted).len() catch 7);
+    return 0;
+}

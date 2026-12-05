@@ -1,4 +1,6 @@
-use crate::ast::{Array, Pointer, Slice, Type, UnaryOp, Value};
+use std::collections::HashMap;
+
+use crate::ast::{Array, Layout, Pointer, Slice, Type, UnaryOp, Value};
 
 pub struct Program {
     pub funcs: Vec<Func>,
@@ -24,6 +26,9 @@ pub struct Program {
     pub run_fails: bool,
     /// Whether `run` returns void, so the exit code is 0.
     pub run_void: bool,
+    /// Each struct, array and slice type's layout, by the rules `@sizeof` uses, which the C
+    /// compiler's must match.
+    pub layouts: HashMap<Type, Layout>,
 }
 
 pub struct Enum {
@@ -196,6 +201,23 @@ pub enum Inst {
         dst: Temp,
         args: Vec<Temp>,
     },
+    /// The slice of `len` elements starting where pointer `ptr` points.
+    SliceFrom {
+        dst: Temp,
+        ptr: Temp,
+        len: Temp,
+    },
+    /// The memory slice `src` points to, as `len` elements of `dst`'s element type.
+    Reslice {
+        dst: Temp,
+        src: Temp,
+        len: Temp,
+    },
+    /// The address slice `src` points to, a `usize`.
+    Address {
+        dst: Temp,
+        src: Temp,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -228,7 +250,7 @@ pub enum Term {
     Trap(Trap),
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub enum Trap {
     DivZero,
     /// Postfix `!` on a call that failed with the error in `err`.
@@ -247,5 +269,17 @@ pub enum Trap {
         hi: Temp,
         len: Temp,
         inclusive: bool,
+    },
+    /// `@bytes_as` on `len` bytes, not a multiple of the size of the type named `name`.
+    BadSize {
+        len: Temp,
+        size: u64,
+        name: String,
+    },
+    /// `@bytes_as` on bytes at address `addr`, not aligned for the type named `name`.
+    Misaligned {
+        addr: Temp,
+        align: u64,
+        name: String,
     },
 }

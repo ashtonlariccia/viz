@@ -1,0 +1,14 @@
+// error: 9:5
+// error: 10:5
+// error: 11:22
+// `@as_bytes` and `@bytes_as` keep `const`: bytes of a `[const T]` can't be written.
+
+run main() -> u8 {
+    const nums: [i32, 2] = [1, 2];
+    const ro: [const u8] = @as_bytes(nums[..]);
+    ro[0] = 1;
+    @bytes_as(u16, ro)[0] = 2;
+    const rw: [u8] = @as_bytes(nums[..]);
+    @debug(rw.len());
+    return 0;
+}

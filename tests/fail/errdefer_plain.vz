@@ -1,0 +1,17 @@
+// error: 10:5
+// error: 14:5
+// `errdefer` needs a function that returns an error union.
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+fn plain() -> void {
+    errdefer say(1);
+}
+
+run main() -> u8 {
+    errdefer say(2);
+    plain();
+    return 0;
+}

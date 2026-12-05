@@ -1,0 +1,22 @@
+// error: 10:27
+// error: 15:27
+// error: 16:22
+// error: 17:22
+// error: 18:24
+// error: 19:12
+// error: 20:31
+// What the memory builtins accept.
+
+const BYTES: [const u8] = @as_bytes("ab");
+
+run main() -> u8 {
+    var a: [i32, 2] = [1, 2];
+    const s: [i32] = a[..];
+    @debug(@bytes_as(i32, s));
+    @debug(@bytes_as(void, @as_bytes(s)));
+    @debug(@as_bytes(a));
+    @debug(@slice_from(a, 2));
+    @debug(@slice_from(&a[0]));
+    @debug(@slice_from(&a[0], -1));
+    return 0;
+}

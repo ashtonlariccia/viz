@@ -1,0 +1,15 @@
+// trap: division by zero
+// stdout: 1
+// A trap is termination: no `defer` runs.
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+run main() -> u8 {
+    defer say(2);
+    say(1);
+    var zero: i32 = 0;
+    say(10 / zero);
+    return 0;
+}

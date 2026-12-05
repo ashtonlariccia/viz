@@ -1,0 +1,71 @@
+// expect: 1
+// stdout: 2
+// stdout: 5
+// stdout: 2
+// stdout: 1
+// stdout: 0
+// stdout: 2
+// stdout: 5
+// stdout: 2
+// stdout: 1
+// stdout: 3
+// stdout: 0
+// stdout: 7
+// stdout: Bad::Input
+// stdout: 5
+// stdout: 6
+// stdout: 8
+// stderr: error: Bad::Input
+// An `errdefer` runs only when its function returns an error: `return` of an error, or a `try`
+// passing one on. A block left normally drops its `errdefer`s.
+
+error Bad { Input }
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+fn check(n: i32) -> !i32 {
+    errdefer say(1);
+    defer say(2);
+    if (n < 0) {
+        return Bad::Input;
+    }
+    return n;
+}
+
+fn passes(n: i32) -> !i32 {
+    errdefer say(3);
+    const v: i32 = try check(n);
+    return v;
+}
+
+// An error-typed value returned is an error too.
+fn error_value(e: Bad) -> !void {
+    errdefer say(7);
+    return e;
+}
+
+fn blocks(c: bool) -> !void {
+    if (c) {
+        errdefer say(4);
+        say(5);
+    }
+    errdefer say(6);
+    if (c) {
+        return Bad::Input;
+    }
+}
+
+run main() -> !void {
+    @debug(check(5) catch 0);
+    @debug(check(-1) catch 0);
+    @debug(passes(5) catch 0);
+    @debug(passes(-1) catch 0);
+    error_value(Bad::Input) catch (e) {
+        @debug(e);
+    };
+    try blocks(false);
+    errdefer say(8);
+    try blocks(true);
+}

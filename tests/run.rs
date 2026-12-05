@@ -58,6 +58,22 @@ fn main() -> ExitCode {
             println!("FAIL stdlib in the repo: {e}");
         }
     }
+    total += 1;
+    match layout_asserts(&work.join("layout_asserts")) {
+        Ok(()) => println!("ok   layout checks in the generated C"),
+        Err(e) => {
+            failed += 1;
+            println!("FAIL layout checks in the generated C: {e}");
+        }
+    }
+    total += 1;
+    match misaligned_trap(&work.join("misaligned_trap")) {
+        Ok(()) => println!("ok   misaligned @bytes_as trap message"),
+        Err(e) => {
+            failed += 1;
+            println!("FAIL misaligned @bytes_as trap message: {e}");
+        }
+    }
     for (k, what) in [
         "",
         " with types from another module",
@@ -261,6 +277,100 @@ run main() -> u8 {
     Ok(())
 }
 
+/// The generated C checks each struct, array and slice type's layout against the one vzc
+/// computed, with a `_Static_assert`.
+fn layout_asserts(dir: &Path) -> Result<(), String> {
+    const SRC: &str = "\
+struct Padded {
+    a: u8,
+    b: u32,
+    c: u8,
+}
+
+run main() -> u8 {
+    const ps: [Padded, 2] = [Padded { a: 1, b: 2, c: 3 }, ..];
+    const view: [const Padded] = ps[..];
+    @debug(view.len());
+    return 0;
+}
+";
+    // What identifies each type's C struct definition, and the layout to check. Array and slice
+    // types are numbered, so their names are read from the definitions.
+    const WANT: [(&str, u64, u64); 3] = [
+        ("vz_m0_Padded {", 12, 4),
+        ("{ vz_m0_Padded e[2]; }", 24, 4),
+        ("{ vz_m0_Padded const *ptr; size_t len; }", 16, 8),
+    ];
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("layout.vz");
+    fs::write(&file, SRC).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "vzc failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let c = fs::read_to_string(dir.join("layout.vz.c")).unwrap();
+    for (def, size, align) in WANT {
+        let name = c
+            .lines()
+            .find_map(|l| l.strip_prefix("struct ").filter(|rest| rest.contains(def)))
+            .and_then(|rest| rest.split(' ').next())
+            .ok_or_else(|| format!("no definition with {def:?} in the generated C"))?;
+        let want =
+            format!("_Static_assert(sizeof({name}) == {size} && _Alignof({name}) == {align}, ");
+        if !c.contains(&want) {
+            return Err(format!("no {want:?} in the generated C"));
+        }
+    }
+    Ok(())
+}
+
+/// Addresses change between runs, so the trap message of a misaligned `@bytes_as` is checked by
+/// its shape: the address is `0x` and lowercase hex.
+fn misaligned_trap(dir: &Path) -> Result<(), String> {
+    const SRC: &str = "\
+run main() -> u8 {
+    var words: [u64, 2] = [0, ..];
+    const bytes: [u8] = @as_bytes(words[..]);
+    @debug(@bytes_as(u32, bytes[1..9]).len());
+    return 0;
+}
+";
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("misaligned.vz");
+    fs::write(&file, SRC).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "vzc failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let run = Command::new(dir.join("misaligned")).output().unwrap();
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    let hex = stderr
+        .strip_prefix("vz: trap: bad cast: address 0x")
+        .and_then(|rest| rest.strip_suffix(" is not aligned to u32's alignment 4\n"))
+        .unwrap_or("");
+    if run.status.signal() != Some(SIGABRT)
+        || hex.is_empty()
+        || !hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return Err(format!("expected a misaligned trap, got {stderr:?}"));
+    }
+    Ok(())
+}
+
 /// A compiled program must be a static executable with no C library: no `PT_INTERP` segment
 /// asks for a dynamic loader, and no `DT_NEEDED` entry names a shared library.
 fn static_elf(dir: &Path) -> Result<(), String> {
@@ -351,7 +461,7 @@ struct Kind {
     global: &'static str,
 }
 
-const KINDS: [Kind; 16] = [
+const KINDS: [Kind; 17] = [
     Kind {
         ty: "i32",
         var: "i",
@@ -369,6 +479,13 @@ const KINDS: [Kind; 16] = [
         var: "z",
         local: "cz",
         global: "GZ",
+    },
+    // The one integer type that converts to and from pointers.
+    Kind {
+        ty: "usize",
+        var: "w",
+        local: "cw",
+        global: "GW",
     },
     Kind {
         ty: "f64",
@@ -457,16 +574,18 @@ const BINARY: [&str; 13] = [
 const UNARY: [&str; 4] = ["-", "!", "*", "&"];
 const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
 const CASTS: [&str; 2] = ["as", "as!"];
-const TARGETS: [&str; 13] = [
+const TARGETS: [&str; 15] = [
     "i32",
     "u8",
     "isize",
+    "usize",
     "f64",
     "bool",
     "Mode",
     "Point",
     "*i32",
     "*const i32",
+    "*u8",
     "[i32, 2]",
     "[const i32]",
     "Oops",
@@ -479,6 +598,7 @@ struct Point { x: i32, y: i32 }
 const GI: i32 = 7;
 const GU: u8 = 200;
 const GZ: isize = -5;
+const GW: usize = 4096;
 const GF: f64 = 1.5;
 const GB: bool = true;
 const GE: Mode = Mode::Write;
@@ -496,6 +616,7 @@ const MATRIX_LOCALS: &str = "\
     var i: i32 = 7;
     var u: u8 = 200;
     var z: isize = -5;
+    var w: usize = 4096;
     var f: f64 = 1.5;
     var b: bool = true;
     var e: Mode = Mode::Write;
@@ -508,6 +629,7 @@ const MATRIX_LOCALS: &str = "\
     const ci: i32 = 7;
     const cu: u8 = 200;
     const cz: isize = -5;
+    const cw: usize = 4096;
     const cf: f64 = 1.5;
     const cb: bool = true;
     const ce: Mode = Mode::Write;
@@ -517,12 +639,13 @@ const MATRIX_LOCALS: &str = "\
     const csl: [const i32] = a[..];
     const cer: Oops = Oops::Bad;
     const cg: Box(i32) = Box(i32) { v: 3 };
+    var by: [u64, 4] = [0, ..];
 ";
 
 /// The names `MATRIX_DECLS` declares.
-const DEFS: [&str; 16] = [
-    "Mode", "Point", "GI", "GU", "GZ", "GF", "GB", "GE", "GS", "GA", "GSL", "Oops", "GR", "boom",
-    "Box", "GG",
+const DEFS: [&str; 17] = [
+    "Mode", "Point", "GI", "GU", "GZ", "GW", "GF", "GB", "GE", "GS", "GA", "GSL", "Oops", "GR",
+    "boom", "Box", "GG",
 ];
 
 /// `src` with each name in `DEFS` qualified as `defs::name`.
@@ -578,8 +701,9 @@ run main() -> u8 {
     Ok(())
 }
 
-/// Every operator, `@syscall_x86_64` with each argument, and `try`, `catch` and postfix `!`,
-/// against every type kind, in four contexts: runtime operands, folded local consts, an
+/// Every operator, `@syscall_x86_64` and the memory builtins with each argument, and `try`,
+/// `catch` and postfix `!`, against every type kind, in four contexts: runtime operands, folded
+/// local consts, an
 /// initializer whose declared type is a hint, and a global const initializer (compound
 /// assignment uses the first and second, plus global consts as targets). `try`, `catch` and `!`
 /// run in a `run` that returns an error union. Each
@@ -614,6 +738,21 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
     // getpid ignores its arguments, so any value is safe to pass.
     for k in &KINDS {
         exprs.push(("@syscall_x86_64(39, $0)".to_string(), vec![k], "isize"));
+    }
+    // The memory builtins, with every kind where a type, a slice or a pointer goes. `by` holds
+    // 32 bytes aligned for every type, so viewing them as any type succeeds.
+    for k in &KINDS {
+        exprs.push(("@sizeof($0)".to_string(), vec![k], "usize"));
+        exprs.push(("@as_bytes($0)".to_string(), vec![k], "[u8]"));
+        exprs.push(("@bytes_as(u8, $0)".to_string(), vec![k], "[u8]"));
+        exprs.push(("@slice_from($0, 1)".to_string(), vec![k], "[i32]"));
+    }
+    for to in TARGETS {
+        exprs.push((format!("@sizeof({to})"), Vec::new(), "usize"));
+        exprs.push((format!("@alignof({to})"), Vec::new(), "usize"));
+        let view = format!("@bytes_as({to}, @as_bytes(by[..]))");
+        exprs.push((format!("{view}.len()"), Vec::new(), "usize"));
+        exprs.push((format!("@as_bytes({view}).len()"), Vec::new(), "usize"));
     }
     let fill = |template: &str, operands: &[&Kind], at: fn(&Kind) -> &str| {
         let mut e = template.to_string();
@@ -692,8 +831,8 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
     run_cases(dir, &programs, modular)
 }
 
-/// Every operator, compound assignment and cast inside a generic function, with `T` bound to each
-/// type kind in turn, applied to parameters of type `T`.
+/// Every operator, compound assignment, cast and memory builtin inside a generic function, with `T`
+/// bound to each type kind in turn, applied to parameters of type `T`.
 fn generic_matrix(dir: &Path) -> (usize, Vec<String>) {
     let mut lines = Vec::new();
     for op in BINARY {
@@ -710,9 +849,16 @@ fn generic_matrix(dir: &Path) -> (usize, Vec<String>) {
             lines.push(format!("@debug((x) {op} {to});"));
         }
     }
+    lines.push("@debug(@sizeof(T));".to_string());
+    lines.push("@debug(@alignof(T));".to_string());
+    lines.push("@debug(@as_bytes(x).len());".to_string());
+    lines.push("@debug(@slice_from(&x, 1).len());".to_string());
+    lines.push(
+        "var by: [u64, 4] = [0, ..]; @debug(@bytes_as(T, @as_bytes(by[..])).len());".to_string(),
+    );
     let mut programs = Vec::new();
     // The literal kinds repeat the types of the others.
-    for k in KINDS.iter().take(12) {
+    for k in KINDS.iter().take(13) {
         for line in &lines {
             let src = format!(
                 "{MATRIX_DECLS}fn generic(T: type, x: T, y: T) -> void {{\n    {line}\n}}\n\

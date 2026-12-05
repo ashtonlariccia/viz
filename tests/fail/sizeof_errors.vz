@@ -1,0 +1,23 @@
+// error: 11:24
+// error: 16:20
+// error: 17:20
+// error: 18:21
+// error: 19:20
+// error: 20:12
+// error: 21:20
+// `@sizeof` and `@alignof` take a type with a layout, and a struct can't size itself.
+
+struct Loop {
+    data: [u8, @sizeof(Loop)],
+}
+
+run main() -> u8 {
+    var x: i32 = 1;
+    @debug(@sizeof(void));
+    @debug(@sizeof(x) + x);
+    @debug(@alignof(3));
+    @debug(@sizeof(type));
+    @debug(@sizeof(i32, u8));
+    @debug(@sizeof(!i32));
+    return 0;
+}

@@ -1,0 +1,35 @@
+// expect: 0
+// stdout: 12
+// stdout: 1
+// stdout: 2
+// stdout: 0
+// stdout: [7, 2, 3]
+// stdout: 24
+// stdout: 8
+// `@as_bytes` views any slice as its bytes, and `@bytes_as` turns them back. A `[const T]` gives a
+// `[const u8]`.
+
+struct Pair {
+    a: u32,
+    b: u16,
+}
+
+run main() -> u8 {
+    var nums: [u32, 3] = [1, 2, 3];
+    const bytes: [u8] = @as_bytes(nums[..]);
+    @debug(bytes.len());
+    @debug(bytes[0]);
+    // Little-endian, four bytes each.
+    @debug(bytes[4]);
+    @debug(bytes[5]);
+    bytes[0] = 7;
+    const back: [u32] = @bytes_as(u32, bytes);
+    @debug(back);
+    // Padding counts: each Pair is 8 bytes.
+    const pairs: [Pair, 3] = [Pair { a: 1, b: 2 }, ..];
+    const ro: [const u8] = @as_bytes(pairs[..]);
+    @debug(ro.len());
+    const one: [const Pair] = @bytes_as(Pair, ro[8..16]);
+    @debug(@as_bytes(one).len());
+    return 0;
+}

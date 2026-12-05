@@ -1,0 +1,30 @@
+// expect: 0
+// stdout: 4096
+// stdout: 522240
+// stdout: 255
+// stdout: 0
+// A page from mmap, turned into a byte slice, written and read back, then unmapped.
+
+run main() -> u8 {
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS.
+    const addr: isize = @syscall_x86_64(9, 0, 4096, 3, 34, -1, 0);
+    if (addr < 0) {
+        return 1;
+    }
+    const p: *u8 = addr as! usize as! *u8;
+    const mem: [u8] = @slice_from(p, 4096);
+    @debug(mem.len());
+    var i: usize = 0;
+    while (i < mem.len()) : (i += 1) {
+        mem[i] = i as! u8;
+    }
+    var sum: u64 = 0;
+    i = 0;
+    while (i < mem.len()) : (i += 1) {
+        sum += mem[i] as u64;
+    }
+    @debug(sum);
+    @debug(mem[255]);
+    @debug(@syscall_x86_64(11, p, 4096));
+    return 0;
+}

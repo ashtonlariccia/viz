@@ -293,6 +293,8 @@ pub fn keyword(s: &str) -> TokenKind {
         "error" => TokenKind::Error,
         "try" => TokenKind::Try,
         "catch" => TokenKind::Catch,
+        "defer" => TokenKind::Defer,
+        "errdefer" => TokenKind::Errdefer,
         "use" => TokenKind::Use,
         "pub" => TokenKind::Pub,
         "true" => TokenKind::True,

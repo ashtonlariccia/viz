@@ -26,6 +26,8 @@ pub enum TokenKind {
     Error,
     Try,
     Catch,
+    Defer,
+    Errdefer,
     Use,
     Pub,
     True,

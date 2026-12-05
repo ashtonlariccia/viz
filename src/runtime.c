@@ -124,6 +124,19 @@ static char *vzrt_cat_u64(char *p, uint64_t v) {
     return vzrt_cat(p, start, (size_t)(digits + sizeof digits - start));
 }
 
+/* Lowercase hex with a 0x prefix. */
+static char *vzrt_cat_hex(char *p, uintptr_t v) {
+    char digits[18];
+    char *start = digits + sizeof digits;
+    do {
+        *--start = "0123456789abcdef"[v % 16];
+        v /= 16;
+    } while (v != 0);
+    *--start = 'x';
+    *--start = '0';
+    return vzrt_cat(p, start, (size_t)(digits + sizeof digits - start));
+}
+
 /* Writes "vz: trap: <message>" to stderr, then raises SIGABRT, so the exit code is 134 and a
    debugger stops here. */
 _Noreturn static void vzrt_trap(const char *message, size_t n) {
@@ -162,6 +175,38 @@ _Noreturn static void vzrt_trap_slice(size_t lo, size_t hi, size_t len, int incl
     p = vzrt_cat_u64(p, hi);
     p = vzrt_cat(p, ", length ", 9);
     p = vzrt_cat_u64(p, len);
+    *p++ = '\n';
+    vzrt_trap(buf, (size_t)(p - buf));
+}
+
+/* @bytes_as on len bytes, which aren't a whole number of elements of the type named name, of
+   length n. The name can be long, so it's written on its own. */
+_Noreturn static void vzrt_trap_bad_size(size_t len, const char *name, size_t n, size_t size) {
+    static const char what[] = VZRT_TRAP "bad cast: ";
+    char buf[128];
+    char *p = vzrt_cat(buf, what, sizeof what - 1);
+    p = vzrt_cat_u64(p, len);
+    p = vzrt_cat(p, " bytes is not a multiple of ", 28);
+    vzrt_write(2, buf, (size_t)(p - buf));
+    vzrt_write(2, name, n);
+    p = vzrt_cat(buf, "'s size ", 8);
+    p = vzrt_cat_u64(p, size);
+    *p++ = '\n';
+    vzrt_trap(buf, (size_t)(p - buf));
+}
+
+/* @bytes_as on bytes at addr, which isn't aligned for the type named name. */
+_Noreturn static void vzrt_trap_misaligned(uintptr_t addr, const char *name, size_t n,
+                                           size_t align) {
+    static const char what[] = VZRT_TRAP "bad cast: address ";
+    char buf[128];
+    char *p = vzrt_cat(buf, what, sizeof what - 1);
+    p = vzrt_cat_hex(p, addr);
+    p = vzrt_cat(p, " is not aligned to ", 19);
+    vzrt_write(2, buf, (size_t)(p - buf));
+    vzrt_write(2, name, n);
+    p = vzrt_cat(buf, "'s alignment ", 13);
+    p = vzrt_cat_u64(p, align);
     *p++ = '\n';
     vzrt_trap(buf, (size_t)(p - buf));
 }
@@ -226,17 +271,9 @@ static void vzrt_debug_error(uint16_t code) {
     vzrt_out(name, n);
 }
 
-/* Lowercase hex with a 0x prefix. */
 static void vzrt_debug_ptr(uintptr_t v) {
     char buf[18];
-    char *p = buf + sizeof buf;
-    do {
-        *--p = "0123456789abcdef"[v % 16];
-        v /= 16;
-    } while (v != 0);
-    *--p = 'x';
-    *--p = '0';
-    vzrt_out(p, (size_t)(buf + sizeof buf - p));
+    vzrt_out(buf, (size_t)(vzrt_cat_hex(buf, v) - buf));
 }
 
 /* Shortest round-trip float printing, with Raffaello Giulietti's Schubfach algorithm ("The

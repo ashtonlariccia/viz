@@ -1,0 +1,32 @@
+// expect: 0
+// stdout: true
+// stdout: 42
+// stdout: 120
+// stdout: 7
+// stdout: 9
+// Pointer to address and back, reinterpreting a pointer as another type, and removing `const`.
+
+fn bump(p: *const i32) -> void {
+    const w: *i32 = p as! *i32;
+    *w += 2;
+}
+
+run main() -> u8 {
+    var x: i32 = 5;
+    const addr: usize = &x as usize;
+    const back: *i32 = addr as! *i32;
+    @debug(back == &x);
+    *back = 42;
+    @debug(x);
+    // x86_64 is little-endian, so the first byte is the lowest.
+    var word: u32 = 305419896; // 0x12345678
+    const low: *u8 = &word as! *u8;
+    @debug(*low);
+    const k: i32 = 7;
+    const pk: *const i32 = &k;
+    @debug(*(pk as! *i32));
+    x = 7;
+    bump(&x);
+    @debug(x);
+    return 0;
+}

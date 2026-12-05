@@ -1,0 +1,41 @@
+// expect: 0
+// stdout: 3
+// stdout: 2
+// stdout: 1
+// stdout: 20
+// stdout: 99
+// stdout: 10
+// The last `defer` registered runs first. Deferred code is evaluated when it runs, after the
+// return value, which it can't change.
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+fn order() -> void {
+    defer say(1);
+    defer say(2);
+    defer say(3);
+}
+
+fn at_exit() -> void {
+    var x: i32 = 10;
+    defer @debug(x);
+    x = 20;
+}
+
+fn unaffected() -> i32 {
+    var x: i32 = 10;
+    defer {
+        x = 99;
+        @debug(x);
+    }
+    return x;
+}
+
+run main() -> u8 {
+    order();
+    at_exit();
+    @debug(unaffected());
+    return 0;
+}

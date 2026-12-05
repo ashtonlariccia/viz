@@ -39,11 +39,13 @@ fn compile(path: &Path) -> Result<(), String> {
     let status = Command::new("cc")
         // No FMA contraction, so runtime float math matches the compile-time folder. No C
         // library: the runtime in the generated C provides startup, memcpy and the rest, and
-        // the stack protector would call into libc on failure.
+        // the stack protector would call into libc on failure. `@bytes_as` and pointer casts
+        // reinterpret memory, which strict aliasing would let the C compiler miscompile.
         .args([
             "-std=c11",
             "-O2",
             "-ffp-contract=off",
+            "-fno-strict-aliasing",
             "-nostdlib",
             "-static",
             "-ffreestanding",

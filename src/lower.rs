@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    self, Arm, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Expr, ExprKind, Ident,
+    self, Arm, BAD_CAST, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Expr, ExprKind,
     OUT_OF_BOUNDS, OVERFLOW, Stmt, StmtKind, Type, Value, c_name, item_c_name,
 };
 use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Step, Temp, Term, Trap};
@@ -50,6 +50,17 @@ pub fn lower(program: &ast::Program) -> Program {
         globals: Vec::new(),
         strings: Vec::new(),
     };
+    // Every aggregate type, for the C compiler to check its layout against.
+    let aggregates = (0..program.structs.len())
+        .map(Type::Struct)
+        .chain((0..program.arrays.len()).map(Type::Array))
+        .chain((0..program.slices.len()).map(Type::Slice));
+    let layouts = aggregates
+        .map(|ty| {
+            let layout = ast::layout(ty, &program.enums, &program.structs, &program.arrays);
+            (ty, layout.expect("sema resolves every aggregate type"))
+        })
+        .collect();
     Program {
         // A generic function has code only in its instantiations.
         funcs: program
@@ -69,6 +80,7 @@ pub fn lower(program: &ast::Program) -> Program {
         errors: program.error_names.clone(),
         run_fails: run.fails.is_some(),
         run_void: run.ret == Type::Void,
+        layouts,
     }
 }
 
@@ -130,12 +142,14 @@ fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> F
         loops: Vec::new(),
         fails: f.fails.is_some(),
         cover: None,
+        depth: 0,
+        defers: Vec::new(),
     };
     for p in &f.params {
         let t = b.temp(p.ty);
         b.locals.insert(&p.name.name, t);
     }
-    b.stmts(&f.body);
+    b.block(&f.body);
     // Sema guarantees that only a void function can fall off the end.
     if b.current.is_some() {
         b.finish(Term::Ret(None));
@@ -174,6 +188,11 @@ struct Builder<'a> {
     fails: bool,
     /// Where a failure goes in the reach of the innermost `try` or `catch`, if any.
     cover: Option<Cover>,
+    /// How many blocks are open.
+    depth: usize,
+    /// The `defer`s and `errdefer`s registered in the open blocks, in order: the depth of each
+    /// one's block, its code, and whether it's an `errdefer`.
+    defers: Vec<(usize, &'a [Stmt], bool)>,
 }
 
 /// Where a failure goes under a `try` or `catch`: the error's code is stored in `err`, then
@@ -185,6 +204,8 @@ struct Cover {
 }
 
 struct Loop {
+    /// How many blocks are open outside the body.
+    depth: usize,
     /// Where `continue` jumps: the step block, or the header if there is no step.
     cont: BlockId,
     /// Created at the first `break`, or up front if the condition can be false.
@@ -233,6 +254,36 @@ impl<'a> Builder<'a> {
             }
             self.stmt(stmt);
         }
+    }
+
+    /// Lowers a block's statements. Falling off the end runs its `defer`s.
+    fn block(&mut self, stmts: &'a [Stmt]) {
+        self.depth += 1;
+        self.stmts(stmts);
+        self.run_defers(self.depth - 1, false);
+        self.defers.retain(|d| d.0 < self.depth);
+        self.depth -= 1;
+    }
+
+    /// Lowers a copy of the deferred code that runs when control leaves every block past the
+    /// first `above` here, innermost first: the `defer`s, and if `error`, the `errdefer`s too.
+    /// The current block is unreachable after it only if deferred code never finishes.
+    fn run_defers(&mut self, above: usize, error: bool) {
+        // No `try` or `catch` reaches into deferred code, and a local it declares only lives in
+        // this copy.
+        let cover = self.cover.take();
+        let locals = self.locals.clone();
+        for k in (0..self.defers.len()).rev() {
+            let (depth, body, err) = self.defers[k];
+            if self.current.is_none() || depth <= above {
+                break;
+            }
+            if !err || error {
+                self.block(body);
+            }
+        }
+        self.locals = locals;
+        self.cover = cover;
     }
 
     fn stmt(&mut self, stmt: &'a Stmt) {
@@ -299,17 +350,26 @@ impl<'a> Builder<'a> {
                 }
             }
             // In an error union function, an error value returns that error.
+            // The value is computed into a temporary of its own before the `defer`s run, so they
+            // can't change it.
             StmtKind::Return(Some(e)) if self.fails && matches!(e.ty, Some(Type::Error(_))) => {
                 let t = self.expr(e);
-                self.finish(Term::RetErr(t));
+                self.run_defers(0, true);
+                if self.current.is_some() {
+                    self.finish(Term::RetErr(t));
+                }
             }
             StmtKind::Return(value) => {
                 let t = value.as_ref().map(|e| {
                     let t = self.expr(e);
                     self.coerce(t, self.ret)
                 });
-                self.finish(Term::Ret(t));
+                self.run_defers(0, false);
+                if self.current.is_some() {
+                    self.finish(Term::Ret(t));
+                }
             }
+            StmtKind::Defer { body, err } => self.defers.push((self.depth, body, *err)),
             StmtKind::Expr(e) => {
                 self.value(e);
             }
@@ -325,14 +385,14 @@ impl<'a> Builder<'a> {
                         els: next,
                     });
                     self.switch_to(then);
-                    self.stmts(body);
+                    self.block(body);
                     if self.current.is_some() {
                         self.jump_to(&mut end);
                     }
                     self.switch_to(next);
                 }
                 if let Some(els) = els {
-                    self.stmts(els);
+                    self.block(els);
                 }
                 if self.current.is_some() {
                     self.jump_to(&mut end);
@@ -364,9 +424,13 @@ impl<'a> Builder<'a> {
                 } else {
                     self.new_block()
                 };
-                self.loops.push(Loop { cont, exit });
+                self.loops.push(Loop {
+                    depth: self.depth,
+                    cont,
+                    exit,
+                });
                 self.switch_to(body_block);
-                self.stmts(body);
+                self.block(body);
                 if self.current.is_some() {
                     self.finish(Term::Jmp(cont));
                 }
@@ -383,7 +447,7 @@ impl<'a> Builder<'a> {
                 let mut end = None;
                 for (arm, block) in arms.iter().zip(blocks) {
                     self.switch_to(block);
-                    self.stmts(&arm.body);
+                    self.block(&arm.body);
                     if self.current.is_some() {
                         self.jump_to(&mut end);
                     }
@@ -391,21 +455,24 @@ impl<'a> Builder<'a> {
                 self.current = end.map(|b| b.0);
             }
             StmtKind::Break => {
-                let mut exit = self
-                    .loops
-                    .last()
-                    .expect("sema checks break is in a loop")
-                    .exit;
-                self.jump_to(&mut exit);
-                self.loops.last_mut().expect("checked above").exit = exit;
+                let lp = self.loops.last().expect("sema checks break is in a loop");
+                let (depth, mut exit) = (lp.depth, lp.exit);
+                self.run_defers(depth, false);
+                if self.current.is_some() {
+                    self.jump_to(&mut exit);
+                    self.loops.last_mut().expect("checked above").exit = exit;
+                }
             }
             StmtKind::Continue => {
-                let cont = self
+                let lp = self
                     .loops
                     .last()
-                    .expect("sema checks continue is in a loop")
-                    .cont;
-                self.finish(Term::Jmp(cont));
+                    .expect("sema checks continue is in a loop");
+                let (depth, cont) = (lp.depth, lp.cont);
+                self.run_defers(depth, false);
+                if self.current.is_some() {
+                    self.finish(Term::Jmp(cont));
+                }
             }
         }
     }
@@ -478,7 +545,10 @@ impl<'a> Builder<'a> {
         self.cover = saved;
         let current = self.current;
         self.switch_to(block);
-        self.finish(Term::RetErr(err));
+        self.run_defers(0, true);
+        if self.current.is_some() {
+            self.finish(Term::RetErr(err));
+        }
         self.current = current;
         r
     }
@@ -547,7 +617,7 @@ impl<'a> Builder<'a> {
     fn value(&mut self, e: &'a Expr) -> Option<Temp> {
         match &e.kind {
             ExprKind::Call { .. } => self.call(e, false),
-            ExprKind::Builtin { name, args } => self.builtin(name, args),
+            ExprKind::Builtin { .. } => self.builtin(e),
             ExprKind::Unwrap { operand } => self.call(operand, true),
             ExprKind::Try { operand } => self.tried(|b| b.value(operand)),
             ExprKind::Catch {
@@ -587,7 +657,7 @@ impl<'a> Builder<'a> {
                         }
                         CatchBody::Leave(s) => self.uncovered(|b| b.stmt(s)),
                         CatchBody::Block(body, _) => {
-                            self.uncovered(|b| b.stmts(body));
+                            self.uncovered(|b| b.block(body));
                             if self.current.is_some() {
                                 self.jump_to(&mut end);
                             }
@@ -597,7 +667,7 @@ impl<'a> Builder<'a> {
             }
             CatchKind::Named { name, body, .. } => {
                 self.locals.insert(&name.name, err);
-                self.uncovered(|b| b.stmts(body));
+                self.uncovered(|b| b.block(body));
                 if self.current.is_some() {
                     self.jump_to(&mut end);
                 }
@@ -619,8 +689,12 @@ impl<'a> Builder<'a> {
         self.jump_to(end);
     }
 
-    /// Returns the result of a builtin that has one.
-    fn builtin(&mut self, name: &Ident, args: &'a [Expr]) -> Option<Temp> {
+    /// Returns the result of builtin call `e`, if it has one and isn't a constant.
+    fn builtin(&mut self, e: &'a Expr) -> Option<Temp> {
+        let ExprKind::Builtin { name, args, shown } = &e.kind else {
+            unreachable!("not a builtin")
+        };
+        let ty = e.ty.expect("sema types every builtin call");
         match name.name.as_str() {
             "debug" => {
                 let src = self.expr(&args[0]);
@@ -633,8 +707,114 @@ impl<'a> Builder<'a> {
                 self.push(Inst::Syscall { dst, args });
                 Some(dst)
             }
+            // Constants, which a statement doesn't need to evaluate.
+            "sizeof" | "alignof" => None,
+            "slice_from" => {
+                let ptr = self.expr(&args[0]);
+                let len = self.expr(&args[1]);
+                let dst = self.temp(ty);
+                self.push(Inst::SliceFrom { dst, ptr, len });
+                Some(dst)
+            }
+            "as_bytes" => {
+                let src = self.expr(&args[0]);
+                let Type::Slice(k) = self.temps[src.0] else {
+                    unreachable!("sema requires a slice")
+                };
+                let size = self.layout(self.program.slices[k].elem).size;
+                let count = self.temp(Type::Usize);
+                self.push(Inst::Len { dst: count, src });
+                let size = self.usize(size);
+                // The bytes are in memory, so their number fits in a `usize`.
+                let len = self.temp(Type::Usize);
+                self.push(Inst::Binary {
+                    op: ir::BinOp::Mul,
+                    dst: len,
+                    lhs: count,
+                    rhs: size,
+                });
+                let dst = self.temp(ty);
+                self.push(Inst::Reslice { dst, src, len });
+                Some(dst)
+            }
+            "bytes_as" => {
+                let src = self.expr(&args[1]);
+                let Type::Slice(k) = ty else {
+                    unreachable!("sema types it as a slice")
+                };
+                let layout = self.layout(self.program.slices[k].elem);
+                let name = shown.clone().expect("sema names the type");
+                let len = self.temp(Type::Usize);
+                self.push(Inst::Len { dst: len, src });
+                let size = self.usize(layout.size);
+                let zero = self.usize(0);
+                // Divisors are nonzero constants, so no check is needed.
+                let rem = self.temp(Type::Usize);
+                self.push(Inst::Binary {
+                    op: ir::BinOp::Rem,
+                    dst: rem,
+                    lhs: len,
+                    rhs: size,
+                });
+                let ok = self.compare(ir::BinOp::Eq, rem, zero);
+                let trap = Trap::BadSize {
+                    len,
+                    size: layout.size,
+                    name: name.clone(),
+                };
+                self.guard(ok, trap, BAD_CAST);
+                // An empty slice is never misaligned.
+                let empty = self.compare(ir::BinOp::Eq, len, zero);
+                let check = self.new_block();
+                let done = self.new_block();
+                self.finish(Term::Br {
+                    cond: empty,
+                    then: done,
+                    els: check,
+                });
+                self.switch_to(check);
+                let addr = self.temp(Type::Usize);
+                self.push(Inst::Address { dst: addr, src });
+                let align = self.usize(layout.align);
+                let off = self.temp(Type::Usize);
+                self.push(Inst::Binary {
+                    op: ir::BinOp::Rem,
+                    dst: off,
+                    lhs: addr,
+                    rhs: align,
+                });
+                let ok = self.compare(ir::BinOp::Eq, off, zero);
+                let trap = Trap::Misaligned {
+                    addr,
+                    align: layout.align,
+                    name,
+                };
+                self.guard(ok, trap, BAD_CAST);
+                self.finish(Term::Jmp(done));
+                self.switch_to(done);
+                let count = self.temp(Type::Usize);
+                self.push(Inst::Binary {
+                    op: ir::BinOp::Div,
+                    dst: count,
+                    lhs: len,
+                    rhs: size,
+                });
+                let dst = self.temp(ty);
+                self.push(Inst::Reslice {
+                    dst,
+                    src,
+                    len: count,
+                });
+                Some(dst)
+            }
             _ => unreachable!("sema rejects unknown builtins"),
         }
+    }
+
+    /// The layout of `ty`, which sema has checked.
+    fn layout(&self, ty: Type) -> ast::Layout {
+        let p = self.program;
+        ast::layout(ty, &p.enums, &p.structs, &p.arrays).expect("sema checks every layout")
     }
 
     fn expr(&mut self, e: &'a Expr) -> Temp {
@@ -847,7 +1027,7 @@ impl<'a> Builder<'a> {
                     inclusive: *inclusive,
                 };
                 let ok = self.compare(ir::BinOp::Le, lo, hi);
-                self.guard(ok, trap, OUT_OF_BOUNDS);
+                self.guard(ok, trap.clone(), OUT_OF_BOUNDS);
                 let fits = if *inclusive {
                     ir::BinOp::Lt
                 } else {

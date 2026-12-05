@@ -1,0 +1,131 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 1
+// stdout: 5
+// stdout: 4
+// stdout: 6
+// stdout: 3
+// stdout: 9
+// stdout: 8
+// stdout: 7
+// stdout: 0
+// stdout: 1
+// stdout: 20
+// stdout: 2
+// stdout: 100
+// stdout: 10
+// stdout: Stop::Now
+// stdout: 12
+// stdout: 13
+// stdout: 15
+// stdout: Stop::Now
+// stdout: 16
+// stdout: 14
+// A `defer` runs when its block is left, by every path, and only if it was reached.
+
+error Stop { Now }
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+fn fail(c: bool) -> !void {
+    if (c) {
+        return Stop::Now;
+    }
+}
+
+fn give(c: bool) -> !i32 {
+    try fail(c);
+    return 1;
+}
+
+// A `defer` after an early `return` isn't registered on that path.
+fn early(c: bool) -> void {
+    defer say(1);
+    if (c) {
+        return;
+    }
+    defer say(2);
+}
+
+// A block's `defer`s run when it ends, not when the function does.
+fn inner(c: bool) -> void {
+    defer say(3);
+    if (c) {
+        defer say(4);
+        say(5);
+    }
+    say(6);
+}
+
+// `return` runs every active block's `defer`s, innermost first.
+fn nested(c: bool) -> void {
+    defer say(7);
+    if (c) {
+        defer say(8);
+        while (c) {
+            defer say(9);
+            return;
+        }
+    }
+}
+
+// At the end of every iteration, on `continue` and `break` too, before the step.
+fn iterations() -> void {
+    var i: i32 = 0;
+    defer say(100);
+    while (i < 5) : (i += 1) {
+        defer say(i);
+        if (i == 1) {
+            continue;
+        }
+        if (i == 2) {
+            defer say(20);
+            break;
+        }
+    }
+}
+
+// A `try` passing an error on.
+fn passes() -> !void {
+    defer say(10);
+    try fail(true);
+    say(11);
+}
+
+// A `catch` arm that leaves.
+fn leaves() -> i32 {
+    defer say(12);
+    const v: i32 = give(true) catch {
+        Stop::Now => {
+            return 13;
+        },
+    };
+    return v;
+}
+
+// A handler block is a block too.
+fn handled() -> void {
+    defer say(14);
+    fail(true) catch (e) {
+        defer @debug(e);
+        say(15);
+    };
+    say(16);
+}
+
+run main() -> u8 {
+    early(true);
+    early(false);
+    inner(true);
+    nested(true);
+    iterations();
+    passes() catch (e) {
+        @debug(e);
+    };
+    @debug(leaves());
+    handled();
+    return 0;
+}

@@ -864,10 +864,28 @@ impl Parser<'_> {
             TokenKind::If => return self.if_stmt(),
             TokenKind::While => return self.while_stmt(),
             TokenKind::Match => return self.match_stmt(),
+            TokenKind::Defer | TokenKind::Errdefer => return self.defer_stmt(),
             _ => self.simple_stmt()?,
         };
         self.semi()?;
         Ok(Stmt { kind, span })
+    }
+
+    /// `defer stmt` or `defer { ... }`, and the same with `errdefer`.
+    fn defer_stmt(&mut self) -> Result<Stmt, Diagnostic> {
+        let t = self.next();
+        let body = if self.peek() == TokenKind::LBrace {
+            self.block()?.0
+        } else {
+            vec![self.stmt()?]
+        };
+        Ok(Stmt {
+            kind: StmtKind::Defer {
+                body,
+                err: t.kind == TokenKind::Errdefer,
+            },
+            span: t.span,
+        })
     }
 
     /// A `return`, `break`, `continue`, assignment or call, without what ends it.
@@ -1044,7 +1062,9 @@ impl Parser<'_> {
             | TokenKind::Var
             | TokenKind::If
             | TokenKind::While
-            | TokenKind::Match => {
+            | TokenKind::Match
+            | TokenKind::Defer
+            | TokenKind::Errdefer => {
                 return Err(self.error_here("this match arm needs braces"));
             }
             _ => {
@@ -1631,7 +1651,12 @@ impl Parser<'_> {
                     start: t.span.start,
                     end: self.tokens[self.pos - 1].span.end,
                 };
-                return Ok(Expr::new(ExprKind::Builtin { name, args }, span));
+                let kind = ExprKind::Builtin {
+                    name,
+                    args,
+                    shown: None,
+                };
+                return Ok(Expr::new(kind, span));
             }
             TokenKind::If => {
                 self.next();

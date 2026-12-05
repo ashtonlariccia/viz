@@ -1,0 +1,21 @@
+// error: 11:15
+// note: 10:9
+// Deferred code reads a variable at each exit, where an `undef` one may not be assigned yet.
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+fn f(c: bool) -> void {
+    var x: i32 = undef;
+    defer say(x);
+    if (c) {
+        return;
+    }
+    x = 1;
+}
+
+run main() -> u8 {
+    f(true);
+    return 0;
+}

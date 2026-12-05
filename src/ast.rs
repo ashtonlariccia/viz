@@ -165,6 +165,46 @@ pub struct Field {
 pub const OUT_OF_BOUNDS: u16 = 1;
 pub const DIV_BY_ZERO: u16 = 2;
 pub const OVERFLOW: u16 = 3;
+pub const BAD_CAST: u16 = 4;
+
+/// A type's size and alignment in bytes, by C's rules on x86_64.
+#[derive(Clone, Copy)]
+pub struct Layout {
+    pub size: u64,
+    pub align: u64,
+}
+
+/// The layout of `ty`, or `None` for `void`, `type` and unresolved types. Struct fields are laid
+/// out in declared order with padding, as the generated C structs are. Sema makes sure every
+/// struct in `ty` is declared and contains no cycle first.
+pub fn layout(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> Option<Layout> {
+    let (size, align) = match ty {
+        Type::I8 | Type::U8 | Type::Bool => (1, 1),
+        Type::I16 | Type::U16 | Type::Error(_) => (2, 2),
+        Type::I32 | Type::U32 | Type::F32 => (4, 4),
+        Type::I64 | Type::U64 | Type::Isize | Type::Usize | Type::F64 | Type::Ptr(_) => (8, 8),
+        // A pointer and a length.
+        Type::Slice(_) => (16, 8),
+        Type::Enum(i) => return layout(enums[i].backing, enums, structs, arrays),
+        Type::Array(k) => {
+            let elem = layout(arrays[k].elem, enums, structs, arrays)?;
+            (elem.size * arrays[k].len, elem.align)
+        }
+        Type::Struct(i) => {
+            let (mut size, mut align) = (0u64, 1);
+            for f in &structs[i].fields {
+                let field = layout(f.ty, enums, structs, arrays)?;
+                size = size.next_multiple_of(field.align) + field.size;
+                align = align.max(field.align);
+            }
+            (size.next_multiple_of(align), align)
+        }
+        Type::Void | Type::Meta | Type::Infer | Type::Named(_) | Type::ArrayExpr(_) => {
+            return None;
+        }
+    };
+    Some(Layout { size, align })
+}
 
 /// The value an uninitialized `var` or omitted field of type `ty` starts with, or `None` if it
 /// must be initialized. Reads the fills sema sets.
@@ -308,6 +348,11 @@ pub enum StmtKind {
     Continue,
     /// Always a call or builtin call; the parser rejects anything else.
     Expr(Expr),
+    /// `defer stmt;` or `defer { ... }`, or with `err`, `errdefer`.
+    Defer {
+        body: Vec<Stmt>,
+        err: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -465,6 +510,9 @@ pub enum ExprKind {
     Builtin {
         name: Ident,
         args: Vec<Expr>,
+        /// For `@bytes_as`, its type argument's name as `@debug` shows types, for the trap
+        /// message. Set by sema.
+        shown: Option<String>,
     },
     Unary {
         op: UnaryOp,

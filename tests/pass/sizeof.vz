@@ -1,0 +1,111 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 4
+// stdout: 8
+// stdout: 8
+// stdout: 1
+// stdout: 2
+// stdout: 4
+// stdout: 8
+// stdout: 8
+// stdout: 4
+// stdout: 8
+// stdout: 1
+// stdout: 8
+// stdout: 4
+// stdout: 1
+// stdout: 2
+// stdout: 2
+// stdout: 12
+// stdout: 4
+// stdout: 32
+// stdout: 8
+// stdout: 36
+// stdout: 12
+// stdout: 2
+// stdout: 16
+// stdout: 8
+// stdout: 8
+// stdout: 8
+// stdout: 2
+// stdout: 16
+// stdout: 8
+// stdout: 8
+// stdout: 12
+// stdout: 3
+// stdout: 16
+// Sizes and alignments of every kind of type, laid out as C does on x86_64, as constants.
+
+enum Mode: u16 { Read, Write }
+
+error Oops { Bad }
+
+// 1 byte, 3 of padding, 4, 1, then 3 more to round up to the alignment of 4.
+struct Padded {
+    a: u8,
+    b: u32,
+    c: u8,
+}
+
+// A pointer to its own type isn't a size cycle.
+struct Mixed {
+    flag: bool,
+    data: [const u8],
+    next: *Mixed,
+}
+
+struct Box(T: type) {
+    v: T,
+    tag: u8,
+}
+
+const WORDS: usize = @sizeof(Padded) / @sizeof(u32);
+
+fn size(T: type) -> usize {
+    return @sizeof(T);
+}
+
+run main() -> u8 {
+    @debug(@sizeof(i8));
+    @debug(@sizeof(i16));
+    @debug(@sizeof(i32));
+    @debug(@sizeof(i64));
+    @debug(@sizeof(isize));
+    @debug(@sizeof(u8));
+    @debug(@sizeof(u16));
+    @debug(@sizeof(u32));
+    @debug(@sizeof(u64));
+    @debug(@sizeof(usize));
+    @debug(@sizeof(f32));
+    @debug(@sizeof(f64));
+    @debug(@sizeof(bool));
+    @debug(@alignof(u64));
+    @debug(@alignof(f32));
+    @debug(@alignof(bool));
+    @debug(@sizeof(Mode));
+    @debug(@sizeof(Oops));
+    @debug(@sizeof(Padded));
+    @debug(@alignof(Padded));
+    @debug(@sizeof(Mixed));
+    @debug(@alignof(Mixed));
+    @debug(@sizeof([Padded, 3]));
+    @debug(@sizeof([[u16, 3], 2]));
+    @debug(@alignof([[u16, 3], 2]));
+    @debug(@sizeof([const u8]));
+    @debug(@alignof([i32]));
+    @debug(@sizeof(*Padded));
+    @debug(@sizeof(*const u8));
+    @debug(@sizeof(Box(u8)));
+    @debug(@sizeof(Box(u64)));
+    @debug(@alignof(Box(u64)));
+    // Each copy of a generic function gets its own value.
+    @debug(size(Box(u32)));
+    @debug(size(Padded));
+    // In array lengths, directly and through a global const.
+    const words: [u32, WORDS] = [7, ..];
+    @debug(words.len());
+    const raw: [u8, @sizeof(Box(u64))] = [0, ..];
+    @debug(raw.len());
+    return 0;
+}

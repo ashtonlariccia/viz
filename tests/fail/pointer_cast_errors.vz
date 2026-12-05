@@ -1,0 +1,28 @@
+// error: 13:27
+// error: 19:12
+// error: 20:12
+// error: 21:14
+// error: 22:14
+// error: 23:14
+// error: 24:14
+// error: 25:17
+// error: 26:14
+// There's no null, only `usize` converts to and from pointers, and every pointer cast but
+// pointer to `usize` needs `as!`.
+
+const ADDR: usize = (4096 as! *u8) as usize;
+
+run main() -> u8 {
+    var x: i32 = 1;
+    const p: *i32 = &x;
+    const zero: usize = 0;
+    @debug(0 as! *i32);
+    @debug(zero as! *i32);
+    @debug(p as u64);
+    @debug(x as! *u8);
+    @debug(p as *u8);
+    @debug(p as *const i32);
+    @debug(4096 as *i32);
+    @debug(p as! *i32);
+    return 0;
+}

@@ -52,6 +52,18 @@ pub fn emit(program: &Program) -> String {
         }
     }
     out.push_str(&defs.out);
+    // A layout vzc computes differently from the C compiler fails the build here, before it can
+    // corrupt memory.
+    for ty in &defs.defined {
+        let layout = program.layouts[ty];
+        let name = ctype_of(program, *ty);
+        writeln!(
+            out,
+            "_Static_assert(sizeof({name}) == {} && _Alignof({name}) == {}, \"layout of {name}\");",
+            layout.size, layout.align
+        )
+        .unwrap();
+    }
     let mut unions = Vec::new();
     for f in program.funcs.iter().filter(|f| f.fails) {
         let name = union_name(f.ret);
@@ -250,6 +262,16 @@ fn func(out: &mut String, p: &Program, f: &Func) {
                 len.0,
                 u8::from(*inclusive)
             ),
+            Term::Trap(Trap::BadSize { len, size, name }) => format!(
+                "vzrt_trap_bad_size(t{}, \"{name}\", {}, {size});",
+                len.0,
+                name.len()
+            ),
+            Term::Trap(Trap::Misaligned { addr, align, name }) => format!(
+                "vzrt_trap_misaligned(t{}, \"{name}\", {}, {align});",
+                addr.0,
+                name.len()
+            ),
         };
         writeln!(out, "    {term}").unwrap();
     }
@@ -344,8 +366,14 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
         Inst::Cast { dst, src } => {
             let (d, s) = (dst.0, src.0);
             let (from, to) = (f.temps[s], f.temps[d]);
-            // A pointer gaining `const`, and an error going to a wider set, keep their bits.
-            if let Type::Ptr(_) | Type::Error(_) = to {
+            if let (Type::Ptr(_), Type::Ptr(_)) = (from, to) {
+                format!("t{d} = ({})t{s};", ctype_of(p, to))
+            } else if let Type::Ptr(_) = to {
+                format!("t{d} = ({})(uintptr_t)t{s};", ctype_of(p, to))
+            } else if let Type::Ptr(_) = from {
+                format!("t{d} = (size_t)(uintptr_t)t{s};")
+            } else if let Type::Error(_) = to {
+                // An error going to a wider set keeps its code.
                 format!("t{d} = t{s};")
             } else if let Type::Slice(_) = to {
                 // Two slice types are two C structs, even when one only adds `const`.
@@ -409,6 +437,20 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
                 print(p, f.temps[t], &format!("t{t}"))
             )
         }
+        Inst::SliceFrom { dst, ptr, len } => {
+            format!("t{0}.ptr = t{1}; t{0}.len = t{2};", dst.0, ptr.0, len.0)
+        }
+        Inst::Reslice { dst, src, len } => {
+            let Type::Slice(k) = f.temps[dst.0] else {
+                unreachable!("only slices are resliced")
+            };
+            let ptr = slice_ptr(p, k);
+            format!(
+                "t{0}.ptr = ({ptr})t{1}.ptr; t{0}.len = t{2};",
+                dst.0, src.0, len.0
+            )
+        }
+        Inst::Address { dst, src } => format!("t{} = (size_t)(uintptr_t)t{}.ptr;", dst.0, src.0),
     }
 }
 

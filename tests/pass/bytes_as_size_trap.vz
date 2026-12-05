@@ -1,0 +1,15 @@
+// trap: bad cast: 10 bytes is not a multiple of Point's size 16
+// A bare `@bytes_as` on bytes that aren't a whole number of elements traps.
+
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+run main() -> u8 {
+    var words: [u64, 4] = [0, ..];
+    const bytes: [u8] = @as_bytes(words[..]);
+    const pts: [Point] = @bytes_as(Point, bytes[..10]);
+    @debug(pts.len());
+    return 0;
+}

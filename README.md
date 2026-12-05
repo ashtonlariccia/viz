@@ -4,8 +4,8 @@ Viz is a low-level, general-purpose language aiming for a middle ground between 
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a static Linux x86_64
 binary that links no C library.
 
-**Current version: v0.4.7** (generics, type inference, context parameters). The long-term
-priority is runtime speed; for now the priority is a small, precise spec.
+**Current version: v0.4.8** (allocator primitives: sizes, pointer and memory conversions,
+`defer`). The long-term priority is runtime speed; for now the priority is a small, precise spec.
 
 ## Example
 
@@ -70,6 +70,7 @@ fn total(counts: [const COUNT]) -> !COUNT {
 
 run main() -> !void {
     var counts: [COUNT, _] = [0, 10, 20, 30];   // [i64, 4]
+    defer @debug(counts[0]);                 // when run exits, however it exits: 4
     const sum = try total(counts[..]);       // inferred: i64
     @debug(largest(i64, counts[..]));        // 30
     var item: Item = Item { count: sum };
@@ -91,6 +92,8 @@ run main() -> !void {
         inv::Shape::Square => "square",
     };
     @syscall_x86_64(1, 1, label.ptr(), label.len());   // write(1, ...): square
+    const raw: [u8] = @as_bytes(counts[..]); // the same memory: 32 bytes
+    counts[0] = (raw.len() / @sizeof(COUNT)) as! COUNT;
 }
 ```
 
@@ -119,8 +122,8 @@ run main() -> !void {
   return values.
 - **Pointers:** `*T` to read and write through, `*const T` to only read. `&x` takes an address and
   `*p` dereferences, with `*p.x` meaning `(*p).x`. There's no null, so every pointer is initialized,
-  and no pointer arithmetic or casts. `*T` converts to `*const T` implicitly, and returning the
-  address of a local is an error.
+  and no pointer arithmetic. `*T` converts to `*const T` implicitly, and returning the address of a
+  local is an error.
 - **Arrays** `[T, N]` are values that copy whole, with literals (`[1, 2, 3]`, `[0, ..]`) and defaults
   for every element. **Slices** `[T]` and `[const T]` view part of an array (`a[1..3]`, `a[..]`) without
   copying it. Indexing and slicing are bounds-checked, at compile time when the index is known and with
@@ -152,9 +155,17 @@ run main() -> !void {
   fully checked copy, with no runtime cost. `const BYTE: type = u8;` gives a type a second name.
 - **Context parameters** follow a `;`, for resources such as allocators: `fn make(n: usize; a: *Arena)`,
   called as `make(10; &arena)`.
+- **Memory primitives** for allocators written in Viz: `@sizeof(T)` and `@alignof(T)` are constants laid
+  out as C does. `p as usize` reads an address, and `as!` turns a `usize` into a pointer or one pointer
+  type into another. `@slice_from(p, len)` makes a slice from a pointer, `@as_bytes(s)` views a slice
+  as bytes, and `@bytes_as(T, bytes)` views bytes as `T`s, checking length and alignment
+  (`Fault::BadCast`). Unsafe operations are marked by their spelling: `as!` and `@`.
+- **`defer`** runs a statement or block when its block is left by any path, last registered first,
+  and **`errdefer`** only when the function returns an error. Neither runs on a trap.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
-Not yet: heap memory, a standard library, and calling C. See the specs for what's planned.
+Not yet: a standard library (where heap allocators will live, built on the primitives above), and
+calling C. See the specs for what's planned.
 
 ## Specs
 
@@ -174,6 +185,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.4.5.md`](v0.4.5.md) | Raw syscalls, `.ptr()`, `isize`, freestanding binaries |
 | [`v0.4.6.md`](v0.4.6.md) | The error model: error sets, error unions, `try`, `catch`, postfix `!` |
 | [`v0.4.7.md`](v0.4.7.md) | Generics, generic structs, type aliases, type inference, context parameters |
+| [`v0.4.8.md`](v0.4.8.md) | Allocator primitives: `@sizeof`, `@alignof`, pointer casts, `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`, `errdefer` |
 
 ## Building
 

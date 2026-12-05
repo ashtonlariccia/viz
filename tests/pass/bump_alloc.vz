@@ -1,0 +1,89 @@
+// expect: 0
+// stdout: 8
+// stdout: Point { x: 3.0, y: 6.0 }
+// stdout: 72
+// stdout: 16
+// stdout: 88
+// stdout: 0
+// stdout: 1
+// stdout: 0
+// A bump allocator written in Viz: it maps a region with mmap, hands out aligned chunks viewed as
+// typed slices with `@bytes_as`, and a `defer` unmaps the region however `run` exits. The proof
+// that the primitives are enough for an allocator.
+
+error AllocError { OutOfMemory, MapFailed }
+
+struct Bump {
+    mem: [u8],
+    used: usize,
+}
+
+struct Point {
+    x: f64,
+    y: f64,
+}
+
+const SIZE: usize = 65536;
+
+fn init(size: usize) -> !Bump {
+    // PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS.
+    const addr: isize = @syscall_x86_64(9, 0, size, 3, 34, -1, 0);
+    if (addr < 0) {
+        return AllocError::MapFailed;
+    }
+    const start: *u8 = addr as! usize as! *u8;
+    return Bump { mem: @slice_from(start, size), used: 0 };
+}
+
+fn deinit(b: *Bump) -> void {
+    @debug(@syscall_x86_64(11, *b.mem.ptr(), *b.mem.len()));
+}
+
+// `n` bytes at an address that's a multiple of `align`.
+fn alloc(n: usize, align: usize; b: *Bump) -> ![u8] {
+    const base: usize = *b.mem.ptr() as usize;
+    const next: usize = base + *b.used;
+    const start: usize = (next + align - 1) / align * align - base;
+    if (start + n > *b.mem.len()) {
+        return AllocError::OutOfMemory;
+    }
+    *b.used = start + n;
+    return *b.mem[start..start + n];
+}
+
+fn create(T: type, count: usize; b: *Bump) -> ![T] {
+    const bytes: [u8] = try alloc(@sizeof(T) * count, @alignof(T); b);
+    return try @bytes_as(T, bytes);
+}
+
+run main() -> !u8 {
+    var bump: Bump = try init(SIZE);
+    defer deinit(&bump);
+    const flags: [u8] = try alloc(3, 1; &bump);
+    const pts: [Point] = try create(Point, 4; &bump);
+    // Rounded up from 3 to Point's alignment.
+    @debug(pts.ptr() as usize - flags.ptr() as usize);
+    var i: usize = 0;
+    while (i < pts.len()) : (i += 1) {
+        pts[i] = Point { x: i as! f64, y: 2.0 * i as! f64 };
+    }
+    @debug(pts[3]);
+    @debug(bump.used);
+    const words: [u64] = try create(u64, 2; &bump);
+    words[1] = 5;
+    @debug(@as_bytes(words).len());
+    @debug(bump.used);
+    // Running out is an error to handle, not a crash.
+    const got: usize = alloc(SIZE, 1; &bump).len() catch {
+        AllocError::OutOfMemory => 0,
+    };
+    @debug(got);
+    // The size is computed under `try`, so an overflowing count is an error too.
+    const many: usize = create(Point, 10000; &bump).len() catch {
+        AllocError::OutOfMemory => 1,
+        Fault::Overflow => 2,
+        Fault::BadCast => 3,
+    };
+    @debug(many);
+    return 0;
+}

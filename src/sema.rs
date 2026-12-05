@@ -4,10 +4,10 @@ use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
-    self, Arm, Array, ArrayExpr, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Enum,
-    ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, Inst, OUT_OF_BOUNDS, OVERFLOW, Pattern,
-    PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName, UnaryOp,
-    Value, c_name, intern,
+    self, Arm, Array, ArrayExpr, BAD_CAST, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO,
+    Enum, ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, Inst, Layout, OUT_OF_BOUNDS, OVERFLOW,
+    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName,
+    UnaryOp, Value, c_name, intern,
 };
 use crate::diag::{self, Diagnostic, Severity, Span};
 
@@ -56,6 +56,9 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>, files: &[diag::
         escapes: false,
         self_call: None,
         loops: Vec::new(),
+        defers: Vec::new(),
+        deferring: None,
+        sizing: Vec::new(),
         unassigned: HashSet::new(),
         untaken: 0,
         const_ctx: None,
@@ -225,6 +228,13 @@ struct Sema<'a> {
     /// First reachable call of the current function to itself.
     self_call: Option<Span>,
     loops: Vec<Loop>,
+    /// The `defer`s and `errdefer`s registered in the open scopes, in order.
+    defers: Vec<Defer>,
+    /// The deferred code being checked, if any.
+    deferring: Option<Deferring>,
+    /// The structs whose layout is being computed, so a struct whose size depends on itself is
+    /// found.
+    sizing: Vec<usize>,
     /// The `undef` variables that may not be assigned yet at the current point. `undef` arrays
     /// are never in it.
     unassigned: HashSet<String>,
@@ -389,10 +399,32 @@ enum Eval {
 
 #[derive(Default)]
 struct Loop {
+    /// How many scopes are open outside the body, whose `defer`s `break` and `continue` don't run.
+    depth: usize,
     /// The path at each reachable `break`.
     breaks: Vec<Path>,
     /// The reachable `continue`s joined, if there are any.
     continues: Option<Path>,
+}
+
+/// A registered `defer` or `errdefer`.
+struct Defer {
+    /// How many scopes were open where it's registered, the last of them its block.
+    depth: usize,
+    err: bool,
+    /// The variables declared outside it that it reads, and where.
+    reads: Vec<(String, Span)>,
+    /// The `undef` variables declared outside it that it assigns on every path.
+    assigns: Vec<String>,
+}
+
+/// The deferred code being checked.
+struct Deferring {
+    /// How many scopes and loops were open where it's registered.
+    depth: usize,
+    loops: usize,
+    /// The variables declared outside it that it reads, and where.
+    reads: Vec<(String, Span)>,
 }
 
 /// What sema tracks along one path through a function.
@@ -595,7 +627,7 @@ impl Sema<'_> {
     /// first, then each set's in load order, then declaration order. Combined sets get their
     /// codes once names resolve, in `set_codes`.
     fn declare_sets(&mut self, program: &Program) {
-        let fault = ["OutOfBounds", "DivByZero", "Overflow"];
+        let fault = ["OutOfBounds", "DivByZero", "Overflow", "BadCast"];
         self.sets.push(Set {
             name: "Fault".to_string(),
             module: None,
@@ -1778,6 +1810,7 @@ impl Sema<'_> {
             }
             StmtKind::Break | StmtKind::Continue => {}
             StmtKind::Expr(e) => self.names_expr(e, scopes),
+            StmtKind::Defer { body, .. } => self.names_stmts(body, scopes),
         }
     }
 
@@ -2550,6 +2583,10 @@ impl Sema<'_> {
     }
 
     fn exit_scope(&mut self) {
+        // Falling off the end runs the block's `defer`s.
+        let depth = self.scopes.len();
+        self.run_defers(depth - 1, false);
+        self.defers.retain(|d| d.depth < depth);
         let names = self.scopes.pop().expect("a scope is open");
         for name in names {
             let local = self.locals.remove(&name).expect("declared in this scope");
@@ -2562,6 +2599,33 @@ impl Sema<'_> {
                 self.warning(local.span, format!("unused {what} '{name}'"));
             }
         }
+    }
+
+    /// Checks the deferred code that runs when control leaves every scope past the first `above`
+    /// here, on an error return if `error`: each read of an `undef` variable is a read at this
+    /// exit, after the deferred code that runs before it.
+    fn run_defers(&mut self, above: usize, error: bool) {
+        if !self.live {
+            return;
+        }
+        let saved = self.unassigned.clone();
+        for k in (0..self.defers.len()).rev() {
+            let d = &self.defers[k];
+            if d.depth <= above {
+                break;
+            }
+            if d.err && !error {
+                continue;
+            }
+            let (reads, assigns) = (d.reads.clone(), d.assigns.clone());
+            for (name, span) in reads {
+                self.read_undef(&name, span);
+            }
+            for name in assigns {
+                self.unassigned.remove(&name);
+            }
+        }
+        self.unassigned = saved;
     }
 
     fn path(&self) -> Path {
@@ -2666,7 +2730,13 @@ impl Sema<'_> {
                 self.pass_on(*try_span, &before, sources);
             }
             StmtKind::Return(value) => {
+                if self.deferring.is_some() {
+                    self.error(stmt.span, "cannot 'return' from deferred code");
+                }
                 self.return_value(value.as_mut(), stmt.span);
+                let error = self.fail.is_some()
+                    && matches!(value.as_ref().and_then(|e| e.ty), Some(Type::Error(_)));
+                self.run_defers(0, error);
                 self.escapes |= self.live && !self.recursed;
                 self.live = false;
             }
@@ -2695,7 +2765,10 @@ impl Sema<'_> {
                 self.check(cond, Type::Bool);
                 let before = self.path();
                 let live = self.live;
-                self.loops.push(Loop::default());
+                self.loops.push(Loop {
+                    depth: self.scopes.len(),
+                    ..Loop::default()
+                });
                 self.scoped(body);
                 let lp = self.loops.pop().expect("pushed above");
                 self.live |= lp.continues.is_some();
@@ -2733,6 +2806,7 @@ impl Sema<'_> {
                 self.join(exits);
             }
             StmtKind::Break => {
+                self.leave_loop("break", stmt.span);
                 let path = self.path();
                 match self.loops.last_mut() {
                     Some(lp) if path.live => lp.breaks.push(path),
@@ -2742,6 +2816,7 @@ impl Sema<'_> {
                 self.live = false;
             }
             StmtKind::Continue => {
+                self.leave_loop("continue", stmt.span);
                 let path = self.path();
                 match self.loops.last_mut() {
                     Some(lp) if path.live => match &mut lp.continues {
@@ -2753,7 +2828,65 @@ impl Sema<'_> {
                 }
                 self.live = false;
             }
+            StmtKind::Defer { body, err } => {
+                let what = if *err { "errdefer" } else { "defer" };
+                if self.deferring.is_some() {
+                    self.error(
+                        stmt.span,
+                        format!("'{what}' is not allowed in deferred code"),
+                    );
+                    return;
+                }
+                if *err && self.fail.is_none() {
+                    let message =
+                        "'errdefer' is only allowed in a function that returns an error union";
+                    self.error(stmt.span, message);
+                }
+                // Checked here, where it's registered, but it runs at each exit, so the path
+                // after it is the path before it.
+                let before = self.path();
+                let depth = self.scopes.len();
+                self.deferring = Some(Deferring {
+                    depth,
+                    loops: self.loops.len(),
+                    reads: Vec::new(),
+                });
+                self.scoped(body);
+                let reads = self.deferring.take().expect("set above").reads;
+                let assigns = if self.live {
+                    before
+                        .unassigned
+                        .difference(&self.unassigned)
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                self.resume(before);
+                self.defers.push(Defer {
+                    depth,
+                    err: *err,
+                    reads,
+                    assigns,
+                });
+            }
         }
+    }
+
+    /// Checks `break` or `continue`, `what`, at `span`: it must not leave deferred code, and it
+    /// runs the `defer`s of the blocks in the loop's body.
+    fn leave_loop(&mut self, what: &str, span: Span) {
+        let Some(depth) = self.loops.last().map(|lp| lp.depth) else {
+            return;
+        };
+        if self
+            .deferring
+            .as_ref()
+            .is_some_and(|d| d.loops == self.loops.len())
+        {
+            self.error(span, format!("'{what}' cannot leave deferred code"));
+        }
+        self.run_defers(depth, false);
     }
 
     fn declare_local(&mut self, name: &Ident, what: &str, local: Local) {
@@ -2777,6 +2910,13 @@ impl Sema<'_> {
     /// Reports reading `undef` variable `name` at `span` before it's assigned on every path.
     /// Only the first such read of each variable is reported.
     fn read_undef(&mut self, name: &str, span: Span) {
+        // Deferred code reads what's declared outside it when it runs, at each exit.
+        if let Some(d) = &mut self.deferring
+            && !self.scopes[d.depth..].iter().flatten().any(|n| n == name)
+        {
+            d.reads.push((name.to_string(), span));
+            return;
+        }
         if !self.live || !self.unassigned.contains(name) {
             return;
         }
@@ -3333,7 +3473,9 @@ impl Sema<'_> {
                 context,
                 func,
             } => self.call(path, args, *context, func),
-            ExprKind::Builtin { name, args } => self.builtin(name, args),
+            ExprKind::Builtin { name, args, shown } => {
+                self.builtin(name, args, shown).map(|(ty, _)| ty)
+            }
             ExprKind::Try { operand } => self.try_expr(span, operand, None, true),
             ExprKind::Unwrap { operand } => self.unwrap(span, operand, None, true),
             ExprKind::Catch {
@@ -3400,6 +3542,10 @@ impl Sema<'_> {
     /// Passes the errors in the reach of the `try` at `span` on to the caller. `before` is the
     /// path from before the `try`.
     fn pass_on(&mut self, span: Span, before: &Path, sources: Vec<Source>) {
+        if self.deferring.is_some() && self.const_ctx.is_none() {
+            self.error(span, "'try' is not allowed in deferred code");
+            return;
+        }
         if self.fail.is_none() || self.const_ctx.is_some() {
             let message = "'try' is only allowed in a function that returns an error union";
             self.error(span, message);
@@ -3409,9 +3555,14 @@ impl Sema<'_> {
             self.warning(span, "'try' has no effect");
             return;
         }
-        // The function may return here, without a call to itself.
+        // The function may return here, without a call to itself, running every `defer` and
+        // `errdefer`.
         self.escapes |= before.live && !before.recursed;
         self.produced[self.func_id].extend(sources);
+        let now = self.path();
+        self.resume(before.clone());
+        self.run_defers(0, true);
+        self.resume(now);
     }
 
     /// `try operand`, at `span`. `stmt` if it's a statement, where `operand` may be void.
@@ -4001,8 +4152,16 @@ impl Sema<'_> {
         }
     }
 
-    fn builtin(&mut self, name: &Ident, args: &mut [Expr]) -> Option<Type> {
-        match name.name.as_str() {
+    /// Types a builtin call, `@name(args)`, and folds it if constant. Sets `shown` for
+    /// `@bytes_as`.
+    fn builtin(&mut self, name: &Ident, args: &mut [Expr], shown: &mut Option<String>) -> Typed {
+        let builtin = name.name.as_str();
+        let uses_memory = matches!(builtin, "slice_from" | "bytes_as" | "as_bytes");
+        if uses_memory && let Some(ctx) = self.const_ctx {
+            self.error(name.span, format!("{ctx} cannot use pointers"));
+            return None;
+        }
+        match builtin {
             "debug" => {
                 if args.len() != 1 {
                     let message = format!("'@debug' takes 1 argument, found {}", args.len());
@@ -4012,7 +4171,78 @@ impl Sema<'_> {
                 for arg in args {
                     self.expr(arg, None);
                 }
-                Some(Type::Void)
+                Some((Type::Void, None))
+            }
+            "sizeof" | "alignof" => {
+                if !self.arg_count(name, args, 1) {
+                    return None;
+                }
+                let ty = self.type_operand(name, &args[0])?;
+                let layout = self.layout(ty, args[0].span)?;
+                let v = if builtin == "sizeof" {
+                    layout.size
+                } else {
+                    layout.align
+                };
+                Some((Type::Usize, Some(Value::Int(v.into()))))
+            }
+            "slice_from" => {
+                if !self.arg_count(name, args, 2) {
+                    return None;
+                }
+                let ptr = self.expr(&mut args[0], None);
+                self.check(&mut args[1], Type::Usize);
+                let ptr = ptr?;
+                let Type::Ptr(k) = ptr else {
+                    let found = self.type_name(ptr);
+                    let message = format!("'@slice_from' needs a pointer, found {found}");
+                    self.error(args[0].span, message);
+                    return None;
+                };
+                let Pointer { to, is_const } = self.pointers[k];
+                let slice = Slice { elem: to, is_const };
+                Some((Type::Slice(intern(&mut self.slices, slice)), None))
+            }
+            "bytes_as" => {
+                if !self.arg_count(name, args, 2) {
+                    return None;
+                }
+                let elem = self.type_operand(name, &args[0]);
+                let bytes = self.expr(&mut args[1], None)?;
+                let is_const = match bytes {
+                    Type::Slice(k) if self.slices[k].elem == Type::U8 => self.slices[k].is_const,
+                    _ => {
+                        let found = self.type_name(bytes);
+                        let message = format!("'@bytes_as' needs a byte slice, found {found}");
+                        self.error(args[1].span, message);
+                        return None;
+                    }
+                };
+                let elem = elem?;
+                self.layout(elem, args[0].span)?;
+                self.fault(BAD_CAST, name.span);
+                *shown = Some(self.type_text(elem, false));
+                let slice = Slice { elem, is_const };
+                Some((Type::Slice(intern(&mut self.slices, slice)), None))
+            }
+            "as_bytes" => {
+                if !self.arg_count(name, args, 1) {
+                    return None;
+                }
+                let ty = self.expr(&mut args[0], None)?;
+                let Type::Slice(k) = ty else {
+                    let found = self.type_name(ty);
+                    let message = format!("'@as_bytes' needs a slice, found {found}");
+                    self.error(args[0].span, message);
+                    return None;
+                };
+                let Slice { elem, is_const } = self.slices[k];
+                self.layout(elem, args[0].span)?;
+                let slice = Slice {
+                    elem: Type::U8,
+                    is_const,
+                };
+                Some((Type::Slice(intern(&mut self.slices, slice)), None))
             }
             "syscall_x86_64" => {
                 if let Some(ctx) = self.const_ctx {
@@ -4048,12 +4278,83 @@ impl Sema<'_> {
                         self.error(arg.span, message);
                     }
                 }
-                Some(Type::Isize)
+                Some((Type::Isize, None))
             }
             _ => {
                 self.error(name.span, format!("unknown builtin '@{}'", name.name));
                 None
             }
+        }
+    }
+
+    /// Whether builtin `name` has the `n` arguments it takes. Reports it if not.
+    fn arg_count(&mut self, name: &Ident, args: &[Expr], n: usize) -> bool {
+        if args.len() != n {
+            let plural = if n == 1 { "" } else { "s" };
+            let message = format!(
+                "'@{}' takes {n} argument{plural}, found {}",
+                name.name,
+                args.len()
+            );
+            self.error(name.span, message);
+        }
+        args.len() == n
+    }
+
+    /// The type that `e`, the type argument of builtin `name`, names, resolved. `None` after an
+    /// error, or for `void`, which has no layout.
+    fn type_operand(&mut self, name: &Ident, e: &Expr) -> Option<Type> {
+        let mut ty = self.written_type(e)?;
+        self.resolve(&mut ty, e.span);
+        if ty == Type::Void {
+            self.error(e.span, format!("'@{}' cannot take void", name.name));
+            return None;
+        }
+        (!unknown(ty)).then_some(ty)
+    }
+
+    /// The size and alignment of resolved type `ty`, or `None` after an error. A type whose
+    /// layout depends on itself, through an array length, is reported at `span`.
+    fn layout(&mut self, ty: Type, span: Span) -> Option<Layout> {
+        if !self.sized(ty, span) {
+            return None;
+        }
+        ast::layout(ty, &self.enums, &self.structs, &self.arrays)
+    }
+
+    /// Whether `ty`'s layout can be computed: every enum and struct in it is declared, and none
+    /// is inside its own layout. Reports one that is at `span`.
+    fn sized(&mut self, ty: Type, span: Span) -> bool {
+        match ty {
+            Type::Array(k) => self.sized(self.arrays[k].elem, span),
+            Type::Enum(i) => {
+                if self.enum_declared[i] == Eval::InProgress {
+                    let message = format!("enum '{}' depends on itself", self.enums[i].name.name);
+                    self.error(span, message);
+                    return false;
+                }
+                self.declare_enum(i);
+                true
+            }
+            Type::Struct(i) => {
+                if self.struct_declared[i] == Eval::InProgress || self.sizing.contains(&i) {
+                    let message = format!("struct '{}' depends on itself", self.struct_label(i));
+                    self.error(span, message);
+                    return false;
+                }
+                self.declare_struct(i);
+                self.sizing.push(i);
+                let mut ok = true;
+                for k in 0..self.structs[i].fields.len() {
+                    if !self.sized(self.structs[i].fields[k].ty, span) {
+                        ok = false;
+                        break;
+                    }
+                }
+                self.sizing.pop();
+                ok
+            }
+            _ => true,
         }
     }
 
@@ -4177,14 +4478,14 @@ impl Sema<'_> {
                 }
                 (ty, None)
             }
-            ExprKind::Builtin { name, args } => {
-                let ty = self.builtin(name, args)?;
+            ExprKind::Builtin { name, args, shown } => {
+                let (ty, value) = self.builtin(name, args, shown)?;
                 if ty == Type::Void {
                     let message = format!("void builtin '@{}' used as a value", name.name);
                     self.error(span, message);
                     return None;
                 }
-                (ty, None)
+                (ty, value)
             }
             ExprKind::Unary {
                 op: UnaryOp::Neg,
@@ -5342,6 +5643,9 @@ impl Sema<'_> {
         // directly, so it is rounded only once.
         let hint = if !literal {
             None
+        } else if let Type::Ptr(_) = to {
+            // Only `usize` converts to a pointer.
+            Some(Type::Usize)
         } else if !lossy || (to.is_float() && has_float(operand)) {
             Some(to)
         } else if has_float(operand) {
@@ -5363,12 +5667,19 @@ impl Sema<'_> {
             Type::Enum(i) if to.is_integer() => self.enums[i].backing,
             _ => from,
         };
+        let pointer = matches!(from, Type::Ptr(_)) || matches!(to, Type::Ptr(_));
         match conversion(source, to) {
             None => {
+                let address = pointer && (from.is_integer() || to.is_integer());
                 let message = format!(
-                    "cannot cast {} to {}",
+                    "cannot cast {} to {}{}",
                     self.type_name(from),
-                    self.type_name(to)
+                    self.type_name(to),
+                    if address {
+                        "; only usize converts to and from pointers"
+                    } else {
+                        ""
+                    }
                 );
                 self.error(op_span, message);
                 return None;
@@ -5381,7 +5692,29 @@ impl Sema<'_> {
                 self.error(op_span, message);
                 return None;
             }
+            Some(Conversion::Unsafe) if !lossy => {
+                let message = format!(
+                    "cast from {} to {} is unsafe; use 'as!'",
+                    self.type_name(from),
+                    self.type_name(to)
+                );
+                self.error(op_span, message);
+                return None;
+            }
             Some(_) => {}
+        }
+        if pointer {
+            if let Some(ctx) = self.const_ctx {
+                self.error(op_span, format!("{ctx} cannot use pointers"));
+                return None;
+            }
+            if let Some(Value::Int(0)) = operand.value {
+                let message = "cannot cast 0 to a pointer: there is no null pointer";
+                self.error(operand.span, message);
+                return None;
+            }
+            // Addresses aren't known at compile time.
+            return Some((to, None));
         }
         if from == to && !literal {
             self.warning(op_span, format!("redundant cast to {}", self.type_name(to)));
@@ -5462,6 +5795,8 @@ fn is_wide(v: i128, ty: Type) -> bool {
 enum Conversion {
     Lossless,
     Lossy,
+    /// To a pointer: it may not point at anything valid.
+    Unsafe,
 }
 
 /// Number types by the values they hold: unsigned types by their smallest and largest width
@@ -5506,8 +5841,15 @@ fn class(ty: Type) -> Option<Class> {
 
 /// The conversion-legality table. `None` if `from` can't convert to `to` at all, `Lossless` if
 /// every value of `from` stays the same in `to` on every target, so `as` may do it, and `Lossy`
-/// if it needs `as!`.
+/// or `Unsafe` if it needs `as!`.
 fn conversion(from: Type, to: Type) -> Option<Conversion> {
+    // Pointer types are interned, so two are the same type exactly when their indices are equal.
+    match (from, to) {
+        (Type::Ptr(_), Type::Usize) => return Some(Conversion::Lossless),
+        (Type::Usize, Type::Ptr(_)) => return Some(Conversion::Unsafe),
+        (Type::Ptr(a), Type::Ptr(b)) if a != b => return Some(Conversion::Unsafe),
+        _ => {}
+    }
     // Not even to the same type.
     if is_aggregate(from) || matches!(from, Type::Ptr(_) | Type::Error(_)) {
         return None;

@@ -1,0 +1,69 @@
+// expect: 0
+// stdout: 2
+// stdout: -1
+// stdout: 1
+// stdout: 6
+// stdout: 5
+// stdout: 3
+// stdout: 4
+// Deferred code may hold any statements that stay inside it: its own locals, loops with `break`
+// and `continue`, and handled errors. An `undef` variable it reads only has to be assigned when it
+// runs, which may be by deferred code that runs before it.
+
+error Oops { Bad }
+
+fn give(c: bool) -> !i32 {
+    if (c) {
+        return Oops::Bad;
+    }
+    return 1;
+}
+
+fn say(n: i32) -> void {
+    @debug(n);
+}
+
+fn contents() -> void {
+    defer {
+        var i: i32 = 0;
+        while (true) : (i += 1) {
+            if (i < 2) {
+                continue;
+            }
+            break;
+        }
+        say(i);
+        say(give(true) catch -1);
+        say(give(false)!);
+    }
+}
+
+fn arm(n: u8) -> void {
+    match (n) {
+        0 => {
+            defer say(5);
+            say(6);
+        },
+        else => {},
+    }
+}
+
+fn late() -> void {
+    var y: i32 = undef;
+    defer say(y);
+    y = 3;
+}
+
+fn assigned_by_defer() -> void {
+    var z: i32 = undef;
+    defer say(z);
+    defer z = 4;
+}
+
+run main() -> u8 {
+    contents();
+    arm(0);
+    late();
+    assigned_by_defer();
+    return 0;
+}
