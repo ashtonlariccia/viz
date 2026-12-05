@@ -1,0 +1,17 @@
+// error: 10:6
+// error: 11:15
+// error: 12:6
+// error: 13:6
+// error: 15:10
+// Type parameters are named like `T` or `Key`, once each, and don't shadow a top-level name.
+// `run` can't be generic.
+const N: i32 = 1;
+
+fn a(t: type) -> void {}
+fn b(T: type, T: type) -> void {}
+fn c(N: type) -> void {}
+fn d(Key_2: type) -> void {}
+
+run main(T: type) -> u8 {
+    return 0;
+}

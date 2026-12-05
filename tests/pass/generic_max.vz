@@ -1,0 +1,36 @@
+// expect: 0
+// stdout: 7
+// stdout: 1.5
+// stdout: 200
+// stdout: -3
+// stdout: 2.25
+// stdout: Pair(i32, u8) { first: 7, second: 65 }
+// Each list of type arguments makes its own copy: max(i32, ...) compares as i32 and max(f64, ...)
+// as f64, and both are called. The literals take the type argument's type.
+fn max(T: type, a: T, b: T) -> T {
+    return if (a > b) a else b;
+}
+
+fn min(T: type, a: T, b: T) -> T {
+    return if (a < b) a else b;
+}
+
+struct Pair(A: type, B: type) {
+    first: A,
+    second: B,
+}
+
+const BYTE: type = u8;
+
+run main() -> u8 {
+    const m: i32 = max(i32, 3, 7);
+    const f: f64 = max(f64, 1.5, 0.5);
+    @debug(m);
+    @debug(f);
+    @debug(max(u8, 200, 100));
+    @debug(min(i32, -3, 4));
+    @debug(min(f64, 2.25, 3.0));
+    var p: Pair(i32, BYTE) = Pair(i32, BYTE) { first: m, second: 'A' };
+    @debug(p);
+    return 0;
+}

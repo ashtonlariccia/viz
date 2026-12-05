@@ -1,0 +1,19 @@
+pub struct Box(T: type) {
+    item: T,
+}
+
+struct Secret {
+    v: i32,
+}
+
+pub const BYTE: type = u8;
+pub const BYTES: BYTE = 2;
+
+pub fn unbox(T: type, b: Box(T)) -> T {
+    return b.item;
+}
+
+pub fn uses_private(T: type) -> i32 {
+    const s: Secret = Secret { v: 4 };
+    return s.v;
+}

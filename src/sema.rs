@@ -5,14 +5,25 @@ use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
     self, Arm, Array, ArrayExpr, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Enum,
-    ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, OUT_OF_BOUNDS, OVERFLOW, Pattern,
+    ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, Inst, OUT_OF_BOUNDS, OVERFLOW, Pattern,
     PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName, UnaryOp,
     Value, c_name, intern,
 };
-use crate::diag::{Diagnostic, Span};
+use crate::diag::{self, Diagnostic, Severity, Span};
 
-pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
+/// How many generic instantiations may be made inside each other.
+const DEPTH: usize = 64;
+
+/// The instantiations some code is in, outermost first: where each was made, and the note that
+/// names it.
+type Chain = Vec<(Span, String)>;
+
+pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>, files: &[diag::Source]) {
     let count = program.modules.len();
+    // Only the instantiations of a generic struct are types; the generic struct is set aside.
+    let (generic_structs, structs) = mem::take(&mut program.structs)
+        .into_iter()
+        .partition(|s| !s.type_params.is_empty());
     let mut s = Sema {
         diags,
         modules: program.modules.clone(),
@@ -24,7 +35,8 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         sigs: Vec::new(),
         globals: Vec::new(),
         enums: mem::take(&mut program.enums),
-        structs: mem::take(&mut program.structs),
+        structs,
+        generic_structs,
         enum_eval: Vec::new(),
         struct_eval: Vec::new(),
         enum_declared: Vec::new(),
@@ -56,10 +68,43 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         produced: Vec::new(),
         fn_sets: Vec::new(),
         pending: Vec::new(),
+        files,
+        generic_funcs: HashMap::new(),
+        struct_insts: HashMap::new(),
+        func_insts: HashMap::new(),
+        new_funcs: Vec::new(),
+        inst_of: HashMap::new(),
+        copy_warnings: Vec::new(),
+        copy: None,
+        bindings: HashMap::new(),
+        chain: Vec::new(),
+        depth: 0,
+        func_ctx: Vec::new(),
+        struct_ctx: Vec::new(),
+        struct_depth: 0,
+        aliases: Vec::new(),
+        opaque: Type::Void,
     };
+    s.type_names.push(TypeName {
+        module: 0,
+        path: Vec::new(),
+        args: Vec::new(),
+    });
+    s.opaque = Type::Named(s.type_names.len() - 1);
     s.declare_sets(program);
     s.declare_items(program);
+    for a in 0..s.aliases.len() {
+        s.alias_type(a, s.aliases[a].name.span);
+    }
     s.containment();
+    // What can be checked of a generic before it's used, the same for every instantiation, is
+    // checked once, first, so the instantiations don't repeat it.
+    for f in program.funcs.iter().filter(|f| !f.type_params.is_empty()) {
+        s.generic_names(f);
+    }
+    for g in 0..s.generic_structs.len() {
+        s.generic_struct_names(g);
+    }
     // Enum values, field defaults and global consts may refer to each other in any order, so each
     // is evaluated on first use.
     for i in 0..s.enums.len() {
@@ -72,13 +117,38 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         s.check_global(i);
     }
     s.produced = vec![Vec::new(); program.funcs.len()];
+    s.func_ctx = vec![Ctx::default(); program.funcs.len()];
     for (i, f) in program.funcs.iter_mut().enumerate() {
+        if !f.type_params.is_empty() {
+            continue;
+        }
         s.module = f.module;
         s.func_id = i;
         s.func(f);
     }
+    // Checking an instantiation can make more.
+    let mut k = 0;
+    while k < s.new_funcs.len() {
+        let i = program.funcs.len() + k;
+        let mut f = s.new_funcs[k].take().expect("each is checked once");
+        s.module = f.module;
+        s.func_id = i;
+        let outside = s.swap_ctx(s.func_ctx[i].clone());
+        s.copy = s.inst_of.get(&i).copied();
+        s.func(&mut f);
+        s.swap_ctx(outside);
+        s.copy = None;
+        s.new_funcs[k] = Some(f);
+        k += 1;
+    }
+    // The field defaults of the generic struct instantiations that no literal or default value
+    // needed.
+    for i in 0..s.structs.len() {
+        s.struct_fills(i, s.structs[i].name.span);
+    }
     s.infer();
     s.settle();
+    s.copy_warnings();
     for k in 0..s.imports.len() {
         let import = &s.imports[k];
         if import.used {
@@ -91,6 +161,11 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         let span = import.name.span;
         s.warning(span, message);
     }
+    program.funcs.extend(
+        s.new_funcs
+            .drain(..)
+            .map(|f| f.expect("put back after checking")),
+    );
     program.global_names = s.globals.iter().map(|g| g.c_name.clone()).collect();
     program.error_names = s.error_names;
     program.enums = s.enums;
@@ -176,8 +251,62 @@ struct Sema<'a> {
     produced: Vec<Vec<Source>>,
     /// The codes of the errors each function can return, once inferred.
     fn_sets: Vec<BTreeSet<u16>>,
-    /// Checks that need every error set inferred.
-    pending: Vec<Pending>,
+    /// Checks that need every error set inferred, each with the instantiations it's in and the
+    /// function it's in.
+    pending: Vec<(Pending, Chain, usize)>,
+    files: &'a [diag::Source],
+    /// The generic structs, by `Name::Generic`. Only their instantiations are in `structs`.
+    generic_structs: Vec<Struct>,
+    /// Each generic function as written, by its index in `Program::funcs`.
+    generic_funcs: HashMap<usize, Func>,
+    /// The instantiation of each generic struct and generic function for each list of type
+    /// arguments: an index into `structs`, or into the functions.
+    struct_insts: HashMap<(usize, Vec<Type>), usize>,
+    func_insts: HashMap<(usize, Vec<Type>), usize>,
+    /// The instantiations of generic functions, numbered on from the last function in
+    /// `Program::funcs`. Each is taken out while its body is checked.
+    new_funcs: Vec<Option<Func>>,
+    /// The generic function each instantiation is of.
+    inst_of: HashMap<usize, usize>,
+    /// The warnings in instantiations of generic functions: the generic function, the
+    /// instantiation, and the warning. One is reported only if every instantiation has it.
+    copy_warnings: Vec<(usize, usize, Diagnostic)>,
+    /// The generic function whose instantiation, `func_id`, is being checked.
+    copy: Option<usize>,
+    /// The types the type parameters stand for, in the declaration whose types are resolved.
+    bindings: HashMap<String, Type>,
+    /// The instantiations the code being checked is in, outermost first: where each was made,
+    /// and the note that names it.
+    chain: Chain,
+    /// How many function instantiations the code being checked is in.
+    depth: usize,
+    /// What each function and each struct is checked in. Empty unless it's an instantiation.
+    func_ctx: Vec<Ctx>,
+    struct_ctx: Vec<Ctx>,
+    /// How many generic struct instantiations are being made inside each other.
+    struct_depth: usize,
+    aliases: Vec<AliasSlot>,
+    /// A type that stays unknown, what type parameters stand for in a generic before it's used,
+    /// so nothing that depends on them is checked.
+    opaque: Type,
+}
+
+/// The instantiation that code is checked in: what its type parameters stand for, the
+/// instantiations it's in, as `Sema::chain`, and its depth, as `Sema::depth`.
+#[derive(Clone, Default)]
+struct Ctx {
+    bindings: HashMap<String, Type>,
+    chain: Chain,
+    depth: usize,
+}
+
+struct AliasSlot {
+    is_pub: bool,
+    name: Ident,
+    /// The type it names, once `eval` is `Done`.
+    ty: Type,
+    ty_span: Span,
+    eval: Eval,
 }
 
 /// An error set.
@@ -282,6 +411,10 @@ enum Name {
     Struct(usize),
     /// An error set, by its index in `Sema::sets`.
     Error(usize),
+    /// A type alias, by its index in `Sema::aliases`.
+    Alias(usize),
+    /// A generic struct, by its index in `Sema::generic_structs`.
+    Generic(usize),
 }
 
 /// A name in a module's top-level scope, and the import that binds it, if one does.
@@ -374,11 +507,86 @@ struct Place {
 
 impl Sema<'_> {
     fn error(&mut self, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic::error(span, message));
+        self.push(Diagnostic::error(span, message));
     }
 
     fn warning(&mut self, span: Span, message: impl Into<String>) {
-        self.diags.push(Diagnostic::warning(span, message));
+        self.push(Diagnostic::warning(span, message));
+    }
+
+    /// Reports `d`. Inside an instantiation, an error gets a note naming each instantiation it's
+    /// in, innermost first, and a diagnostic already reported at the same place, from another
+    /// instantiation or from checking the generic itself, isn't repeated.
+    fn push(&mut self, mut d: Diagnostic) {
+        if d.severity == Severity::Warning
+            && let Some(g) = self.copy
+        {
+            self.copy_warnings.push((g, self.func_id, d));
+            return;
+        }
+        if !self.chain.is_empty() {
+            let repeated = self.diags.iter().any(|e| {
+                e.severity == d.severity
+                    && e.span.start == d.span.start
+                    && e.span.end == d.span.end
+                    && e.message == d.message
+            });
+            if repeated {
+                return;
+            }
+            if d.severity == Severity::Error {
+                d.notes.extend(self.chain.iter().rev().cloned());
+            }
+        }
+        self.diags.push(d);
+    }
+
+    /// Reports each warning in the instantiations of a generic function that every one of them
+    /// has, once. One that only some have depends on the type arguments, so it would be wrong
+    /// about the others.
+    fn copy_warnings(&mut self) {
+        let warnings = mem::take(&mut self.copy_warnings);
+        let mut seen: Vec<&Diagnostic> = Vec::new();
+        for (g, _, d) in &warnings {
+            let same = |e: &Diagnostic| {
+                e.span.start == d.span.start && e.span.end == d.span.end && e.message == d.message
+            };
+            if seen.iter().any(|e| same(e)) {
+                continue;
+            }
+            seen.push(d);
+            let everywhere = self
+                .inst_of
+                .iter()
+                .filter(|&(_, h)| h == g)
+                .all(|(&k, _)| warnings.iter().any(|(_, other, e)| *other == k && same(e)));
+            if everywhere {
+                self.diags
+                    .push(Diagnostic::warning(d.span, d.message.clone()));
+            }
+        }
+    }
+
+    /// Makes `ctx` the instantiation code is checked in. Returns the one it replaces.
+    fn swap_ctx(&mut self, ctx: Ctx) -> Ctx {
+        Ctx {
+            bindings: mem::replace(&mut self.bindings, ctx.bindings),
+            chain: mem::replace(&mut self.chain, ctx.chain),
+            depth: mem::replace(&mut self.depth, ctx.depth),
+        }
+    }
+
+    /// Reports the instantiation at `span` that would go past the depth limit, with a note for
+    /// only the innermost instantiation it's in.
+    fn depth_error(&mut self, span: Span) {
+        let mut d = Diagnostic::error(
+            span,
+            format!("instantiation depth limit of {DEPTH} exceeded"),
+        );
+        if let Some(note) = self.chain.last() {
+            d.notes.push(note.clone());
+        }
+        self.diags.push(d);
     }
 
     /// Makes `Fault` and each declared error set, and gives every error its code: `Fault`'s
@@ -500,11 +708,8 @@ impl Sema<'_> {
                 self.error(f.name.span, message);
             }
             if f.is_run {
-                if let Some(p) = f.params.first() {
-                    self.error(p.name.span, "'run' takes no parameters");
-                }
-                if f.ret != Type::U8 {
-                    self.error(f.ret_span, "'run' must return u8");
+                if let Some(p) = f.type_params.first().or(f.params.first().map(|p| &p.name)) {
+                    self.error(p.span, "'run' takes no parameters");
                 }
                 if f.module != 0 {
                     self.error(f.name.span, "'run' must be in the root file");
@@ -547,11 +752,29 @@ impl Sema<'_> {
                 state: GlobalState::Unchecked(g.init),
             });
         }
+        for a in mem::take(&mut program.aliases) {
+            if !self.reserved(&a.name) && !is_all_caps(&a.name.name) {
+                let message = format!("global const '{}' must be all caps", a.name.name);
+                self.error(a.name.span, message);
+            }
+            let item = Name::Alias(self.aliases.len());
+            items.push((a.name.clone(), item, a.module, a.is_pub));
+            self.aliases.push(AliasSlot {
+                is_pub: a.is_pub,
+                name: a.name,
+                ty: a.ty,
+                ty_span: a.ty_span,
+                eval: Eval::Unchecked,
+            });
+        }
         for (i, e) in self.enums.iter().enumerate() {
             items.push((e.name.clone(), Name::Enum(i), e.module, e.is_pub));
         }
         for (i, s) in self.structs.iter().enumerate() {
             items.push((s.name.clone(), Name::Struct(i), s.module, s.is_pub));
+        }
+        for (g, s) in self.generic_structs.iter().enumerate() {
+            items.push((s.name.clone(), Name::Generic(g), s.module, s.is_pub));
         }
         // `Fault` is set 0, so a declared set's index is one past its position.
         for (i, e) in program.errors.iter().enumerate() {
@@ -566,7 +789,7 @@ impl Sema<'_> {
             match self.tops[module].entry(name.name.clone()) {
                 Entry::Occupied(e) => {
                     let message = format!("'{}' is already defined", e.key());
-                    self.diags.push(Diagnostic::error(name.span, message));
+                    self.error(name.span, message);
                 }
                 Entry::Vacant(e) => {
                     e.insert(Bound {
@@ -589,6 +812,7 @@ impl Sema<'_> {
         self.struct_eval = vec![Eval::Unchecked; self.structs.len()];
         self.enum_declared = vec![Eval::Unchecked; self.enums.len()];
         self.struct_declared = vec![Eval::Unchecked; self.structs.len()];
+        self.struct_ctx = vec![Ctx::default(); self.structs.len()];
         for i in 0..self.enums.len() {
             self.declare_enum(i);
         }
@@ -598,36 +822,58 @@ impl Sema<'_> {
         for i in 0..self.globals.len() {
             self.global_type(i);
         }
-        for f in &mut program.funcs {
-            for p in &mut f.params {
-                self.resolve(&mut p.ty, p.ty_span);
-            }
-            self.resolve(&mut f.ret, f.ret_span);
-            let (fails, fail_span) = match &mut f.fails {
-                None => (None, f.ret_span),
-                Some(fails) => {
-                    if let Type::Error(_) = f.ret {
-                        let message = "an error union's value cannot be an error set";
-                        self.error(f.ret_span, message);
-                    }
-                    let fail = if fails.sets.is_empty() {
-                        Fail::Inferred
-                    } else {
-                        Fail::Explicit(self.explicit_set(&mut fails.sets))
-                    };
-                    (Some(fail), fails.span)
+        for (i, f) in program.funcs.iter_mut().enumerate() {
+            if f.type_params.is_empty() {
+                let sig = self.signature(f);
+                if f.is_run && sig.ret != Type::U8 {
+                    self.error(f.ret_span, "'run' must return u8");
                 }
-            };
+                self.sigs.push(sig);
+                continue;
+            }
+            // A generic function's signature is each instantiation's.
+            self.generic_funcs.insert(i, f.clone());
             self.sigs.push(Sig {
-                params: f.params.iter().map(|p| p.ty).collect(),
-                ret: f.ret,
+                params: Vec::new(),
+                ret: Type::Void,
                 is_run: f.is_run,
                 module: f.module,
-                fails,
-                fail_span,
+                fails: None,
+                fail_span: f.ret_span,
             });
         }
         self.public_types(program);
+    }
+
+    /// Resolves the types in function `f`'s signature.
+    fn signature(&mut self, f: &mut Func) -> Sig {
+        for p in &mut f.params {
+            self.resolve(&mut p.ty, p.ty_span);
+        }
+        self.resolve(&mut f.ret, f.ret_span);
+        let (fails, fail_span) = match &mut f.fails {
+            None => (None, f.ret_span),
+            Some(fails) => {
+                if let Type::Error(_) = f.ret {
+                    let message = "an error union's value cannot be an error set";
+                    self.error(f.ret_span, message);
+                }
+                let fail = if fails.sets.is_empty() {
+                    Fail::Inferred
+                } else {
+                    Fail::Explicit(self.explicit_set(&mut fails.sets))
+                };
+                (Some(fail), fails.span)
+            }
+        };
+        Sig {
+            params: f.params.iter().map(|p| p.ty).collect(),
+            ret: f.ret,
+            is_run: f.is_run,
+            module: f.module,
+            fails,
+            fail_span,
+        }
     }
 
     /// The set an explicit error union return type names: `E`, or `A | B`, made into one set.
@@ -727,12 +973,12 @@ impl Sema<'_> {
                 );
                 self.error(alias.span, message);
             }
-            Name::Const(_) if !is_all_caps(&alias.name) => {
+            Name::Const(_) | Name::Alias(_) if !is_all_caps(&alias.name) => {
                 let message = format!("global const '{}' must be all caps", alias.name);
                 self.error(alias.span, message);
             }
             Name::Enum(_) => self.type_naming("enum", alias),
-            Name::Struct(_) => self.type_naming("struct", alias),
+            Name::Struct(_) | Name::Generic(_) => self.type_naming("struct", alias),
             Name::Error(_) => self.type_naming("error set", alias),
             _ => {}
         }
@@ -742,7 +988,13 @@ impl Sema<'_> {
     /// which importers couldn't name.
     fn public_types(&mut self, program: &Program) {
         let mut found = Vec::new();
-        for f in program.funcs.iter().filter(|f| f.is_pub) {
+        // A generic's types are checked in each instantiation, except that an instantiation's
+        // type arguments come from where it's used, so they may be private there.
+        for f in program
+            .funcs
+            .iter()
+            .filter(|f| f.is_pub && f.type_params.is_empty())
+        {
             let types = f.params.iter().map(|p| (p.ty, p.ty_span));
             let sets = f.fails.iter().flat_map(|fails| fails.sets.iter().copied());
             for (ty, span) in types.chain([(f.ret, f.ret_span)]).chain(sets) {
@@ -753,7 +1005,7 @@ impl Sema<'_> {
                 }
             }
         }
-        for s in self.structs.iter().filter(|s| s.is_pub) {
+        for s in self.structs.iter().filter(|s| s.is_pub && s.inst.is_none()) {
             for field in &s.fields {
                 if let Some(t) = self.private_type(field.ty) {
                     let message = format!(
@@ -770,6 +1022,21 @@ impl Sema<'_> {
                 found.push((g.ty_span, message));
             }
         }
+        for a in 0..self.aliases.len() {
+            if !self.aliases[a].is_pub {
+                continue;
+            }
+            let span = self.aliases[a].ty_span;
+            if let Some(ty) = self.alias_type(a, span)
+                && let Some(t) = self.private_type(ty)
+            {
+                let message = format!(
+                    "public const '{}' names private type '{t}'",
+                    self.aliases[a].name.name
+                );
+                found.push((span, message));
+            }
+        }
         for (span, message) in found {
             self.error(span, message);
         }
@@ -779,7 +1046,11 @@ impl Sema<'_> {
     fn private_type(&self, ty: Type) -> Option<String> {
         match ty {
             Type::Enum(i) => (!self.enums[i].is_pub).then(|| self.enums[i].name.name.clone()),
-            Type::Struct(i) => (!self.structs[i].is_pub).then(|| self.structs[i].name.name.clone()),
+            Type::Struct(i) if !self.structs[i].is_pub => Some(self.structs[i].name.name.clone()),
+            Type::Struct(i) => self.structs[i]
+                .inst
+                .as_ref()
+                .and_then(|inst| inst.args.iter().find_map(|&t| self.private_type(t))),
             Type::Ptr(k) => self.private_type(self.pointers[k].to),
             Type::Array(k) => self.private_type(self.arrays[k].elem),
             Type::Slice(k) => self.private_type(self.slices[k].elem),
@@ -898,6 +1169,7 @@ impl Sema<'_> {
             return;
         }
         self.globals[i].declared = Eval::InProgress;
+        let outer = self.swap_ctx(Ctx::default());
         let (mut ty, span) = (self.globals[i].ty, self.globals[i].ty_span);
         self.resolve(&mut ty, span);
         self.globals[i].ty = ty;
@@ -908,6 +1180,7 @@ impl Sema<'_> {
         if let Type::Ptr(_) = ty {
             self.error(span, "global const cannot have a pointer type");
         }
+        self.swap_ctx(outer);
     }
 
     /// Evaluates an array type's length, a constant `usize` of at least 1.
@@ -929,9 +1202,17 @@ impl Sema<'_> {
     /// Turns the type names in a written type into the enums and structs they name, and array
     /// types into `Type::Array`s, evaluating their lengths. Pointer and slice types are looked
     /// up again with their resolved parts. An unknown name is reported and stays `Named`, and an
-    /// array type whose length has an error stays `ArrayExpr`; later checks skip both.
+    /// array type whose length has an error stays `ArrayExpr`; later checks skip both. A type
+    /// parameter becomes the type it's bound to, an alias the type it names, and a generic struct
+    /// with its type arguments that instantiation.
     fn resolve(&mut self, ty: &mut Type, span: Span) {
         match *ty {
+            Type::Meta => {
+                let message = "'type' is only allowed for type parameters and type aliases";
+                self.error(span, message);
+                *ty = self.opaque;
+                return;
+            }
             Type::Ptr(k) => {
                 let Pointer { mut to, is_const } = self.pointers[k];
                 self.resolve(&mut to, span);
@@ -945,7 +1226,10 @@ impl Sema<'_> {
                 return;
             }
             Type::ArrayExpr(id) => {
-                if let Some(resolved) = self.array_exprs[id].resolved {
+                // In a generic, the element type depends on the type arguments, so it's resolved
+                // again for each instantiation.
+                let generic = !self.bindings.is_empty();
+                if !generic && let Some(resolved) = self.array_exprs[id].resolved {
                     if let Some(t) = resolved {
                         *ty = t;
                     }
@@ -953,7 +1237,9 @@ impl Sema<'_> {
                 }
                 // A use of the type while its length is evaluated is a cycle, which the global
                 // const it goes through reports.
-                self.array_exprs[id].resolved = Some(None);
+                if !generic {
+                    self.array_exprs[id].resolved = Some(None);
+                }
                 let mut elem = self.array_exprs[id].elem;
                 self.resolve(&mut elem, self.array_exprs[id].elem_span);
                 let placeholder = Expr::new(ExprKind::Int(0), span);
@@ -962,9 +1248,13 @@ impl Sema<'_> {
                 let n = self.array_len(&mut len);
                 self.leave(outside);
                 self.array_exprs[id].len = len;
-                if let Some(len) = n {
+                if let Some(len) = n
+                    && !unknown(elem)
+                {
                     let t = Type::Array(intern(&mut self.arrays, Array { elem, len }));
-                    self.array_exprs[id].resolved = Some(Some(t));
+                    if !generic {
+                        self.array_exprs[id].resolved = Some(Some(t));
+                    }
                     *ty = t;
                 }
                 return;
@@ -974,8 +1264,20 @@ impl Sema<'_> {
         let Type::Named(id) = *ty else {
             return;
         };
-        let (module, path) = (self.type_names[id].module, self.type_names[id].path.clone());
+        let TypeName { module, path, args } = &self.type_names[id];
+        let (module, path, args) = (*module, path.clone(), args.clone());
         let name = path_text(&path);
+        if path.len() == 1
+            && let Some(&t) = self.bindings.get(&name)
+        {
+            if args.is_empty() {
+                *ty = t;
+            } else {
+                let message = format!("type parameter '{name}' takes no type arguments");
+                self.error(span, message);
+            }
+            return;
+        }
         let found = if path.len() == 1 {
             self.top(module, &name)
         } else {
@@ -985,6 +1287,34 @@ impl Sema<'_> {
             Some(res)
         };
         let message = match found {
+            Some(Res::Item(Name::Generic(g))) => {
+                let want = self.generic_structs[g].type_params.len();
+                if args.len() != want {
+                    let plural = if want == 1 { "" } else { "s" };
+                    format!(
+                        "'{name}' takes {want} type argument{plural}, found {}",
+                        args.len()
+                    )
+                } else {
+                    let mut types = Vec::new();
+                    for (mut t, at) in args {
+                        self.resolve(&mut t, at);
+                        if !self.type_arg(t, at) {
+                            return;
+                        }
+                        types.push(t);
+                    }
+                    if let Some(k) = self.struct_instance(g, types, span) {
+                        *ty = Type::Struct(k);
+                    }
+                    return;
+                }
+            }
+            Some(Res::Item(Name::Enum(_) | Name::Struct(_) | Name::Error(_) | Name::Alias(_)))
+                if !args.is_empty() =>
+            {
+                format!("'{name}' takes no type arguments")
+            }
             Some(Res::Item(Name::Enum(i))) => {
                 *ty = Type::Enum(i);
                 return;
@@ -997,10 +1327,567 @@ impl Sema<'_> {
                 *ty = Type::Error(t);
                 return;
             }
+            Some(Res::Item(Name::Alias(a))) => {
+                if let Some(t) = self.alias_type(a, span) {
+                    *ty = t;
+                }
+                return;
+            }
             Some(_) => format!("'{name}' is not a type"),
             None => format!("unknown type '{name}'"),
         };
         self.error(span, message);
+    }
+
+    /// Whether resolved type `ty`, at `span`, can be a type argument. An unknown type was already
+    /// reported.
+    fn type_arg(&mut self, ty: Type, span: Span) -> bool {
+        if ty == Type::Void {
+            self.error(span, "void cannot be a type argument");
+        }
+        ty != Type::Void && !unknown(ty)
+    }
+
+    /// The type alias `a` names, resolved on first use. A use while it's resolved is a cycle,
+    /// reported at `span`. `None` if it has an error.
+    fn alias_type(&mut self, a: usize, span: Span) -> Option<Type> {
+        match self.aliases[a].eval {
+            Eval::Done => {
+                let ty = self.aliases[a].ty;
+                return (!unknown(ty)).then_some(ty);
+            }
+            Eval::InProgress => {
+                let message = format!(
+                    "type alias '{}' depends on itself",
+                    self.aliases[a].name.name
+                );
+                self.error(span, message);
+                return None;
+            }
+            Eval::Unchecked => {}
+        }
+        self.aliases[a].eval = Eval::InProgress;
+        let outside = self.swap_ctx(Ctx::default());
+        let (mut ty, at) = (self.aliases[a].ty, self.aliases[a].ty_span);
+        self.resolve(&mut ty, at);
+        if ty == Type::Void {
+            self.error(at, "a type alias cannot name void");
+            ty = self.opaque;
+        }
+        self.swap_ctx(outside);
+        self.aliases[a].ty = ty;
+        self.aliases[a].eval = Eval::Done;
+        (!unknown(ty)).then_some(ty)
+    }
+
+    /// The instantiation of generic struct `g` with the type arguments `args`, written at
+    /// `span`, made and declared the first time. `None` past the depth limit.
+    fn struct_instance(&mut self, g: usize, args: Vec<Type>, span: Span) -> Option<usize> {
+        let key = (g, args);
+        if let Some(&k) = self.struct_insts.get(&key) {
+            return Some(k);
+        }
+        if self.struct_depth == DEPTH {
+            self.depth_error(span);
+            return None;
+        }
+        let (_, args) = key.clone();
+        let template = &self.generic_structs[g];
+        let bindings = template
+            .type_params
+            .iter()
+            .map(|p| p.name.clone())
+            .zip(args.iter().copied())
+            .collect();
+        let shown: Vec<String> = args.iter().map(|&t| self.type_text(t, false)).collect();
+        let k = self.structs.len();
+        let s = Struct {
+            module: template.module,
+            is_pub: template.is_pub,
+            name: template.name.clone(),
+            type_params: Vec::new(),
+            fields: template.fields.clone(),
+            inst: Some(Inst {
+                index: k,
+                args,
+                name: format!("{}({})", template.name.name, shown.join(", ")),
+            }),
+        };
+        self.structs.push(s);
+        self.struct_insts.insert(key, k);
+        self.struct_eval.push(Eval::Unchecked);
+        self.struct_declared.push(Eval::Unchecked);
+        let note = format!(
+            "in {} used at {}",
+            self.type_name(Type::Struct(k)),
+            diag::location(self.files, span)
+        );
+        let mut chain = self.chain.clone();
+        chain.push((span, note));
+        self.struct_ctx.push(Ctx {
+            bindings,
+            chain,
+            depth: self.depth,
+        });
+        self.struct_depth += 1;
+        self.declare_struct(k);
+        let outside = self.swap_ctx(self.struct_ctx[k].clone());
+        let mut state = vec![Eval::Unchecked; self.structs.len()];
+        self.visit(k, &mut state, &mut Vec::new());
+        self.swap_ctx(outside);
+        // Code that uses it reads its fills, which every other struct has from the start.
+        self.struct_fills(k, span);
+        self.struct_depth -= 1;
+        Some(k)
+    }
+
+    /// The type that call argument `e`, for a type parameter, names, resolved and checked. `None`
+    /// after an error.
+    fn type_arg_expr(&mut self, e: &Expr) -> Option<Type> {
+        let mut ty = self.written_type(e)?;
+        self.resolve(&mut ty, e.span);
+        self.type_arg(ty, e.span).then_some(ty)
+    }
+
+    /// Reads expression `e`, a type argument, as the type it's written as. A name, path or call
+    /// is a type name, `*e` a pointer type, `[e]` a slice type and `[e, n]` an array type.
+    fn written_type(&mut self, e: &Expr) -> Option<Type> {
+        let span = e.span;
+        let ty = match &e.kind {
+            ExprKind::Type(ty) => *ty,
+            ExprKind::Name(name) if self.locals.contains_key(name) => {
+                self.error(span, format!("expected a type, found variable '{name}'"));
+                return None;
+            }
+            ExprKind::Name(name) => {
+                let path = vec![Ident {
+                    name: name.clone(),
+                    span,
+                }];
+                self.written_name(path, Vec::new())
+            }
+            ExprKind::Path(path) => self.written_name(path.clone(), Vec::new()),
+            ExprKind::Call { path, args, .. } => {
+                let mut types = Vec::new();
+                for a in args {
+                    types.push((self.written_type(a)?, a.span));
+                }
+                self.written_name(path.clone(), types)
+            }
+            ExprKind::Deref { operand } => {
+                let to = self.written_type(operand)?;
+                if to == Type::Void {
+                    self.error(operand.span, "cannot point to void");
+                    return None;
+                }
+                let is_const = false;
+                Type::Ptr(intern(&mut self.pointers, Pointer { to, is_const }))
+            }
+            ExprKind::ArrayLit(elems) if elems.len() <= 2 => {
+                let elem = self.written_type(&elems[0])?;
+                if elem == Type::Void {
+                    self.error(elems[0].span, "element type cannot be void");
+                    return None;
+                }
+                match elems.get(1) {
+                    None => {
+                        let is_const = false;
+                        Type::Slice(intern(&mut self.slices, Slice { elem, is_const }))
+                    }
+                    Some(len) => {
+                        self.array_exprs.push(ArrayExpr {
+                            module: self.module,
+                            elem,
+                            elem_span: elems[0].span,
+                            len: len.clone(),
+                            resolved: None,
+                        });
+                        Type::ArrayExpr(self.array_exprs.len() - 1)
+                    }
+                }
+            }
+            ExprKind::Unary {
+                op: UnaryOp::Not, ..
+            } => {
+                self.error(span, "an error union cannot be a type argument");
+                return None;
+            }
+            _ => {
+                self.error(span, "expected a type, found a value");
+                return None;
+            }
+        };
+        Some(ty)
+    }
+
+    /// The `Type::Named` for type name `path` with type arguments `args`, written in the module
+    /// being checked.
+    fn written_name(&mut self, path: Vec<Ident>, args: Vec<(Type, Span)>) -> Type {
+        let module = self.module;
+        self.type_names.push(TypeName { module, path, args });
+        Type::Named(self.type_names.len() - 1)
+    }
+
+    /// The instantiation of generic function `i` with the type arguments `args`, called at
+    /// `span`: its index among the functions. The first time, it's made, its signature is
+    /// resolved, and its body is queued to be checked. `None` past the depth limit.
+    fn instance(&mut self, i: usize, args: Vec<Type>, span: Span) -> Option<usize> {
+        let key = (i, args);
+        if let Some(&k) = self.func_insts.get(&key) {
+            return Some(k);
+        }
+        if self.depth == DEPTH {
+            self.depth_error(span);
+            return None;
+        }
+        let (_, args) = key.clone();
+        let mut f = self.generic_funcs[&i].clone();
+        let shown: Vec<String> = args.iter().map(|&t| self.type_name(t)).collect();
+        let rest = if f.params.is_empty() { "" } else { ", ..." };
+        let note = format!(
+            "in {}({}{rest}) called at {}",
+            f.name.name,
+            shown.join(", "),
+            diag::location(self.files, span)
+        );
+        let mut chain = self.chain.clone();
+        chain.push((span, note));
+        let ctx = Ctx {
+            bindings: f
+                .type_params
+                .iter()
+                .map(|p| p.name.clone())
+                .zip(args)
+                .collect(),
+            chain,
+            depth: self.depth + 1,
+        };
+        let k = self.sigs.len();
+        f.type_params.clear();
+        f.inst = Some(k);
+        self.func_insts.insert(key, k);
+        self.inst_of.insert(k, i);
+        let outside = self.swap_ctx(ctx.clone());
+        let sig = self.signature(&mut f);
+        self.swap_ctx(outside);
+        self.sigs.push(sig);
+        self.produced.push(Vec::new());
+        self.func_ctx.push(ctx);
+        self.new_funcs.push(Some(f));
+        Some(k)
+    }
+
+    /// Checks type parameters' names: `T` or `Key`, each declared once, and not a top-level name.
+    fn type_params(&mut self, params: &[Ident]) {
+        for (k, p) in params.iter().enumerate() {
+            if self.reserved(p) {
+                continue;
+            }
+            let b = p.name.as_bytes();
+            if !b[0].is_ascii_uppercase() || !b.iter().all(u8::is_ascii_alphanumeric) {
+                let message = format!("type parameter '{}' must match [A-Z][A-Za-z0-9]*", p.name);
+                self.error(p.span, message);
+            }
+            if params[..k].iter().any(|q| q.name == p.name)
+                || self.top(self.module, &p.name).is_some()
+            {
+                self.error(p.span, format!("'{}' is already defined", p.name));
+            }
+        }
+    }
+
+    /// Bindings that make each of `params` stand for a type that stays unknown.
+    fn opaque_bindings(&self, params: &[Ident]) -> Ctx {
+        Ctx {
+            bindings: params
+                .iter()
+                .map(|p| (p.name.clone(), self.opaque))
+                .collect(),
+            ..Ctx::default()
+        }
+    }
+
+    /// Checks what generic function `f` is the same for every type argument: its names, the
+    /// shadowing ban and naming rules, and for a `pub` one, that its signature names no private
+    /// type. The rest is checked in each instantiation.
+    fn generic_names(&mut self, f: &Func) {
+        self.module = f.module;
+        self.type_params(&f.type_params);
+        let outside = self.swap_ctx(self.opaque_bindings(&f.type_params));
+        let mut scopes = vec![Vec::new()];
+        let mut signature = Vec::new();
+        for p in &f.params {
+            signature.push((self.names_type(p.ty, p.ty_span), p.ty_span));
+            self.names_declare(&p.name, "parameter", &mut scopes);
+        }
+        signature.push((self.names_type(f.ret, f.ret_span), f.ret_span));
+        for &(ty, span) in f.fails.iter().flat_map(|fails| &fails.sets) {
+            signature.push((self.names_type(ty, span), span));
+        }
+        for (ty, span) in signature.into_iter().filter(|_| f.is_pub) {
+            if let Some(t) = self.private_type(ty) {
+                let message = format!("public function '{}' uses private type '{t}'", f.name.name);
+                self.error(span, message);
+            }
+        }
+        self.names_stmts(&f.body, &mut scopes);
+        self.swap_ctx(outside);
+    }
+
+    /// The same for generic struct `g`.
+    fn generic_struct_names(&mut self, g: usize) {
+        let s = self.generic_structs[g].clone();
+        self.module = s.module;
+        self.type_naming("struct", &s.name);
+        self.type_params(&s.type_params);
+        let outside = self.swap_ctx(self.opaque_bindings(&s.type_params));
+        for (k, field) in s.fields.iter().enumerate() {
+            let name = &field.name;
+            if !self.reserved(name) && !name.name.starts_with(|c: char| c.is_ascii_lowercase()) {
+                let message = format!("field '{}' must start with a lowercase letter", name.name);
+                self.error(name.span, message);
+            }
+            if s.fields[..k].iter().any(|f| f.name.name == name.name) {
+                self.error(
+                    name.span,
+                    format!("field '{}' is already defined", name.name),
+                );
+            }
+            let ty = self.names_type(field.ty, field.ty_span);
+            if s.is_pub
+                && let Some(t) = self.private_type(ty)
+            {
+                let message = format!(
+                    "field '{}' of public struct '{}' has private type '{t}'",
+                    name.name, s.name.name
+                );
+                self.error(field.ty_span, message);
+            }
+            if let Some(default) = &field.default {
+                self.names_expr(default, &mut Vec::new());
+            }
+        }
+        self.swap_ctx(outside);
+    }
+
+    /// Reports the unknown names in written type `ty`, and returns it resolved, with type
+    /// parameters unknown.
+    fn names_type(&mut self, mut ty: Type, span: Span) -> Type {
+        self.resolve(&mut ty, span);
+        ty
+    }
+
+    /// Declares local `name` in the innermost of `scopes`, as `declare_local` would.
+    fn names_declare(&mut self, name: &Ident, what: &str, scopes: &mut [Vec<String>]) {
+        if !self.reserved(name) && !name.name.starts_with(|c: char| c.is_ascii_lowercase()) {
+            let message = format!("{what} '{}' must start with a lowercase letter", name.name);
+            self.error(name.span, message);
+        }
+        let known = scopes.iter().flatten().any(|n| *n == name.name);
+        if known || self.tops[self.module].contains_key(&name.name) {
+            self.error(name.span, format!("'{}' is already defined", name.name));
+            return;
+        }
+        scopes
+            .last_mut()
+            .expect("a scope is open")
+            .push(name.name.clone());
+    }
+
+    fn names_stmts(&mut self, stmts: &[Stmt], scopes: &mut Vec<Vec<String>>) {
+        scopes.push(Vec::new());
+        for stmt in stmts {
+            self.names_stmt(stmt, scopes);
+        }
+        scopes.pop();
+    }
+
+    fn names_stmt(&mut self, stmt: &Stmt, scopes: &mut Vec<Vec<String>>) {
+        match &stmt.kind {
+            StmtKind::Local {
+                name,
+                ty,
+                ty_span,
+                init,
+                ..
+            } => {
+                self.names_type(*ty, *ty_span);
+                if let Some(init) = init {
+                    self.names_expr(init, scopes);
+                }
+                self.names_declare(name, "variable", scopes);
+            }
+            StmtKind::Assign { target, value, .. } => {
+                self.names_expr(target, scopes);
+                self.names_expr(value, scopes);
+            }
+            StmtKind::Return(value) => {
+                if let Some(v) = value {
+                    self.names_expr(v, scopes);
+                }
+            }
+            StmtKind::If { branches, els } => {
+                for (cond, body) in branches {
+                    self.names_expr(cond, scopes);
+                    self.names_stmts(body, scopes);
+                }
+                if let Some(els) = els {
+                    self.names_stmts(els, scopes);
+                }
+            }
+            StmtKind::While { cond, step, body } => {
+                self.names_expr(cond, scopes);
+                for s in step {
+                    self.names_stmt(s, scopes);
+                }
+                self.names_stmts(body, scopes);
+            }
+            StmtKind::Match { scrutinee, arms } => {
+                self.names_expr(scrutinee, scopes);
+                for arm in arms {
+                    self.names_patterns(&arm.patterns, scopes);
+                    self.names_stmts(&arm.body, scopes);
+                }
+            }
+            StmtKind::Break | StmtKind::Continue => {}
+            StmtKind::Expr(e) => self.names_expr(e, scopes),
+        }
+    }
+
+    fn names_patterns(&mut self, patterns: &[Pattern], scopes: &mut Vec<Vec<String>>) {
+        for p in patterns {
+            match &p.kind {
+                PatternKind::Value(e) => self.names_expr(e, scopes),
+                PatternKind::Range { lo, hi, .. } => {
+                    self.names_expr(lo, scopes);
+                    self.names_expr(hi, scopes);
+                }
+            }
+        }
+    }
+
+    /// Reports the unknown names in `e`, with the messages checking it would give.
+    fn names_expr(&mut self, e: &Expr, scopes: &mut Vec<Vec<String>>) {
+        let local = |name: &str, scopes: &[Vec<String>]| scopes.iter().flatten().any(|n| n == name);
+        match &e.kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Char(_)
+            | ExprKind::Str(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Global(_) => {}
+            ExprKind::Name(name) => {
+                if !local(name, scopes)
+                    && !self.bindings.contains_key(name)
+                    && self.top(self.module, name).is_none()
+                {
+                    self.error(e.span, format!("unknown name '{name}'"));
+                }
+            }
+            ExprKind::Path(path) => {
+                self.lookup(self.module, path);
+            }
+            ExprKind::Type(ty) => {
+                self.names_type(*ty, e.span);
+            }
+            ExprKind::Call { path, args, .. } => {
+                if path.len() > 1 {
+                    self.lookup(self.module, path);
+                } else if !local(&path[0].name, scopes)
+                    && self.top(self.module, &path[0].name).is_none()
+                {
+                    let message = format!("unknown function '{}'", path[0].name);
+                    self.error(path_span(path), message);
+                }
+                for a in args {
+                    self.names_expr(a, scopes);
+                }
+            }
+            ExprKind::Builtin { args, .. } | ExprKind::ArrayLit(args) => {
+                for a in args {
+                    self.names_expr(a, scopes);
+                }
+            }
+            ExprKind::Unary { operand, .. }
+            | ExprKind::Deref { operand }
+            | ExprKind::Addr { operand }
+            | ExprKind::ArrayFill(operand)
+            | ExprKind::Field { base: operand, .. }
+            | ExprKind::Len { base: operand }
+            | ExprKind::Ptr { base: operand }
+            | ExprKind::Try { operand }
+            | ExprKind::Unwrap { operand } => self.names_expr(operand, scopes),
+            ExprKind::Cast {
+                operand,
+                ty,
+                ty_span,
+                ..
+            } => {
+                self.names_expr(operand, scopes);
+                self.names_type(*ty, *ty_span);
+            }
+            ExprKind::Binary { lhs, rhs, .. }
+            | ExprKind::Index {
+                base: lhs,
+                index: rhs,
+            } => {
+                self.names_expr(lhs, scopes);
+                self.names_expr(rhs, scopes);
+            }
+            ExprKind::If { cond, then, els } => {
+                self.names_expr(cond, scopes);
+                self.names_expr(then, scopes);
+                self.names_expr(els, scopes);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.names_expr(scrutinee, scopes);
+                for arm in arms {
+                    self.names_patterns(&arm.patterns, scopes);
+                    self.names_expr(&arm.body, scopes);
+                }
+            }
+            ExprKind::StructLit {
+                ty,
+                ty_span,
+                fields,
+            } => {
+                self.names_type(*ty, *ty_span);
+                for f in fields {
+                    self.names_expr(&f.value, scopes);
+                }
+            }
+            ExprKind::Slice { base, lo, hi, .. } => {
+                self.names_expr(base, scopes);
+                for end in [lo, hi].into_iter().flatten() {
+                    self.names_expr(end, scopes);
+                }
+            }
+            ExprKind::Catch {
+                operand, handler, ..
+            } => {
+                self.names_expr(operand, scopes);
+                match &**handler {
+                    CatchKind::Value(v) => self.names_expr(v, scopes),
+                    CatchKind::Leave(stmt) => self.names_stmt(stmt, scopes),
+                    CatchKind::Arms(arms) => {
+                        for arm in arms {
+                            self.names_patterns(&arm.patterns, scopes);
+                            match &arm.body {
+                                CatchBody::Expr(v) => self.names_expr(v, scopes),
+                                CatchBody::Leave(stmt) => self.names_stmt(stmt, scopes),
+                                CatchBody::Block(body, _) => self.names_stmts(body, scopes),
+                            }
+                        }
+                    }
+                    CatchKind::Named { name, body, .. } => {
+                        scopes.push(Vec::new());
+                        self.names_declare(name, "variable", scopes);
+                        self.names_stmts(body, scopes);
+                        scopes.pop();
+                    }
+                }
+            }
+        }
     }
 
     /// A matched value as a diagnostic shows it.
@@ -1022,9 +1909,9 @@ impl Sema<'_> {
     }
 
     /// The name of an item of `module`, qualified with the module name if that isn't the one
-    /// being checked.
-    fn qualified(&self, module: usize, name: &Ident) -> String {
-        if module == self.module {
+    /// being checked and `qualify` is set.
+    fn qualified(&self, module: usize, name: &Ident, qualify: bool) -> String {
+        if module == self.module || !qualify {
             name.name.clone()
         } else {
             format!("{}::{}", self.modules[module], name.name)
@@ -1033,31 +1920,56 @@ impl Sema<'_> {
 
     /// A type as messages show it.
     fn type_name(&self, ty: Type) -> String {
+        self.type_text(ty, true)
+    }
+
+    /// A type as messages show it, or with `qualify` unset, as `@debug` does, with no module
+    /// names.
+    fn type_text(&self, ty: Type, qualify: bool) -> String {
         match ty {
             Type::Named(id) => path_text(&self.type_names[id].path),
-            Type::Enum(i) => self.qualified(self.enums[i].module, &self.enums[i].name),
-            Type::Struct(i) => self.qualified(self.structs[i].module, &self.structs[i].name),
+            Type::Enum(i) => self.qualified(self.enums[i].module, &self.enums[i].name, qualify),
+            Type::Struct(i) => {
+                let s = &self.structs[i];
+                let name = self.qualified(s.module, &s.name, qualify);
+                match &s.inst {
+                    Some(inst) => {
+                        let args: Vec<String> = inst
+                            .args
+                            .iter()
+                            .map(|&t| self.type_text(t, qualify))
+                            .collect();
+                        format!("{name}({})", args.join(", "))
+                    }
+                    None => name,
+                }
+            }
             Type::Ptr(k) => {
                 let p = self.pointers[k];
                 let star = if p.is_const { "*const " } else { "*" };
-                format!("{star}{}", self.type_name(p.to))
+                format!("{star}{}", self.type_text(p.to, qualify))
             }
             Type::Array(k) => {
                 let a = self.arrays[k];
-                format!("[{}, {}]", self.type_name(a.elem), a.len)
+                format!("[{}, {}]", self.type_text(a.elem, qualify), a.len)
             }
             Type::Slice(k) => {
                 let s = self.slices[k];
                 let qualifier = if s.is_const { "const " } else { "" };
-                format!("[{qualifier}{}]", self.type_name(s.elem))
+                format!("[{qualifier}{}]", self.type_text(s.elem, qualify))
             }
             Type::ArrayExpr(id) => {
-                format!("[{}, ?]", self.type_name(self.array_exprs[id].elem))
+                format!(
+                    "[{}, ?]",
+                    self.type_text(self.array_exprs[id].elem, qualify)
+                )
             }
             Type::Error(t) => {
                 let set = &self.sets[t];
                 match set.module {
-                    Some(m) if m != self.module => format!("{}::{}", self.modules[m], set.name),
+                    Some(m) if m != self.module && qualify => {
+                        format!("{}::{}", self.modules[m], set.name)
+                    }
                     _ if !set.name.is_empty() => set.name.clone(),
                     // The set of a `catch`, named by its errors once they are inferred.
                     _ => {
@@ -1080,6 +1992,7 @@ impl Sema<'_> {
             return;
         }
         self.enum_declared[i] = Eval::InProgress;
+        let outer = self.swap_ctx(Ctx::default());
         let name = self.enums[i].name.clone();
         self.type_naming("enum", &name);
         let mut backing = self.enums[i].backing;
@@ -1114,6 +2027,7 @@ impl Sema<'_> {
             let message = format!("enum '{}' has no variant '{}'", name.name, d.name);
             self.error(d.span, message);
         }
+        self.swap_ctx(outer);
     }
 
     /// Checks a struct's own rules, once. Its field fills are computed on first use, by
@@ -1123,6 +2037,7 @@ impl Sema<'_> {
             return;
         }
         self.struct_declared[i] = Eval::InProgress;
+        let outer = self.swap_ctx(self.struct_ctx[i].clone());
         let name = self.structs[i].name.clone();
         self.type_naming("struct", &name);
         if self.structs[i].fields.is_empty() {
@@ -1160,6 +2075,7 @@ impl Sema<'_> {
             self.structs[i].fields[k].ty = ty;
         }
         self.struct_declared[i] = Eval::Done;
+        self.swap_ctx(outer);
     }
 
     /// Enums, structs and variants are named like `HttpRequest` or `Vec2`.
@@ -1211,18 +2127,19 @@ impl Sema<'_> {
             let path: Vec<&str> = stack[start..]
                 .iter()
                 .chain([&j])
-                .map(|&s| self.structs[s].name.name.as_str())
+                .map(|&s| self.struct_label(s))
                 .collect();
             let name = &self.structs[j].name;
             let message = format!(
                 "struct '{}' contains itself: {}",
-                name.name,
+                self.struct_label(j),
                 path.join(" -> ")
             );
             let span = name.span;
             let unresolved = TypeName {
                 module: self.structs[j].module,
                 path: vec![name.clone()],
+                args: Vec::new(),
             };
             self.error(span, message);
             self.type_names.push(unresolved);
@@ -1230,6 +2147,14 @@ impl Sema<'_> {
         }
         stack.pop();
         state[i] = Eval::Done;
+    }
+
+    /// Struct `i`'s name, `Node`, or for an instantiation of a generic struct, `Node(i32)`.
+    fn struct_label(&self, i: usize) -> &str {
+        match &self.structs[i].inst {
+            Some(inst) => &inst.name,
+            None => &self.structs[i].name.name,
+        }
     }
 
     /// Computes enum `i`'s variant values and default on first use. A use while they are being
@@ -1251,6 +2176,7 @@ impl Sema<'_> {
         }
         self.declare_enum(i);
         self.enum_eval[i] = Eval::InProgress;
+        let outer = self.swap_ctx(Ctx::default());
         let outside = self.enter(self.enums[i].module);
         let saved = (
             mem::take(&mut self.untaken),
@@ -1311,6 +2237,7 @@ impl Sema<'_> {
         (self.untaken, self.const_ctx) = saved;
         self.leave(outside);
         self.enum_eval[i] = Eval::Done;
+        self.swap_ctx(outer);
         true
     }
 
@@ -1336,6 +2263,7 @@ impl Sema<'_> {
         }
         self.declare_struct(i);
         self.struct_eval[i] = Eval::InProgress;
+        let outer = self.swap_ctx(self.struct_ctx[i].clone());
         let outside = self.enter(self.structs[i].module);
         let saved = (
             mem::take(&mut self.untaken),
@@ -1362,6 +2290,7 @@ impl Sema<'_> {
         (self.untaken, self.const_ctx) = saved;
         self.leave(outside);
         self.struct_eval[i] = Eval::Done;
+        self.swap_ctx(outer);
         true
     }
 
@@ -1406,6 +2335,7 @@ impl Sema<'_> {
         let untaken = mem::take(&mut self.untaken);
         let ty = self.globals[i].ty;
         let ctx = self.const_ctx.replace("global const initializer");
+        let outer = self.swap_ctx(Ctx::default());
         let outside = self.enter(self.globals[i].module);
         let value = if ty == Type::Void || matches!(ty, Type::Ptr(_)) {
             None
@@ -1417,6 +2347,7 @@ impl Sema<'_> {
         self.const_ctx = ctx;
         self.leave(outside);
         self.globals[i].state = GlobalState::Done(value);
+        self.swap_ctx(outer);
     }
 
     fn func(&mut self, f: &mut Func) {
@@ -1707,7 +2638,7 @@ impl Sema<'_> {
         let message = format!("variable '{name}' may be read before it is assigned");
         let note = format!("'{name}' is declared here");
         let error = Diagnostic::error(span, message).with_note(local.span, note);
-        self.diags.push(error);
+        self.push(error);
     }
 
     /// Checks the element type of an `undef` array. A garbage number is harmless, but a garbage
@@ -1966,9 +2897,13 @@ impl Sema<'_> {
                 return None;
             }
             Some(Res::Item(Name::Func(_))) => "cannot assign to function",
-            Some(Res::Item(Name::Enum(_) | Name::Struct(_) | Name::Error(_))) => {
-                "cannot assign to type"
-            }
+            Some(Res::Item(
+                Name::Enum(_)
+                | Name::Struct(_)
+                | Name::Error(_)
+                | Name::Alias(_)
+                | Name::Generic(_),
+            )) => "cannot assign to type",
             Some(Res::Module(_)) => "cannot assign to module",
             Some(Res::Dir(_)) => "cannot assign to directory",
             None => "unknown name",
@@ -2533,14 +3468,16 @@ impl Sema<'_> {
                 patterns,
             });
         }
-        self.pending.push(Pending::Arms {
+        let pending = Pending::Arms {
             set,
             arms: checked,
             els,
             span,
             what,
             module: self.module,
-        });
+        };
+        self.pending
+            .push((pending, self.chain.clone(), self.func_id));
     }
 
     /// The codes of the errors pattern `p` matches, and what to report if none of them can occur.
@@ -2681,7 +3618,10 @@ impl Sema<'_> {
 
     /// Runs the checks that need every error set inferred.
     fn settle(&mut self) {
-        for p in mem::take(&mut self.pending) {
+        for (p, chain, f) in mem::take(&mut self.pending) {
+            self.func_id = f;
+            self.copy = self.inst_of.get(&f).copied();
+            self.chain = chain;
             match p {
                 Pending::Fits {
                     from,
@@ -2750,6 +3690,9 @@ impl Sema<'_> {
         }
         for f in 0..self.sigs.len() {
             self.module = self.sigs[f].module;
+            self.chain = self.func_ctx[f].chain.clone();
+            self.func_id = f;
+            self.copy = self.inst_of.get(&f).copied();
             match self.sigs[f].fails {
                 Some(Fail::Explicit(t)) => {
                     for s in mem::take(&mut self.produced[f]) {
@@ -2775,6 +3718,8 @@ impl Sema<'_> {
                 _ => {}
             }
         }
+        self.chain.clear();
+        self.copy = None;
     }
 
     /// Checks a call of `path`, and sets `func` to the function called.
@@ -2803,16 +3748,36 @@ impl Sema<'_> {
             }
             found
         };
-        let Some(Res::Item(Name::Func(i))) = found else {
+        let Some(Res::Item(Name::Func(mut i))) = found else {
             self.error(span, format!("'{name}' is not a function"));
             return None;
         };
+        // A generic function's type arguments come first, and pick the instantiation called.
+        let mut skip = 0;
+        if let Some(generic) = self.generic_funcs.get(&i) {
+            skip = generic.type_params.len();
+            let count = skip + generic.params.len();
+            if args.len() != count {
+                let plural = if count == 1 { "" } else { "s" };
+                let message = format!(
+                    "'{name}' takes {count} argument{plural}, found {}",
+                    args.len()
+                );
+                self.error(span, message);
+                return None;
+            }
+            let types: Vec<Option<Type>> =
+                args[..skip].iter().map(|a| self.type_arg_expr(a)).collect();
+            let types = types.into_iter().collect::<Option<Vec<Type>>>()?;
+            i = self.instance(i, types, span)?;
+        }
         *func = Some(i);
         let sig = self.sigs[i].clone();
         if sig.is_run {
             let message = format!("cannot call 'run' function '{name}'");
             self.error(span, message);
         }
+        let args = &mut args[skip..];
         if args.len() != sig.params.len() {
             let plural = if sig.params.len() == 1 { "" } else { "s" };
             let message = format!(
@@ -2935,12 +3900,14 @@ impl Sema<'_> {
     fn converts(&mut self, from: Type, to: Type, span: Span) -> bool {
         if let (Type::Error(a), Type::Error(b)) = (from, to) {
             if a != b {
-                self.pending.push(Pending::Fits {
+                let pending = Pending::Fits {
                     from: a,
                     to: b,
                     span,
                     module: self.module,
-                });
+                };
+                self.pending
+                    .push((pending, self.chain.clone(), self.func_id));
             }
             return true;
         }
@@ -3001,6 +3968,10 @@ impl Sema<'_> {
                     return None;
                 }
                 (ty, Some(Value::Float(v)))
+            }
+            ExprKind::Type(_) => {
+                self.error(span, "a type cannot be used as a value");
+                return None;
             }
             ExprKind::Char(c) => (Type::U8, Some(Value::Int(i128::from(*c)))),
             ExprKind::Bool(b) => (Type::Bool, Some(Value::Int(i128::from(*b)))),
@@ -3477,6 +4448,10 @@ impl Sema<'_> {
                     }
                     return Some((local.ty, local.value.clone()));
                 }
+                if self.bindings.contains_key(name) {
+                    self.error(span, format!("type '{name}' used as a value"));
+                    return None;
+                }
                 (name.clone(), self.top(self.module, name))
             }
             ExprKind::Path(path) => (path_text(path), Some(self.lookup(self.module, path)?)),
@@ -3499,7 +4474,13 @@ impl Sema<'_> {
                 return Some((Type::Error(t), Some(Value::Int(code.into()))));
             }
             Some(Res::Item(Name::Func(_))) => format!("function '{text}' used as a value"),
-            Some(Res::Item(Name::Enum(_) | Name::Struct(_) | Name::Error(_))) => {
+            Some(Res::Item(
+                Name::Enum(_)
+                | Name::Struct(_)
+                | Name::Error(_)
+                | Name::Alias(_)
+                | Name::Generic(_),
+            )) => {
                 format!("type '{text}' used as a value")
             }
             Some(Res::Module(_)) => format!("module '{text}' used as a value"),
@@ -4318,6 +5299,7 @@ fn class(ty: Type) -> Option<Class> {
         Type::F64 => Class::Float(53),
         Type::Bool => Class::Bool,
         Type::Void
+        | Type::Meta
         | Type::Named(_)
         | Type::Enum(_)
         | Type::Struct(_)
@@ -4445,7 +5427,8 @@ fn has_call(e: &Expr) -> bool {
         | ExprKind::Bool(_)
         | ExprKind::Name(_)
         | ExprKind::Path(_)
-        | ExprKind::Global(_) => false,
+        | ExprKind::Global(_)
+        | ExprKind::Type(_) => false,
         ExprKind::Unary { operand, .. }
         | ExprKind::Cast { operand, .. }
         | ExprKind::Deref { operand }

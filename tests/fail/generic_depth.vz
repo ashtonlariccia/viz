@@ -1,0 +1,18 @@
+// error: 12:12
+// note: 12:12
+// A generic that keeps instantiating itself with a new type stops at the depth limit.
+struct Box(T: type) {
+    item: T,
+}
+
+fn grow(T: type, n: i32) -> i32 {
+    if (n == 0) {
+        return 0;
+    }
+    return grow(Box(T), n - 1);
+}
+
+run main() -> u8 {
+    @debug(grow(i32, 3));
+    return 0;
+}

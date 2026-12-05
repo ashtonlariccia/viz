@@ -1,0 +1,37 @@
+// expect: 9
+// stdout: 201
+// stdout: List(Point) { items: [Point { x: 1 }], len: 1 }
+// stdout: Point { x: 4 }
+// An alias is the same type as the one it names: BYTE and u8 mix freely, an alias can name a
+// generic instantiation, and it can head a struct literal.
+struct Point { x: i32 }
+
+struct List(T: type) {
+    items: [T],
+    len: usize,
+}
+
+const BYTE: type = u8;
+const BYTES: type = [BYTE];
+const POINTS: type = List(Point);
+const P: type = Point;
+const LIMIT: BYTE = 200;
+
+fn add(a: u8, b: BYTE) -> BYTE {
+    return a + b;
+}
+
+fn first(s: [const u8]) -> u8 {
+    return s[0];
+}
+
+run main() -> BYTE {
+    var raw: [u8, 3] = [1, 2, 3];
+    const bytes: BYTES = raw[..];
+    @debug(add(LIMIT, bytes[0]));
+    var pts: [P, 1] = [P { x: 1 }];
+    const all: POINTS = List(Point) { items: pts[..], len: 1 };
+    @debug(all);
+    @debug(P { x: 4 });
+    return first(bytes) + 8;
+}

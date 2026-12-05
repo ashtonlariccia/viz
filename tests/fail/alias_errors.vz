@@ -1,0 +1,21 @@
+// error: 11:7
+// error: 12:23
+// error: 14:22
+// warning: 18:11
+// error: 18:18
+// warning: 19:9
+// Aliases follow the global const naming rule, can't name void, can't form a cycle, and name the
+// type, not its variants: an enum's variants are written with the enum's own name.
+enum Color: u8 { Red, Green }
+
+const byte: type = u8;
+const NOTHING: type = void;
+const LOOP_A: type = LOOP_B;
+const LOOP_B: type = LOOP_A;
+const C: type = Color;
+
+run main() -> u8 {
+    const c: C = C::Red;
+    var x: LOOP_A;
+    return 0;
+}

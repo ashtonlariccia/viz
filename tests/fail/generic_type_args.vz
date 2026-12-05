@@ -1,0 +1,23 @@
+// warning: 15:11
+// error: 16:16
+// error: 17:16
+// error: 18:16
+// error: 19:16
+// error: 20:12
+// error: 21:12
+// A type argument must be a type, and not void or an error union. Type arguments are always
+// written, so a call without one is missing arguments.
+fn max(T: type, a: T, b: T) -> T {
+    return if (a > b) a else b;
+}
+
+run main() -> u8 {
+    const x: i32 = 5;
+    @debug(max(5, 3, 7));
+    @debug(max(x, 3, 7));
+    @debug(max(void, 3, 7));
+    @debug(max(!i32, 3, 7));
+    @debug(max(3, 7));
+    @debug(max(i32, 3, 7, 9));
+    return 0;
+}

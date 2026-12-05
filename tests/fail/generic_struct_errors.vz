@@ -1,0 +1,43 @@
+// error: 24:16
+// note: 36:14
+// error: 27:8
+// note: 37:12
+// error: 35:9
+// warning: 36:11
+// warning: 37:9
+// warning: 38:9
+// error: 38:12
+// warning: 39:9
+// error: 39:12
+// warning: 40:9
+// error: 40:12
+// Each list of type arguments is its own type. Field defaults and by-value containment are
+// checked per instantiation, with a note naming it. A generic struct needs its type arguments.
+struct Point { x: i32 }
+
+struct List(T: type) {
+    items: [T],
+    len: usize,
+}
+
+struct Num(T: type) {
+    value: T = 5,
+}
+
+struct Node(T: type) {
+    value: T,
+    next: Node(T),
+}
+
+run main() -> u8 {
+    var a: List(i32);
+    var b: List(u8);
+    a = b;
+    const n: Num(Point) = Num(Point) { value: Point { x: 1 } };
+    var c: Node(i32);
+    var d: List;
+    var e: List(i32, u8);
+    var f: Point(i32);
+    @debug(a.len + b.len);
+    return 0;
+}

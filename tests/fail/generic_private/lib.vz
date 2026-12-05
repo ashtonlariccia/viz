@@ -1,0 +1,12 @@
+struct Secret {
+    v: i32,
+}
+
+pub fn leak(T: type, s: Secret) -> T {
+    return s.v;
+}
+
+pub struct Holder(T: type) {
+    value: T,
+    hidden: Secret,
+}

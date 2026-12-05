@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use crate::ast::{
     self, Arm, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Expr, ExprKind, Ident,
-    OUT_OF_BOUNDS, OVERFLOW, Stmt, StmtKind, Type, Value, c_name,
+    OUT_OF_BOUNDS, OVERFLOW, Stmt, StmtKind, Type, Value, c_name, item_c_name,
 };
 use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Step, Temp, Term, Trap};
 
@@ -29,8 +29,16 @@ pub fn lower(program: &ast::Program) -> Program {
         .structs
         .iter()
         .map(|s| ir::Struct {
-            name: s.name.name.clone(),
-            c_name: c_name(s.module, &s.name.name),
+            name: s
+                .inst
+                .as_ref()
+                .map_or(&s.name.name, |inst| &inst.name)
+                .clone(),
+            c_name: item_c_name(
+                s.module,
+                &s.name.name,
+                s.inst.as_ref().map(|inst| inst.index),
+            ),
             fields: s
                 .fields
                 .iter()
@@ -43,9 +51,11 @@ pub fn lower(program: &ast::Program) -> Program {
         strings: Vec::new(),
     };
     Program {
+        // A generic function has code only in its instantiations.
         funcs: program
             .funcs
             .iter()
+            .filter(|f| f.type_params.is_empty())
             .map(|f| lower_func(program, f, &mut statics))
             .collect(),
         run: c_name(run.module, &run.name.name),
@@ -130,7 +140,7 @@ fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> F
         b.finish(Term::Ret(None));
     }
     Func {
-        name: c_name(f.module, &f.name.name),
+        name: item_c_name(f.module, &f.name.name, f.inst),
         params: f.params.len(),
         ret: f.ret,
         fails: f.fails.is_some(),
@@ -428,7 +438,8 @@ impl<'a> Builder<'a> {
             unreachable!("not a call")
         };
         let callee = &self.program.funcs[func.expect("sema resolves every call")];
-        let args = args
+        // The type arguments of a generic function's call come first, and have no value.
+        let args = args[args.len() - callee.params.len()..]
             .iter()
             .zip(&callee.params)
             .map(|(a, p)| {
@@ -441,7 +452,7 @@ impl<'a> Builder<'a> {
         let err = callee.fails.is_some().then(|| self.temp(Type::Error(0)));
         self.push(Inst::Call {
             dst,
-            func: c_name(callee.module, &callee.name.name),
+            func: item_c_name(callee.module, &callee.name.name, callee.inst),
             args,
             err,
         });
@@ -634,6 +645,7 @@ impl<'a> Builder<'a> {
             ExprKind::Path(_) | ExprKind::Global(_) => {
                 unreachable!("paths and global consts are constant")
             }
+            ExprKind::Type(_) => unreachable!("sema rejects a type as a value"),
             ExprKind::StructLit { fields, .. } => {
                 let Type::Struct(i) = ty else {
                     unreachable!("sema types a literal as its struct")

@@ -1,0 +1,31 @@
+// error: 12:11
+// warning: 15:18
+// error: 16:12
+// note: 28:12
+// error: 16:17
+// note: 28:12
+// error: 23:14
+// error: 29:17
+// A type is only a type argument or an alias: not a field, a parameter's value, a value to
+// compare, or a value passed to an ordinary parameter.
+struct Holder {
+    kind: type,
+}
+
+fn same(T: type, a: T) -> bool {
+    return T == i32;
+}
+
+fn take(n: i32) -> i32 {
+    return n;
+}
+
+fn kind() -> type {
+    return 0;
+}
+
+run main() -> u8 {
+    @debug(same(u8, 1));
+    @debug(take(i32));
+    return 0;
+}

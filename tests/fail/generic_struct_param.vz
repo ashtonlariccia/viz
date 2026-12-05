@@ -1,0 +1,9 @@
+// error: 3:17
+// A generic struct's parameters are all `type` parameters.
+struct Wrong(n: i32) {
+    v: i32,
+}
+
+run main() -> u8 {
+    return 0;
+}

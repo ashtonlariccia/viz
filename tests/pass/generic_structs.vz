@@ -1,0 +1,53 @@
+// expect: 0
+// stdout: List(i32) { items: [1, 2], len: 2 }
+// stdout: 5
+// stdout: 5.5
+// stdout: 0
+// stdout: 0
+// stdout: Wrap(Wrap(u8)) { inner: Wrap(u8) { inner: 9 } }
+// stdout: Cell(bool) { value: true }
+// Generic struct literals, field defaults checked per instantiation, a self-reference through a
+// pointer, and the instantiated name in `@debug`.
+struct List(T: type) {
+    items: [T],
+    len: usize,
+}
+
+struct Num(T: type) {
+    value: T = 5,
+}
+
+struct Node(T: type) {
+    value: T,
+    next: *const Node(T),
+}
+
+struct Wrap(T: type) {
+    inner: T,
+}
+
+struct Cell(T: type) {
+    value: T,
+}
+
+fn nodes(T: type) -> usize {
+    var none: [Node(T)];
+    return none.len();
+}
+
+run main() -> u8 {
+    var buf: [i32, 2] = [1, 2];
+    const list: List(i32) = List(i32) { items: buf[..], len: 2 };
+    @debug(list);
+    const a: Num(i64) = Num(i64) {};
+    const b: Num(f32) = Num(f32) { value: 5.5 };
+    var c: Num(u8);
+    @debug(a.value);
+    @debug(b.value);
+    c.value = 0;
+    @debug(c.value);
+    @debug(nodes(u16));
+    @debug(Wrap(Wrap(u8)) { inner: Wrap(u8) { inner: 9 } });
+    @debug(Cell(bool) { value: true });
+    return 0;
+}

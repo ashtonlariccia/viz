@@ -1,0 +1,15 @@
+// expect: 0
+// A generic's body is only checked for names until it's used, so a body that couldn't be checked
+// for any type compiles, makes no code, and gets no warnings.
+fn broken(T: type, a: T) -> T {
+    var unused: bool = a + true;
+    return a.no_such_field;
+}
+
+struct Odd(T: type) {
+    value: T = true,
+}
+
+run main() -> u8 {
+    return 0;
+}

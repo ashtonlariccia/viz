@@ -15,8 +15,8 @@ pub struct Diagnostic {
     pub severity: Severity,
     pub span: Span,
     pub message: String,
-    /// Another place the message refers to, printed right after it as a `note:`.
-    pub note: Option<(Span, String)>,
+    /// Other places the message refers to, each printed right after it as a `note:`.
+    pub notes: Vec<(Span, String)>,
 }
 
 impl Diagnostic {
@@ -25,7 +25,7 @@ impl Diagnostic {
             severity: Severity::Error,
             span,
             message: message.into(),
-            note: None,
+            notes: Vec::new(),
         }
     }
 
@@ -34,15 +34,13 @@ impl Diagnostic {
             severity: Severity::Warning,
             span,
             message: message.into(),
-            note: None,
+            notes: Vec::new(),
         }
     }
 
-    pub fn with_note(self, span: Span, message: impl Into<String>) -> Self {
-        Diagnostic {
-            note: Some((span, message.into())),
-            ..self
-        }
+    pub fn with_note(mut self, span: Span, message: impl Into<String>) -> Self {
+        self.notes.push((span, message.into()));
+        self
     }
 
     pub fn render(&self, files: &[Source]) -> String {
@@ -51,7 +49,7 @@ impl Diagnostic {
             Severity::Warning => "warning",
         };
         let mut text = render(files, self.span, severity, &self.message);
-        if let Some((span, message)) = &self.note {
+        for (span, message) in &self.notes {
             text.push_str(&render(files, *span, "note", message));
         }
         text
@@ -68,24 +66,38 @@ pub struct Source {
     pub base: usize,
 }
 
-/// `path:line:col: severity: message`, then the source line, then a `^` under the column.
-fn render(files: &[Source], span: Span, severity: &str, message: &str) -> String {
+/// The file a span starts in, the line it starts on, and its 1-based line and column.
+fn locate(files: &[Source], span: Span) -> (&Source, &str, usize, usize) {
     let file = files
         .iter()
         .rev()
         .find(|f| f.base <= span.start)
         .expect("every span is in a file");
-    let (path, src) = (&file.path, &file.text);
+    let src = &file.text;
     let start = span.start - file.base;
     let line_start = src[..start].rfind('\n').map_or(0, |n| n + 1);
     let line_end = src[start..].find('\n').map_or(src.len(), |n| start + n);
     let line = src[..line_start].bytes().filter(|&b| b == b'\n').count() + 1;
     let col = start - line_start + 1;
-    let text = &src[line_start..line_end];
+    (file, &src[line_start..line_end], line, col)
+}
+
+/// `path:line:col` of where `span` starts.
+pub fn location(files: &[Source], span: Span) -> String {
+    let (file, _, line, col) = locate(files, span);
+    format!("{}:{line}:{col}", file.path)
+}
+
+/// `path:line:col: severity: message`, then the source line, then a `^` under the column.
+fn render(files: &[Source], span: Span, severity: &str, message: &str) -> String {
+    let (file, text, line, col) = locate(files, span);
     // Copy tabs so the caret lines up under the source line.
     let pad: String = text.as_bytes()[..col - 1]
         .iter()
         .map(|&b| if b == b'\t' { '\t' } else { ' ' })
         .collect();
-    format!("{path}:{line}:{col}: {severity}: {message}\n{text}\n{pad}^\n")
+    format!(
+        "{}:{line}:{col}: {severity}: {message}\n{text}\n{pad}^\n",
+        file.path
+    )
 }

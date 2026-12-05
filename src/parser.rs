@@ -1,7 +1,8 @@
 use crate::ast::{
-    Arm, ArrayExpr, BinOp, CatchBody, CatchKind, Enum, ErrorDef, ErrorSet, Expr, ExprKind, Fails,
-    Field, FieldInit, Func, Global, Ident, Param, Pattern, PatternKind, Pointer, Program, Slice,
-    Stmt, StmtKind, Struct, Type, TypeName, UnaryOp, Use, UseItems, UsePath, Variant, intern,
+    Alias, Arm, ArrayExpr, BinOp, CatchBody, CatchKind, Enum, ErrorDef, ErrorSet, Expr, ExprKind,
+    Fails, Field, FieldInit, Func, Global, Ident, Param, Pattern, PatternKind, Pointer, Program,
+    Slice, Stmt, StmtKind, Struct, Type, TypeName, UnaryOp, Use, UseItems, UsePath, Variant,
+    intern,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::unescape;
@@ -53,7 +54,7 @@ pub fn parse(
         let item = match p.peek() {
             TokenKind::Run if is_pub => Err(p.error_here("'run' cannot be pub")),
             TokenKind::Fn | TokenKind::Run => p.func(is_pub).map(|f| p.program.funcs.push(f)),
-            TokenKind::Const => p.global(is_pub).map(|g| p.program.globals.push(g)),
+            TokenKind::Const => p.global(is_pub),
             TokenKind::Enum => p.enum_decl(is_pub).map(|e| p.program.enums.push(e)),
             TokenKind::Struct => p.struct_decl(is_pub).map(|s| p.program.structs.push(s)),
             TokenKind::Error => p.error_decl(is_pub).map(|e| p.program.errors.push(e)),
@@ -237,6 +238,7 @@ impl Parser<'_> {
         let is_run = self.next().kind == TokenKind::Run;
         let name = self.ident("function name")?;
         self.expect(TokenKind::LParen, "'('")?;
+        let mut type_params = Vec::new();
         let mut params = Vec::new();
         loop {
             if self.peek() == TokenKind::RParen {
@@ -246,7 +248,15 @@ impl Parser<'_> {
             let name = self.ident("parameter name")?;
             self.expect(TokenKind::Colon, "':'")?;
             let (ty, ty_span) = self.ty()?;
-            params.push(Param { name, ty, ty_span });
+            if ty == Type::Meta {
+                if !params.is_empty() {
+                    let message = "type parameters must come before every other parameter";
+                    self.diags.push(Diagnostic::error(name.span, message));
+                }
+                type_params.push(name);
+            } else {
+                params.push(Param { name, ty, ty_span });
+            }
             if !self.list_separator()? {
                 break;
             }
@@ -260,12 +270,14 @@ impl Parser<'_> {
             is_pub,
             is_run,
             name,
+            type_params,
             params,
             ret,
             ret_span,
             fails,
             body,
             end,
+            inst: None,
         })
     }
 
@@ -311,21 +323,40 @@ impl Parser<'_> {
         Ok(true)
     }
 
-    fn global(&mut self, is_pub: bool) -> Result<Global, Diagnostic> {
+    /// A global const, or a type alias: `const NAME: type = T;`.
+    fn global(&mut self, is_pub: bool) -> Result<(), Diagnostic> {
         self.next();
         let name = self.ident("name")?;
         self.expect(TokenKind::Colon, "':'")?;
         let (ty, ty_span) = self.ty()?;
+        if ty == Type::Meta {
+            if self.peek() != TokenKind::Eq {
+                let message = format!("const '{}' must be initialized", name.name);
+                return Err(Diagnostic::error(name.span, message));
+            }
+            self.next();
+            let (ty, ty_span) = self.ty()?;
+            self.semi()?;
+            self.program.aliases.push(Alias {
+                module: self.module,
+                is_pub,
+                name,
+                ty,
+                ty_span,
+            });
+            return Ok(());
+        }
         let init = self.const_init(&name)?;
         self.semi()?;
-        Ok(Global {
+        self.program.globals.push(Global {
             module: self.module,
             is_pub,
             name,
             ty,
             ty_span,
             init,
-        })
+        });
+        Ok(())
     }
 
     fn const_init(&mut self, name: &Ident) -> Result<Expr, Diagnostic> {
@@ -382,7 +413,7 @@ impl Parser<'_> {
         loop {
             let path = self.path()?;
             let span = path_span(&path);
-            sets.push((self.type_name(path), span));
+            sets.push((self.type_name(path, Vec::new()), span));
             if self.peek() != TokenKind::Pipe {
                 return Ok(sets);
             }
@@ -453,8 +484,13 @@ impl Parser<'_> {
         }
         if t.kind == TokenKind::Ident {
             let path = self.path()?;
-            let span = path_span(&path);
-            return Ok((self.type_name(path), span));
+            let mut span = path_span(&path);
+            let mut args = Vec::new();
+            if self.peek() == TokenKind::LParen {
+                args = self.type_args()?;
+                span.end = self.tokens[self.pos - 1].span.end;
+            }
+            return Ok((self.type_name(path, args), span));
         }
         let ty = match t.kind {
             TokenKind::I8 => Type::I8,
@@ -471,6 +507,7 @@ impl Parser<'_> {
             TokenKind::F64 => Type::F64,
             TokenKind::Bool => Type::Bool,
             TokenKind::Void => Type::Void,
+            TokenKind::Type => Type::Meta,
             _ => return Err(Diagnostic::error(t.span, "expected type")),
         };
         self.next();
@@ -609,11 +646,30 @@ impl Parser<'_> {
         Ok(path)
     }
 
-    /// The `Type::Named` for a type name written here.
-    fn type_name(&mut self, path: Vec<Ident>) -> Type {
+    /// The `Type::Named` for a type name written here, with its type arguments.
+    fn type_name(&mut self, path: Vec<Ident>, args: Vec<(Type, Span)>) -> Type {
         let module = self.module;
-        self.program.type_names.push(TypeName { module, path });
+        self.program
+            .type_names
+            .push(TypeName { module, path, args });
         Type::Named(self.program.type_names.len() - 1)
+    }
+
+    /// `(T, U)`: the type arguments of a generic struct.
+    fn type_args(&mut self) -> Result<Vec<(Type, Span)>, Diagnostic> {
+        self.next();
+        let mut args = Vec::new();
+        loop {
+            if self.peek() == TokenKind::RParen {
+                self.next();
+                break;
+            }
+            args.push(self.ty()?);
+            if !self.list_separator()? {
+                break;
+            }
+        }
+        Ok(args)
     }
 
     /// `enum Name: T { Variant, Variant = value, default Variant }`.
@@ -670,10 +726,36 @@ impl Parser<'_> {
         })
     }
 
-    /// `struct Name { field: T, field: const T = default }`.
+    /// `struct Name { field: T, field: const T = default }`, or a generic struct,
+    /// `struct Name(T: type) { ... }`.
     fn struct_decl(&mut self, is_pub: bool) -> Result<Struct, Diagnostic> {
         self.next();
         let name = self.ident("struct name")?;
+        let mut type_params = Vec::new();
+        if self.peek() == TokenKind::LParen {
+            let open = self.next().span;
+            loop {
+                if self.peek() == TokenKind::RParen {
+                    self.next();
+                    break;
+                }
+                let param = self.ident("parameter name")?;
+                self.expect(TokenKind::Colon, "':'")?;
+                let (ty, ty_span) = self.ty()?;
+                if ty != Type::Meta {
+                    let message = "a struct's parameters must have type 'type'";
+                    self.diags.push(Diagnostic::error(ty_span, message));
+                }
+                type_params.push(param);
+                if !self.list_separator()? {
+                    break;
+                }
+            }
+            if type_params.is_empty() {
+                let message = "a generic struct needs at least one type parameter";
+                self.diags.push(Diagnostic::error(open, message));
+            }
+        }
         self.expect(TokenKind::LBrace, "'{'")?;
         let mut fields = Vec::new();
         while self.peek() != TokenKind::RBrace {
@@ -705,7 +787,9 @@ impl Parser<'_> {
             module: self.module,
             is_pub,
             name,
+            type_params,
             fields,
+            inst: None,
         })
     }
 
@@ -717,6 +801,14 @@ impl Parser<'_> {
                 let name = self.ident("name")?;
                 self.expect(TokenKind::Colon, "':'")?;
                 let (ty, ty_span) = self.ty()?;
+                if ty == Type::Meta {
+                    let message = if mutable {
+                        "a variable cannot have type 'type'"
+                    } else {
+                        "a type alias must be a global const"
+                    };
+                    return Err(Diagnostic::error(ty_span, message));
+                }
                 let mut undef = false;
                 let init = if !mutable {
                     Some(self.const_init(&name)?)
@@ -1232,7 +1324,12 @@ impl Parser<'_> {
     /// A primary expression or a dereference, then any `.field`s, `.len()`s, `.ptr()`s, `[...]`s
     /// and postfix `!`s, which bind tighter than unary operators.
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
-        let mut e = if self.peek() == TokenKind::Star {
+        let mut e = if self.peek() == TokenKind::Star
+            && self.tokens[self.pos + 1].kind == TokenKind::Const
+        {
+            let (ty, span) = self.ty_part()?;
+            Expr::new(ExprKind::Type(ty), span)
+        } else if self.peek() == TokenKind::Star {
             self.deref()?
         } else {
             self.primary()?
@@ -1371,9 +1468,14 @@ impl Parser<'_> {
         Ok(Expr::new(kind, span))
     }
 
-    /// `Name { field: value, ... }`, after the name `path`.
+    /// `Name { field: value, ... }` or `Name(T) { ... }`, after the name `path`.
     fn struct_lit(&mut self, path: Vec<Ident>) -> Result<Expr, Diagnostic> {
-        let ty_span = path_span(&path);
+        let mut ty_span = path_span(&path);
+        let mut args = Vec::new();
+        if self.peek() == TokenKind::LParen {
+            args = self.type_args()?;
+            ty_span.end = self.tokens[self.pos - 1].span.end;
+        }
         self.next();
         let mut fields = Vec::new();
         while self.peek() != TokenKind::RBrace {
@@ -1389,7 +1491,7 @@ impl Parser<'_> {
         }
         let end = self.next().span.end;
         let kind = ExprKind::StructLit {
-            ty: self.type_name(path),
+            ty: self.type_name(path, args),
             ty_span,
             fields,
         };
@@ -1423,6 +1525,29 @@ impl Parser<'_> {
                 self.next();
                 ExprKind::Str(self.literal(t))
             }
+            // What can only be a type, such as a type argument, is parsed as one.
+            TokenKind::LBracket if self.tokens[self.pos + 1].kind == TokenKind::Const => {
+                let (ty, span) = self.ty()?;
+                return Ok(Expr::new(ExprKind::Type(ty), span));
+            }
+            TokenKind::I8
+            | TokenKind::I16
+            | TokenKind::I32
+            | TokenKind::I64
+            | TokenKind::U8
+            | TokenKind::U16
+            | TokenKind::U32
+            | TokenKind::U64
+            | TokenKind::Isize
+            | TokenKind::Usize
+            | TokenKind::F32
+            | TokenKind::F64
+            | TokenKind::Bool
+            | TokenKind::Void
+            | TokenKind::Type => {
+                let (ty, span) = self.ty_part()?;
+                return Ok(Expr::new(ExprKind::Type(ty), span));
+            }
             TokenKind::LBracket => return self.array_lit(),
             TokenKind::Undef => {
                 let message = "'undef' can only initialize a 'var'";
@@ -1436,8 +1561,15 @@ impl Parser<'_> {
                 let mut path = self.path()?;
                 let span = path_span(&path);
                 match self.peek() {
-                    // Conditions are always in parentheses, so a name before `{` is a literal.
+                    // Conditions are always in parentheses, so a name before `{` is a literal,
+                    // and so is a name and `(...)` before `{`, a generic struct's.
                     TokenKind::LBrace => return self.struct_lit(path),
+                    TokenKind::LParen
+                        if self.closers[self.pos]
+                            .is_some_and(|c| self.tokens[c + 1].kind == TokenKind::LBrace) =>
+                    {
+                        return self.struct_lit(path);
+                    }
                     TokenKind::LParen => {}
                     _ if path.len() == 1 => {
                         let name = path.pop().expect("a path has a name").name;

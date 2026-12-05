@@ -1,0 +1,9 @@
+// error: 3:17
+// `type` parameters come before every ordinary parameter.
+fn late(a: i32, T: type) -> i32 {
+    return a;
+}
+
+run main() -> u8 {
+    return 0;
+}

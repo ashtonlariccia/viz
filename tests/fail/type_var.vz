@@ -1,0 +1,6 @@
+// error: 4:12
+// A variable can't hold a type.
+run main() -> u8 {
+    var t: type;
+    return 0;
+}

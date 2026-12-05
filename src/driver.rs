@@ -23,7 +23,7 @@ fn compile(path: &Path) -> Result<(), String> {
     let mut diags = Vec::new();
     let (mut ast, files) = load::load(path, shown, &mut diags)?;
     report(&mut diags, &files)?;
-    sema::check(&mut ast, &mut diags);
+    sema::check(&mut ast, &mut diags, &files);
     report(&mut diags, &files)?;
     let ir = lower::lower(&ast);
     let c = codegen_c::emit(&ir);

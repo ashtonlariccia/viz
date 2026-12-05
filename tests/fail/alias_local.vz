@@ -1,0 +1,6 @@
+// error: 4:17
+// A type alias is a global const only.
+run main() -> u8 {
+    const byte: type = u8;
+    return 0;
+}

@@ -58,9 +58,21 @@ fn main() -> ExitCode {
             println!("FAIL stdlib in the repo: {e}");
         }
     }
-    for (modular, what) in [(false, ""), (true, " with types from another module")] {
+    for (k, what) in [
+        "",
+        " with types from another module",
+        " in a generic function",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         total += 1;
-        let (cases, bugs) = matrix(&work.join(format!("matrix{}", u8::from(modular))), modular);
+        let dir = work.join(format!("matrix{k}"));
+        let (cases, bugs) = match k {
+            0 => matrix(&dir, false),
+            1 => matrix(&dir, true),
+            _ => generic_matrix(&dir),
+        };
         if bugs.is_empty() {
             println!("ok   operator matrix{what} ({cases} cases)");
         } else {
@@ -339,7 +351,7 @@ struct Kind {
     global: &'static str,
 }
 
-const KINDS: [Kind; 15] = [
+const KINDS: [Kind; 16] = [
     Kind {
         ty: "i32",
         var: "i",
@@ -406,6 +418,12 @@ const KINDS: [Kind; 15] = [
         local: "cer",
         global: "GR",
     },
+    Kind {
+        ty: "Box(i32)",
+        var: "g",
+        local: "cg",
+        global: "GG",
+    },
     // Literals, a path of their own: numbers and array literals take their type from context.
     Kind {
         ty: "i32",
@@ -439,7 +457,7 @@ const BINARY: [&str; 13] = [
 const UNARY: [&str; 4] = ["-", "!", "*", "&"];
 const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
 const CASTS: [&str; 2] = ["as", "as!"];
-const TARGETS: [&str; 12] = [
+const TARGETS: [&str; 13] = [
     "i32",
     "u8",
     "isize",
@@ -452,6 +470,7 @@ const TARGETS: [&str; 12] = [
     "[i32, 2]",
     "[const i32]",
     "Oops",
+    "Box(i32)",
 ];
 
 const MATRIX_DECLS: &str = "\
@@ -468,6 +487,8 @@ const GA: [i32, 2] = [1, 2];
 const GSL: [const i32] = GA[..];
 error Oops { Bad, Worse }
 const GR: Oops = Oops::Bad;
+struct Box(T: type) { v: T }
+const GG: Box(i32) = Box(i32) { v: 3 };
 fn boom(c: bool) -> !i32 { if (c) { return Oops::Bad; } return 4; }
 ";
 
@@ -483,6 +504,7 @@ const MATRIX_LOCALS: &str = "\
     var a: [i32, 2] = [1, 2];
     var sl: [const i32] = a[..];
     var er: Oops = Oops::Worse;
+    var g: Box(i32) = Box(i32) { v: 3 };
     const ci: i32 = 7;
     const cu: u8 = 200;
     const cz: isize = -5;
@@ -494,11 +516,13 @@ const MATRIX_LOCALS: &str = "\
     const ca: [i32, 2] = [1, 2];
     const csl: [const i32] = a[..];
     const cer: Oops = Oops::Bad;
+    const cg: Box(i32) = Box(i32) { v: 3 };
 ";
 
 /// The names `MATRIX_DECLS` declares.
-const DEFS: [&str; 14] = [
+const DEFS: [&str; 16] = [
     "Mode", "Point", "GI", "GU", "GZ", "GF", "GB", "GE", "GS", "GA", "GSL", "Oops", "GR", "boom",
+    "Box", "GG",
 ];
 
 /// `src` with each name in `DEFS` qualified as `defs::name`.
@@ -665,11 +689,50 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
             *src = format!("use \"./defs.vz\";\n{}", qualify(rest));
         }
     }
+    run_cases(dir, &programs, modular)
+}
+
+/// Every operator, compound assignment and cast inside a generic function, with `T` bound to each
+/// type kind in turn, applied to parameters of type `T`.
+fn generic_matrix(dir: &Path) -> (usize, Vec<String>) {
+    let mut lines = Vec::new();
+    for op in BINARY {
+        lines.push(format!("@debug((x) {op} (y));"));
+    }
+    for op in UNARY {
+        lines.push(format!("@debug({op}(x));"));
+    }
+    for op in COMPOUND {
+        lines.push(format!("var t: T = x; t {op} y; @debug(t);"));
+    }
+    for op in CASTS {
+        for to in TARGETS {
+            lines.push(format!("@debug((x) {op} {to});"));
+        }
+    }
+    let mut programs = Vec::new();
+    // The literal kinds repeat the types of the others.
+    for k in KINDS.iter().take(12) {
+        for line in &lines {
+            let src = format!(
+                "{MATRIX_DECLS}fn generic(T: type, x: T, y: T) -> void {{\n    {line}\n}}\n\
+                 run main() -> u8 {{\n{MATRIX_LOCALS}    generic({}, {}, {});\n    return 0;\n}}\n",
+                k.ty, k.var, k.local
+            );
+            programs.push((src, format!("T = {}: {line}", k.ty)));
+        }
+    }
+    run_cases(dir, &programs, false)
+}
+
+/// Compiles and runs each program, in parallel. Returns how many there are and, for each that
+/// found a bug in vzc, its line and what went wrong.
+fn run_cases(dir: &Path, programs: &[(String, String)], modular: bool) -> (usize, Vec<String>) {
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get());
     let bugs = std::sync::Mutex::new(Vec::new());
     std::thread::scope(|scope| {
         for t in 0..threads {
-            let (programs, bugs) = (&programs, &bugs);
+            let bugs = &bugs;
             scope.spawn(move || {
                 for (n, (src, line)) in programs.iter().enumerate().skip(t).step_by(threads) {
                     if let Err(e) = matrix_case(&dir.join(n.to_string()), src, modular) {

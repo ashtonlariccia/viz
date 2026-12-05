@@ -1,0 +1,41 @@
+// expect: 0
+// stdout: 1
+// stdout: 3.5
+// stdout: 2
+// warning: 25:47
+// warning: 32:28
+// A `!T` generic's error set is inferred for each copy: dividing i32s can fail with DivByZero and
+// Overflow, dividing f64s can't fail, so each `catch` covers exactly what its copy returns.
+error Small { Tiny }
+
+fn div(T: type, a: T, b: T) -> !T {
+    return try a / b;
+}
+
+fn check(T: type, a: T, limit: T) -> !T {
+    if (a > limit) { return Small::Tiny; }
+    return a;
+}
+
+run main() -> u8 {
+    const x: i32 = div(i32, 7, 0) catch {
+        Fault::DivByZero => 1,
+        Fault::Overflow => 2,
+    };
+    const y: f64 = div(f64, 7.0, 2.0) catch { else => 0.0 };
+    @debug(x);
+    @debug(y);
+    @debug(check(u8, 2, 5) catch { Small::Tiny => 0 });
+    return 0;
+}
+
+fn never(T: type, a: T) -> !T {
+    return a;
+}
+
+fn calls_never() -> void {
+    const n: u8 = never(u8, 1) catch 0;
+    const k: i64 = never(i64, 2) catch 0;
+    @debug(n);
+    @debug(k);
+}

@@ -1,0 +1,10 @@
+// warning: 6:5
+// error: lib.vz:5:25
+// error: lib.vz:11:13
+// A public generic function or struct can't use a private type of its own module, as for any
+// public declaration.
+use "./lib.vz";
+
+run main() -> u8 {
+    return 0;
+}

@@ -12,6 +12,7 @@ pub struct Program {
     pub imports: Vec<Import>,
     pub funcs: Vec<Func>,
     pub globals: Vec<Global>,
+    pub aliases: Vec<Alias>,
     /// Each global const's C name, indexed like `globals` and by `ExprKind::Global`. Set by sema.
     pub global_names: Vec<String>,
     pub enums: Vec<Enum>,
@@ -31,15 +32,45 @@ pub struct Program {
     pub arrays: Vec<Array>,
 }
 
-/// A type name as written, `Point` or `geo::Point`, and the module it's written in.
+/// A type name as written, `Point`, `geo::Point` or `List(i32)`, and the module it's written in.
 pub struct TypeName {
     pub module: usize,
     pub path: Vec<Ident>,
+    /// The type arguments of a generic struct, each with its span.
+    pub args: Vec<(Type, Span)>,
 }
 
 /// The C name of item `name` of `module`, unique in the program and stable between runs.
 pub fn c_name(module: usize, name: &str) -> String {
     format!("m{module}_{name}")
+}
+
+/// The C name of a function or struct, or of the instantiation of a generic one numbered
+/// `inst`. Viz names never start a C name with `i`, so the two can't collide.
+pub fn item_c_name(module: usize, name: &str, inst: Option<usize>) -> String {
+    match inst {
+        Some(k) => format!("i{k}_{}", c_name(module, name)),
+        None => c_name(module, name),
+    }
+}
+
+/// `const NAME: type = T;`.
+pub struct Alias {
+    pub module: usize,
+    pub is_pub: bool,
+    pub name: Ident,
+    pub ty: Type,
+    pub ty_span: Span,
+}
+
+/// What makes an instantiation of a generic struct its own type.
+#[derive(Clone)]
+pub struct Inst {
+    /// Its index in `Program::structs`, which numbers its C name.
+    pub index: usize,
+    pub args: Vec<Type>,
+    /// The name `@debug` shows, `List(i32)`.
+    pub name: String,
 }
 
 /// A `use` declaration as written.
@@ -106,13 +137,19 @@ pub struct Variant {
     pub value: i128,
 }
 
+#[derive(Clone)]
 pub struct Struct {
     pub module: usize,
     pub is_pub: bool,
     pub name: Ident,
+    /// The `type` parameters of a generic struct.
+    pub type_params: Vec<Ident>,
     pub fields: Vec<Field>,
+    /// Set by sema on an instantiation of a generic struct.
+    pub inst: Option<Inst>,
 }
 
+#[derive(Clone)]
 pub struct Field {
     pub name: Ident,
     pub is_const: bool,
@@ -144,7 +181,12 @@ pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> O
             .map(|v| Value::Fill(Box::new(v), arrays[k].len)),
         Type::Slice(_) => Some(Value::Slice(ConstSlice::Empty)),
         Type::F32 | Type::F64 => Some(Value::Float(0.0)),
-        Type::Void | Type::Named(_) | Type::Ptr(_) | Type::ArrayExpr(_) | Type::Error(_) => None,
+        Type::Void
+        | Type::Meta
+        | Type::Named(_)
+        | Type::Ptr(_)
+        | Type::ArrayExpr(_)
+        | Type::Error(_) => None,
         _ => Some(Value::Int(0)),
     }
 }
@@ -158,11 +200,14 @@ pub struct Global {
     pub init: Expr,
 }
 
+#[derive(Clone)]
 pub struct Func {
     pub module: usize,
     pub is_pub: bool,
     pub is_run: bool,
     pub name: Ident,
+    /// The `type` parameters of a generic function. Empty on its instantiations.
+    pub type_params: Vec<Ident>,
     pub params: Vec<Param>,
     pub ret: Type,
     pub ret_span: Span,
@@ -171,9 +216,12 @@ pub struct Func {
     pub body: Vec<Stmt>,
     /// The closing brace.
     pub end: Span,
+    /// Set by sema on an instantiation of a generic function: its index in `Program::funcs`.
+    pub inst: Option<usize>,
 }
 
 /// The error part of an error union return type.
+#[derive(Clone)]
 pub struct Fails {
     /// The `!`.
     pub span: Span,
@@ -196,6 +244,7 @@ pub enum ErrorDef {
     Union(Vec<(Type, Span)>),
 }
 
+#[derive(Clone)]
 pub struct Param {
     pub name: Ident,
     pub ty: Type,
@@ -208,11 +257,13 @@ pub struct Ident {
     pub span: Span,
 }
 
+#[derive(Clone)]
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
 }
 
+#[derive(Clone)]
 pub enum StmtKind {
     Local {
         mutable: bool,
@@ -255,6 +306,7 @@ pub enum StmtKind {
     Expr(Expr),
 }
 
+#[derive(Clone)]
 pub struct Arm<T> {
     /// Empty for the `else` arm.
     pub patterns: Vec<Pattern>,
@@ -263,6 +315,7 @@ pub struct Arm<T> {
     pub body: T,
 }
 
+#[derive(Clone)]
 pub struct Pattern {
     pub kind: PatternKind,
     pub span: Span,
@@ -272,6 +325,7 @@ pub struct Pattern {
     pub errors: Vec<u16>,
 }
 
+#[derive(Clone)]
 pub enum PatternKind {
     /// A literal or global const.
     Value(Expr),
@@ -282,6 +336,7 @@ pub enum PatternKind {
     },
 }
 
+#[derive(Clone)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -378,6 +433,7 @@ pub enum ConstSlice {
     },
 }
 
+#[derive(Clone)]
 pub enum ExprKind {
     Int(u64),
     /// The literal's text, parsed by sema once the type is known.
@@ -467,6 +523,9 @@ pub enum ExprKind {
         hi: Option<Box<Expr>>,
         inclusive: bool,
     },
+    /// A type written where an expression goes, such as a type argument: `i32` or `*const T`.
+    /// Sema reads other expressions as types too, where a type argument is expected.
+    Type(Type),
     /// `base.len()`.
     Len {
         base: Box<Expr>,
@@ -492,6 +551,7 @@ pub enum ExprKind {
 }
 
 /// What follows `catch`.
+#[derive(Clone)]
 pub enum CatchKind {
     /// `catch value`.
     Value(Box<Expr>),
@@ -508,6 +568,7 @@ pub enum CatchKind {
 }
 
 /// The body of a `catch` arm.
+#[derive(Clone)]
 pub enum CatchBody {
     Expr(Expr),
     /// `return ...`, `break` or `continue`.
@@ -516,6 +577,7 @@ pub enum CatchBody {
     Block(Vec<Stmt>, Span),
 }
 
+#[derive(Clone)]
 pub struct FieldInit {
     pub name: Ident,
     pub value: Expr,
@@ -582,7 +644,7 @@ impl fmt::Display for BinOp {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Type {
     I8,
     I16,
@@ -598,6 +660,8 @@ pub enum Type {
     F64,
     Bool,
     Void,
+    /// `type`, written as the type of a parameter or global const. Allowed only there.
+    Meta,
     /// A type name the parser read, an index into `Program::type_names`. Sema resolves it to
     /// `Enum` or `Struct`, and one that stays `Named` was already reported as unknown.
     Named(usize),
@@ -681,6 +745,7 @@ impl Type {
             | Type::F64
             | Type::Bool
             | Type::Void
+            | Type::Meta
             | Type::Named(_)
             | Type::Enum(_)
             | Type::Struct(_)
@@ -725,6 +790,7 @@ impl fmt::Display for Type {
             Type::F64 => "f64",
             Type::Bool => "bool",
             Type::Void => "void",
+            Type::Meta => "type",
             Type::Named(_)
             | Type::Enum(_)
             | Type::Struct(_)

@@ -1,0 +1,20 @@
+// expect: 0
+// stdout: 6
+// stdout: 4
+// stdout: Box(Point) { item: Point { x: 6 } }
+// stdout: 2
+// Generic functions and structs used from another module, through `module::` and an item import,
+// with a type argument that's private to this module.
+use "./lib.vz";
+use "./lib.vz"::{Box, unbox};
+
+struct Point { x: i32 }
+
+run main() -> u8 {
+    const b: lib::Box(Point) = Box(Point) { item: Point { x: 6 } };
+    @debug(unbox(Point, b).x);
+    @debug(lib::uses_private(u8));
+    @debug(b);
+    @debug(lib::BYTES);
+    return 0;
+}
