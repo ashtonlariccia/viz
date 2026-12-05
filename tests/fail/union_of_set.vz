@@ -1,0 +1,10 @@
+// error: 4:12
+error FileError { NotFound }
+
+fn f() -> !FileError {
+    return FileError::NotFound;
+}
+
+run main() -> u8 {
+    return 0;
+}

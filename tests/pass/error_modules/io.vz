@@ -1,0 +1,11 @@
+pub error FileError { NotFound, Denied }
+
+pub fn open(n: u8) -> FileError!u8 {
+    if (n == 0) {
+        return FileError::NotFound;
+    }
+    if (n == 1) {
+        return FileError::Denied;
+    }
+    return n;
+}

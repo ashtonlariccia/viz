@@ -1,0 +1,16 @@
+// trap: unwrapped error Bad::Input
+// stdout: 1
+error Bad { Input }
+
+fn check(n: u8) -> !u8 {
+    if (n == 0) {
+        return Bad::Input;
+    }
+    return n;
+}
+
+run main() -> u8 {
+    @debug(check(1)!);
+    @debug(check(0)!);
+    return 0;
+}

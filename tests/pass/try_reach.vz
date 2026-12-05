@@ -1,0 +1,35 @@
+// expect: 0
+// stdout: 7
+// stdout: Fault::OutOfBounds
+// stdout: Fault::Overflow
+// stdout: 44
+// stdout: Small::Zero
+// `try` extends as far right as it can: it covers both indexes and the addition. It doesn't
+// reach into a called function, which wraps as bare arithmetic does.
+error Small { Zero }
+
+fn both(a: [const u8], i: usize, b: [const u8], j: usize) -> !void {
+    @debug(try a[i] + b[j]);
+}
+
+fn inner(x: u8, y: u8) -> !u8 {
+    if (x == 0) {
+        return Small::Zero;
+    }
+    return x + y;
+}
+
+fn outer(x: u8, y: u8) -> !void {
+    @debug(try inner(x, y));
+}
+
+run main() -> u8 {
+    const a: [u8, 2] = [3, 200];
+    const b: [u8, 2] = [4, 100];
+    both(a[..], 0, b[..], 0) catch (e) { @debug(e); };
+    both(a[..], 0, b[..], 2) catch (e) { @debug(e); };
+    both(a[..], 1, b[..], 1) catch (e) { @debug(e); };
+    outer(200, 100) catch (e) { @debug(e); };
+    outer(0, 1) catch (e) { @debug(e); };
+    return 0;
+}

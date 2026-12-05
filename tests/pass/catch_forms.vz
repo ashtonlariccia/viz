@@ -1,0 +1,102 @@
+// expect: 0
+// stdout: 5
+// stdout: 0
+// stdout: 9
+// stdout: 1
+// stdout: 2
+// stdout: 10
+// stdout: 20
+// stdout: 30
+// stdout: 30
+// stdout: 40
+// stdout: 9
+// stdout: 15
+// stdout: NetError::Timeout
+// stdout: 99
+// stdout: 6
+error FileError { NotFound, Denied }
+error NetError { Refused, Timeout }
+
+fn fail(n: u8) -> !u8 {
+    if (n == 0) {
+        return FileError::NotFound;
+    }
+    if (n == 1) {
+        return FileError::Denied;
+    }
+    if (n == 2) {
+        return NetError::Refused;
+    }
+    if (n == 3) {
+        return NetError::Timeout;
+    }
+    return n;
+}
+
+fn early(n: u8) -> u8 {
+    const v: u8 = fail(n) catch return 9;
+    return v;
+}
+
+// Adds values counting down from 5, until one fails.
+fn sum_until_error() -> u8 {
+    var total: u8;
+    var i: u8 = 5;
+    while (true) : (i -= 1) {
+        const v: u8 = fail(i) catch break;
+        total += v;
+    }
+    return total;
+}
+
+// Adds the values from 0 to 6 that don't fail.
+fn sum_skipping() -> u8 {
+    var total: u8;
+    var i: u8;
+    while (i <= 6) : (i += 1) {
+        const v: u8 = fail(i) catch continue;
+        total += v;
+    }
+    return total;
+}
+
+fn classify(n: u8) -> u8 {
+    return fail(n) catch {
+        FileError::NotFound => 10,
+        FileError::Denied | NetError::Refused => { return 20; }
+        else => 30,
+    };
+}
+
+fn by_set(n: u8) -> u8 {
+    return fail(n) catch {
+        FileError => 30,
+        NetError => 40
+    };
+}
+
+fn named(n: u8) -> u8 {
+    const v: u8 = fail(n) catch (e) {
+        @debug(e);
+        return 99;
+    };
+    return v;
+}
+
+run main() -> u8 {
+    @debug(fail(5) catch 0);
+    @debug(fail(0) catch 0);
+    @debug(early(1));
+    @debug(early(1) - 8);
+    @debug(fail(2) catch 2);
+    @debug(classify(0));
+    @debug(classify(1));
+    @debug(classify(3));
+    @debug(by_set(1));
+    @debug(by_set(2));
+    @debug(sum_until_error());
+    @debug(sum_skipping());
+    @debug(named(3));
+    @debug(named(6));
+    return 0;
+}

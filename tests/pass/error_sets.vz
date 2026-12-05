@@ -1,0 +1,51 @@
+// expect: 0
+// stdout: FileError::Denied
+// stdout: NetError::Refused
+// stdout: true
+// stdout: false
+// stdout: true
+// stdout: Holder { last: NetError::Timeout }
+// stdout: [FileError::NotFound, NetError::Refused]
+// stdout: Fault::Overflow
+// stdout: 2
+error FileError { NotFound, Denied }
+error NetError { Refused, Timeout }
+error IoError = FileError | NetError;
+error AllError = IoError | FileError | Fault;
+
+const DENIED: FileError = FileError::Denied;
+
+struct Holder {
+    last: IoError,
+}
+
+fn widen(e: FileError) -> IoError {
+    return e;
+}
+
+fn code(e: IoError) -> u8 {
+    return match (e) {
+        FileError::NotFound => 1,
+        FileError => 2,
+        NetError => 3,
+    };
+}
+
+run main() -> u8 {
+    var e: FileError = FileError::NotFound;
+    e = DENIED;
+    @debug(e);
+    var io: IoError = NetError::Refused;
+    @debug(io);
+    @debug(widen(e) == DENIED);
+    @debug(io == FileError::Denied);
+    @debug(io != e);
+    io = widen(e);
+    @debug(Holder { last: NetError::Timeout });
+    const pair: [IoError, 2] = [FileError::NotFound, NetError::Refused];
+    @debug(pair);
+    const all: AllError = Fault::Overflow;
+    @debug(all);
+    @debug(code(io));
+    return 0;
+}

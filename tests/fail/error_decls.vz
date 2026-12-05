@@ -1,0 +1,20 @@
+// error: 8:29
+// error: 9:7
+// error: 11:14
+// error: 12:17
+// error: 13:7
+// error: 14:7
+// error: 15:8
+error FileError { NotFound, NotFound }
+error Empty { }
+error Loop = Back | FileError;
+error Back = Loop;
+error NotASet = Point;
+error lower { Thing }
+error Fault { Mine }
+struct Fault { x: i32 }
+struct Point { x: i32 }
+
+run main() -> u8 {
+    return 0;
+}

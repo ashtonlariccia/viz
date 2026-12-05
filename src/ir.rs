@@ -18,6 +18,10 @@ pub struct Program {
     pub globals: Vec<Global>,
     /// The bytes of every string literal, each once.
     pub strings: Vec<Vec<u8>>,
+    /// Each error's name, `Set::Variant`, at its code minus 1.
+    pub errors: Vec<String>,
+    /// Whether `run` returns an error union.
+    pub run_fails: bool,
 }
 
 pub struct Enum {
@@ -78,6 +82,8 @@ pub struct Func {
     /// The first `params` temporaries hold the parameters.
     pub params: usize,
     pub ret: Type,
+    /// Whether it returns an error union of `ret`.
+    pub fails: bool,
     /// Type of each temporary, indexed by `Temp`.
     pub temps: Vec<Type>,
     /// `blocks[0]` is the entry block.
@@ -135,6 +141,14 @@ pub enum Inst {
         lhs: Temp,
         rhs: Temp,
     },
+    /// Whether `lhs op rhs` overflows its type: `+`, `-` and `*` in two's complement, and `/` as
+    /// `MIN / -1`.
+    Overflows {
+        op: BinOp,
+        dst: Temp,
+        lhs: Temp,
+        rhs: Temp,
+    },
     /// Converts `src` to the type of `dst`. Integer targets wrap; float to integer saturates.
     /// Also `*T` to `*const T` and `[T]` to `[const T]`.
     Cast {
@@ -145,6 +159,8 @@ pub enum Inst {
         dst: Option<Temp>,
         func: String,
         args: Vec<Temp>,
+        /// For a function that returns an error union: gets the error code, 0 on success.
+        err: Option<Temp>,
     },
     /// `@debug`: prints the value and a newline to stdout.
     Debug {
@@ -196,7 +212,11 @@ pub enum BinOp {
 }
 
 pub enum Term {
+    /// Returns, with the value if there is one. From a function that returns an error union, this
+    /// is success.
     Ret(Option<Temp>),
+    /// Returns the error in the temporary, from a function that returns an error union.
+    RetErr(Temp),
     Jmp(BlockId),
     Br {
         cond: Temp,
@@ -209,6 +229,10 @@ pub enum Term {
 #[derive(Clone, Copy)]
 pub enum Trap {
     DivZero,
+    /// Postfix `!` on a call that failed with the error in `err`.
+    Unwrap {
+        err: Temp,
+    },
     /// An index that is not below the length. Both are `usize`.
     Index {
         index: Temp,

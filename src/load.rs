@@ -371,6 +371,7 @@ impl Loader<'_> {
             || p.globals.iter().any(|g| is(g.module, g.is_pub, &g.name))
             || p.enums.iter().any(|e| is(e.module, e.is_pub, &e.name))
             || p.structs.iter().any(|s| is(s.module, s.is_pub, &s.name))
+            || p.errors.iter().any(|e| is(e.module, e.is_pub, &e.name))
     }
 }
 

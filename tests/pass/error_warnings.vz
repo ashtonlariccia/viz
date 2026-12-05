@@ -1,0 +1,39 @@
+// expect: 0
+// warning: 10:15
+// warning: 22:19
+// warning: 30:21
+// warning: 34:9
+// warning: 35:9
+error Oops { Bad, Worse }
+
+// Its inferred set is empty.
+fn never() -> !u8 {
+    return 1;
+}
+
+fn maybe(n: u8) -> !u8 {
+    if (n == 0) {
+        return Oops::Bad;
+    }
+    return n;
+}
+
+fn useless(n: u8) -> !u8 {
+    const x: u8 = try n;
+    return try maybe(x);
+}
+
+run main() -> u8 {
+    const a: u8 = never() catch 0;
+    const b: u8 = useless(a) catch 0;
+    var v: u8 = 1;
+    const c: u8 = v catch 0;
+    // `maybe` can only fail with `Oops::Bad`.
+    const d: u8 = maybe(c) catch {
+        Oops::Bad => b,
+        Oops => 2,
+        else => 3,
+    };
+    v = d;
+    return 0;
+}

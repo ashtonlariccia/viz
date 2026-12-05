@@ -1,0 +1,42 @@
+// error: 28:12
+// error: 32:9
+// warning: 32:9
+// warning: 33:11
+// error: 33:34
+// warning: 34:11
+// error: 34:37
+// warning: 35:11
+// error: 35:26
+// warning: 36:11
+// error: 36:42
+// warning: 37:11
+// error: 37:46
+// warning: 38:11
+// error: 38:23
+// warning: 39:11
+// error: 39:30
+// error: 40:25
+error FileError { NotFound, Denied }
+error NetError { Refused }
+error IoError = FileError | NetError;
+
+struct Holder {
+    last: FileError,
+}
+
+fn narrow(e: IoError) -> FileError {
+    return e;
+}
+
+run main() -> u8 {
+    var e: FileError;
+    const io: IoError = IoError::NotFound;
+    const n: u8 = FileError::Denied as u8;
+    const f: FileError = 1 as FileError;
+    const less: bool = FileError::Denied < NetError::Refused;
+    const sum: FileError = FileError::Denied + FileError::NotFound;
+    const h: Holder = Holder {};
+    const wrong: FileError = 2;
+    @syscall_x86_64(39, FileError::Denied);
+    return 0;
+}

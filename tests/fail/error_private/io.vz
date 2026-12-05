@@ -1,0 +1,15 @@
+error Hidden { Secret }
+
+pub fn leak() -> Hidden!u8 {
+    return Hidden::Secret;
+}
+
+pub fn show(e: Hidden) -> u8 {
+    return match (e) {
+        Hidden::Secret => 1,
+    };
+}
+
+pub fn fine() -> u8 {
+    return 0;
+}

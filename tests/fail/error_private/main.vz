@@ -1,0 +1,7 @@
+// error: io.vz:3:18
+// error: io.vz:7:16
+use "./io.vz";
+
+run main() -> u8 {
+    return io::fine();
+}

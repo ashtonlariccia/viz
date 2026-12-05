@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    self, Arm, BinOp, ConstSlice, Expr, ExprKind, Ident, Stmt, StmtKind, Type, Value, c_name,
+    self, Arm, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Expr, ExprKind, Ident,
+    OUT_OF_BOUNDS, OVERFLOW, Stmt, StmtKind, Type, Value, c_name,
 };
 use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Step, Temp, Term, Trap};
 
@@ -55,6 +56,8 @@ pub fn lower(program: &ast::Program) -> Program {
         slices: program.slices.clone(),
         globals: statics.globals,
         strings: statics.strings,
+        errors: program.error_names.clone(),
+        run_fails: run.fails.is_some(),
     }
 }
 
@@ -114,6 +117,8 @@ fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> F
         current: Some(0),
         locals: HashMap::new(),
         loops: Vec::new(),
+        fails: f.fails.is_some(),
+        cover: None,
     };
     for p in &f.params {
         let t = b.temp(p.ty);
@@ -128,6 +133,7 @@ fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> F
         name: c_name(f.module, &f.name.name),
         params: f.params.len(),
         ret: f.ret,
+        fails: f.fails.is_some(),
         temps: b.temps,
         blocks: b
             .blocks
@@ -153,6 +159,18 @@ struct Builder<'a> {
     /// its latest declaration in source order, and a later one may replace an earlier entry.
     locals: HashMap<&'a str, Temp>,
     loops: Vec<Loop>,
+    /// Whether the function returns an error union.
+    fails: bool,
+    /// Where a failure goes in the reach of the innermost `try` or `catch`, if any.
+    cover: Option<Cover>,
+}
+
+/// Where a failure goes under a `try` or `catch`: the error's code is stored in `err`, then
+/// control jumps to `block`, which returns it or handles it.
+#[derive(Clone, Copy)]
+struct Cover {
+    err: Temp,
+    block: BlockId,
 }
 
 struct Loop {
@@ -235,27 +253,44 @@ impl<'a> Builder<'a> {
                 self.push(Inst::Copy { dst, src });
                 self.locals.insert(&name.name, dst);
             }
-            StmtKind::Assign { target, op, value } => {
-                // Left to right: the target's address, then its old value for `op=`, then the
-                // value.
-                let dst = self.place(target);
-                let src = match op {
-                    Some((op, _)) => {
-                        let ty = target.ty.expect("sema types every expression");
-                        let old = self.temp(ty);
-                        self.push(Inst::Load {
-                            dst: old,
-                            src: dst.clone(),
-                        });
-                        let src = self.expr(value);
-                        self.binary(*op, ty, old, src)
-                    }
-                    None => {
-                        let t = self.expr(value);
-                        self.coerce(t, target.ty.expect("sema types every expression"))
-                    }
+            StmtKind::Assign {
+                target,
+                op,
+                value,
+                try_span,
+            } => {
+                let assign = |b: &mut Self| {
+                    // Left to right: the target's address, then its old value for `op=`, then
+                    // the value.
+                    let dst = b.place(target);
+                    let src = match op {
+                        Some((op, _)) => {
+                            let ty = target.ty.expect("sema types every expression");
+                            let old = b.temp(ty);
+                            b.push(Inst::Load {
+                                dst: old,
+                                src: dst.clone(),
+                            });
+                            let src = b.expr(value);
+                            b.binary(*op, ty, old, src)
+                        }
+                        None => {
+                            let t = b.expr(value);
+                            b.coerce(t, target.ty.expect("sema types every expression"))
+                        }
+                    };
+                    b.push(Inst::Store { dst, src });
                 };
-                self.push(Inst::Store { dst, src });
+                if try_span.is_some() {
+                    self.tried(assign);
+                } else {
+                    assign(self);
+                }
+            }
+            // In an error union function, an error value returns that error.
+            StmtKind::Return(Some(e)) if self.fails && matches!(e.ty, Some(Type::Error(_))) => {
+                let t = self.expr(e);
+                self.finish(Term::RetErr(t));
             }
             StmtKind::Return(value) => {
                 let t = value.as_ref().map(|e| {
@@ -264,14 +299,9 @@ impl<'a> Builder<'a> {
                 });
                 self.finish(Term::Ret(t));
             }
-            StmtKind::Expr(e) => match &e.kind {
-                ExprKind::Builtin { name, args } => {
-                    self.builtin(name, args);
-                }
-                _ => {
-                    self.call(e);
-                }
-            },
+            StmtKind::Expr(e) => {
+                self.value(e);
+            }
             StmtKind::If { branches, els } => {
                 let mut end = None;
                 for (cond, body) in branches {
@@ -391,7 +421,9 @@ impl<'a> Builder<'a> {
         dst
     }
 
-    fn call(&mut self, e: &Expr) -> Option<Temp> {
+    /// A call. If the function returns an error union, a failure traps if `unwrap`, and goes to
+    /// the innermost `try` or `catch` if not.
+    fn call(&mut self, e: &'a Expr, unwrap: bool) -> Option<Temp> {
         let ExprKind::Call { args, func, .. } = &e.kind else {
             unreachable!("not a call")
         };
@@ -406,16 +438,177 @@ impl<'a> Builder<'a> {
             .collect();
         let ty = e.ty.expect("sema types every call");
         let dst = (ty != Type::Void).then(|| self.temp(ty));
+        let err = callee.fails.is_some().then(|| self.temp(Type::Error(0)));
         self.push(Inst::Call {
             dst,
             func: c_name(callee.module, &callee.name.name),
             args,
+            err,
         });
+        if let Some(err) = err {
+            let zero = self.constant(Type::Error(0), Value::Int(0));
+            let ok = self.compare(ir::BinOp::Eq, err, zero);
+            if unwrap {
+                self.trap_unless(ok, Trap::Unwrap { err });
+            } else {
+                self.fail_unless(ok, err);
+            }
+        }
         dst
     }
 
+    /// Lowers `f` under a `try`: a failure in its reach returns the error from the function.
+    fn tried<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let err = self.temp(Type::Error(0));
+        let block = self.new_block();
+        let saved = self.cover.replace(Cover { err, block });
+        let r = f(self);
+        self.cover = saved;
+        let current = self.current;
+        self.switch_to(block);
+        self.finish(Term::RetErr(err));
+        self.current = current;
+        r
+    }
+
+    /// Lowers `f`, statements inside an expression, which no `try` or `catch` reaches into.
+    fn uncovered(&mut self, f: impl FnOnce(&mut Self)) {
+        let saved = self.cover.take();
+        f(self);
+        self.cover = saved;
+    }
+
+    /// Ends the current block with a branch to the innermost `try` or `catch` unless `ok`, with
+    /// the error code in `err`, and continues after it.
+    fn fail_unless(&mut self, ok: Temp, err: Temp) {
+        let cover = self.cover.expect("sema checks that a failure is covered");
+        let checked = self.new_block();
+        let failed = self.new_block();
+        self.finish(Term::Br {
+            cond: ok,
+            then: checked,
+            els: failed,
+        });
+        self.switch_to(failed);
+        self.push(Inst::Copy {
+            dst: cover.err,
+            src: err,
+        });
+        self.finish(Term::Jmp(cover.block));
+        self.switch_to(checked);
+    }
+
+    /// Continues only if `ok`. Otherwise traps with `trap`, or under a `try` or `catch`, fails
+    /// with `Fault` error `fault`.
+    fn guard(&mut self, ok: Temp, trap: Trap, fault: u16) {
+        if self.cover.is_none() {
+            self.trap_unless(ok, trap);
+            return;
+        }
+        let err = self.constant(Type::Error(0), Value::Int(fault.into()));
+        self.fail_unless(ok, err);
+    }
+
+    /// Under a `try` or `catch`, fails with `Fault::Overflow` if `lhs op rhs` overflows.
+    fn overflow_check(&mut self, op: ir::BinOp, lhs: Temp, rhs: Temp) {
+        if self.cover.is_none() {
+            return;
+        }
+        let overflows = self.temp(Type::Bool);
+        self.push(Inst::Overflows {
+            op,
+            dst: overflows,
+            lhs,
+            rhs,
+        });
+        let ok = self.temp(Type::Bool);
+        self.push(Inst::Unary {
+            op: ast::UnaryOp::Not,
+            dst: ok,
+            src: overflows,
+        });
+        let err = self.constant(Type::Error(0), Value::Int(OVERFLOW.into()));
+        self.fail_unless(ok, err);
+    }
+
+    /// Lowers `e`, which may be a statement whose result is void.
+    fn value(&mut self, e: &'a Expr) -> Option<Temp> {
+        match &e.kind {
+            ExprKind::Call { .. } => self.call(e, false),
+            ExprKind::Builtin { name, args } => self.builtin(name, args),
+            ExprKind::Unwrap { operand } => self.call(operand, true),
+            ExprKind::Try { operand } => self.tried(|b| b.value(operand)),
+            ExprKind::Catch {
+                operand, handler, ..
+            } => self.catch(e, operand, handler),
+            _ => Some(self.expr(e)),
+        }
+    }
+
+    /// `operand catch handler`, which is `e`. Each failure in the operand's reach goes to the
+    /// handler, which makes the result, or leaves.
+    fn catch(&mut self, e: &'a Expr, operand: &'a Expr, handler: &'a CatchKind) -> Option<Temp> {
+        let ty = e.ty.expect("sema types every expression");
+        let result = (ty != Type::Void).then(|| self.temp(ty));
+        let err = self.temp(Type::Error(0));
+        let block = self.new_block();
+        let saved = self.cover.replace(Cover { err, block });
+        let t = self.value(operand);
+        self.cover = saved;
+        let mut end = None;
+        self.set_result(result, t, &mut end);
+        self.switch_to(block);
+        match handler {
+            CatchKind::Value(v) => {
+                let t = self.value(v);
+                self.set_result(result, t, &mut end);
+            }
+            CatchKind::Leave(s) => self.uncovered(|b| b.stmt(s)),
+            CatchKind::Arms(arms) => {
+                let blocks = self.chain(err, arms);
+                for (arm, block) in arms.iter().zip(blocks) {
+                    self.switch_to(block);
+                    match &arm.body {
+                        CatchBody::Expr(v) => {
+                            let t = self.value(v);
+                            self.set_result(result, t, &mut end);
+                        }
+                        CatchBody::Leave(s) => self.uncovered(|b| b.stmt(s)),
+                        CatchBody::Block(body, _) => {
+                            self.uncovered(|b| b.stmts(body));
+                            if self.current.is_some() {
+                                self.jump_to(&mut end);
+                            }
+                        }
+                    }
+                }
+            }
+            CatchKind::Named { name, body, .. } => {
+                self.locals.insert(&name.name, err);
+                self.uncovered(|b| b.stmts(body));
+                if self.current.is_some() {
+                    self.jump_to(&mut end);
+                }
+            }
+        }
+        self.current = end.map(|b| b.0);
+        result
+    }
+
+    /// Stores `t`, if there is a result, in `result`, and jumps to `end`.
+    fn set_result(&mut self, result: Option<Temp>, t: Option<Temp>, end: &mut Option<BlockId>) {
+        if let (Some(result), Some(t)) = (result, t) {
+            let t = self.coerce(t, self.temps[result.0]);
+            self.push(Inst::Copy {
+                dst: result,
+                src: t,
+            });
+        }
+        self.jump_to(end);
+    }
+
     /// Returns the result of a builtin that has one.
-    fn builtin(&mut self, name: &Ident, args: &[Expr]) -> Option<Temp> {
+    fn builtin(&mut self, name: &Ident, args: &'a [Expr]) -> Option<Temp> {
         match name.name.as_str() {
             "debug" => {
                 let src = self.expr(&args[0]);
@@ -432,7 +625,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn expr(&mut self, e: &Expr) -> Temp {
+    fn expr(&mut self, e: &'a Expr) -> Temp {
         let ty = e.ty.expect("sema types every expression");
         if let Some(value) = &e.value {
             return self.constant(ty, value.clone());
@@ -508,12 +701,17 @@ impl<'a> Builder<'a> {
                 self.push(Inst::Copy { dst, src });
                 dst
             }
-            ExprKind::Call { .. } => self.call(e).expect("sema rejects void calls as values"),
-            ExprKind::Builtin { name, args } => self
-                .builtin(name, args)
-                .expect("sema rejects void builtins as values"),
+            ExprKind::Call { .. }
+            | ExprKind::Builtin { .. }
+            | ExprKind::Try { .. }
+            | ExprKind::Catch { .. }
+            | ExprKind::Unwrap { .. } => self.value(e).expect("sema rejects void values"),
             ExprKind::Unary { op, operand } => {
                 let src = self.expr(operand);
+                if matches!(op, ast::UnaryOp::Neg) && ty.is_signed() {
+                    let zero = self.constant(ty, Value::Int(0));
+                    self.overflow_check(ir::BinOp::Sub, zero, src);
+                }
                 let dst = self.temp(ty);
                 self.push(Inst::Unary { op: *op, dst, src });
                 dst
@@ -636,14 +834,14 @@ impl<'a> Builder<'a> {
                     inclusive: *inclusive,
                 };
                 let ok = self.compare(ir::BinOp::Le, lo, hi);
-                self.trap_unless(ok, trap);
+                self.guard(ok, trap, OUT_OF_BOUNDS);
                 let fits = if *inclusive {
                     ir::BinOp::Lt
                 } else {
                     ir::BinOp::Le
                 };
                 let ok = self.compare(fits, hi, len);
-                self.trap_unless(ok, trap);
+                self.guard(ok, trap, OUT_OF_BOUNDS);
                 let hi = if *inclusive {
                     // `hi` is below the length, so this can't overflow.
                     let one = self.usize(1);
@@ -697,7 +895,7 @@ impl<'a> Builder<'a> {
     /// Evaluates what place `e` needs: the pointer for a dereference, or the value for a field of
     /// something that isn't a place, like a call result. Every local is a C variable, so it has
     /// an address.
-    fn place(&mut self, e: &Expr) -> Place {
+    fn place(&mut self, e: &'a Expr) -> Place {
         let root = match &e.kind {
             ExprKind::Name(name) => Root::Temp(self.locals[name.as_str()]),
             ExprKind::Global(i) => {
@@ -716,7 +914,7 @@ impl<'a> Builder<'a> {
                 let (mut place, len) = self.sliced(base);
                 let i = self.expr(index);
                 let ok = self.compare(ir::BinOp::Lt, i, len);
-                self.trap_unless(ok, Trap::Index { index: i, len });
+                self.guard(ok, Trap::Index { index: i, len }, OUT_OF_BOUNDS);
                 return match place.root {
                     Root::Temp(slice) if base.ty.is_some_and(|t| matches!(t, Type::Slice(_))) => {
                         Place {
@@ -741,7 +939,7 @@ impl<'a> Builder<'a> {
 
     /// Evaluates what indexing or slicing `base` needs: the place of an array, or a slice's
     /// value in a temporary as a place. Returns it with the length.
-    fn sliced(&mut self, base: &Expr) -> (Place, Temp) {
+    fn sliced(&mut self, base: &'a Expr) -> (Place, Temp) {
         match base.ty.expect("sema types every expression") {
             Type::Array(k) => {
                 let place = self.place(base);
@@ -777,17 +975,38 @@ impl<'a> Builder<'a> {
 
     /// Evaluates the scrutinee once, then tests the patterns in source order. Ends the current
     /// block and returns a new block for each arm, which the caller fills.
-    fn match_chain<T>(&mut self, scrutinee: &Expr, arms: &[Arm<T>]) -> Vec<BlockId> {
+    fn match_chain<T>(&mut self, scrutinee: &'a Expr, arms: &[Arm<T>]) -> Vec<BlockId> {
         let t = self.expr(scrutinee);
+        self.chain(t, arms)
+    }
+
+    /// Tests the value in `t` against the arms' patterns in source order. Ends the current block
+    /// and returns a new block for each arm, which the caller fills.
+    fn chain<T>(&mut self, t: Temp, arms: &[Arm<T>]) -> Vec<BlockId> {
         let ty = self.temps[t.0];
         let blocks: Vec<BlockId> = arms.iter().map(|_| self.new_block()).collect();
         let (last, tested) = blocks
             .split_last()
             .expect("sema rejects a match with no arms");
-        // The patterns are exhaustive and don't overlap, so the last arm, `else` or not, runs
+        // The patterns are exhaustive and tested in order, so the last arm, `else` or not, runs
         // exactly when no earlier one matched. It needs no test.
         for (arm, &block) in arms.iter().zip(tested) {
             for p in &arm.patterns {
+                // A pattern on errors may name several.
+                for &code in &p.errors {
+                    let next = self.new_block();
+                    let value = self.constant(ty, Value::Int(code.into()));
+                    let eq = self.compare(ir::BinOp::Eq, t, value);
+                    self.finish(Term::Br {
+                        cond: eq,
+                        then: block,
+                        els: next,
+                    });
+                    self.switch_to(next);
+                }
+                if !p.errors.is_empty() {
+                    continue;
+                }
                 let (lo, hi) = p.interval.expect("sema sets every pattern's interval");
                 let next = self.new_block();
                 if lo == hi {
@@ -829,27 +1048,18 @@ impl<'a> Builder<'a> {
         dst
     }
 
-    /// `ty` is the result type. Integer division and `%` trap on a zero divisor.
+    /// `ty` is the result type. Integer division and `%` trap on a zero divisor. Under a `try`
+    /// or `catch`, those fail instead, and so do integer overflow in `+ - *` and `MIN / -1`.
     fn binary(&mut self, op: BinOp, ty: Type, l: Temp, r: Temp) -> Temp {
         if matches!(op, BinOp::Div | BinOp::Rem) && ty.is_integer() {
             let zero = self.constant(ty, Value::Int(0));
-            let is_zero = self.temp(Type::Bool);
-            self.push(Inst::Binary {
-                op: ir::BinOp::Eq,
-                dst: is_zero,
-                lhs: r,
-                rhs: zero,
-            });
-            let trap = self.new_block();
-            let ok = self.new_block();
-            self.finish(Term::Br {
-                cond: is_zero,
-                then: trap,
-                els: ok,
-            });
-            self.switch_to(trap);
-            self.finish(Term::Trap(Trap::DivZero));
-            self.switch_to(ok);
+            let ok = self.compare(ir::BinOp::Ne, r, zero);
+            self.guard(ok, Trap::DivZero, DIV_BY_ZERO);
+        }
+        if ty.is_integer() && matches!(op, BinOp::Add | BinOp::Sub | BinOp::Mul)
+            || ty.is_signed() && op == BinOp::Div
+        {
+            self.overflow_check(ir_op(op), l, r);
         }
         let dst = self.temp(ty);
         self.push(Inst::Binary {

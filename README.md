@@ -4,7 +4,7 @@ Viz is a low-level, general-purpose language aiming for a middle ground between 
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a static Linux x86_64
 binary that links no C library.
 
-**Current version: v0.4.5** (OS access). The long-term priority is runtime
+**Current version: v0.4.6** (error model). The long-term priority is runtime
 speed; for now the priority is a small, precise spec.
 
 ## Example
@@ -19,37 +19,50 @@ pub struct Item {
     count: i64,
 }
 
+pub error StockError { Empty }
+
 pub fn grow(item: *Item, by: f64) -> void {
     *item.size *= by;                        // (*item).size
 }
 
+pub fn take(item: *Item, n: i64) -> StockError!void {
+    if (*item.count < n) {
+        return StockError::Empty;
+    }
+    *item.count -= n;
+}
+
 // main.vz
 use "./inventory.vz" as inv;
-use "./inventory.vz"::{Item, grow};
+use "./inventory.vz"::{Item, grow, take};
 
-fn total(counts: [const i64]) -> i64 {
+fn total(counts: [const i64]) -> !i64 {
     var sum: i64;
     var i: usize;
     while (i < counts.len()) : (i += 1) {
-        sum += counts[i];
+        try sum += counts[i];                // overflow is an error, not a wrap
     }
     return sum;
 }
 
-run main() -> u8 {
+run main() -> !u8 {
     var counts: [i64, 4] = [0, 10, 20, 30];
-    @debug(total(counts[..]));               // 60
-    var item: Item = Item { count: total(counts[1..]) };
+    @debug(try total(counts[..]));           // 60
+    var item: Item = Item { count: total(counts[1..])! };
     item.shape = inv::Shape::Square;
     grow(&item, 2.0);
     @debug(item);                            // Item { shape: Square, size: 5.0, count: 60 }
-    @debug(item.count as! f64 * item.size);  // 300.0
+    take(&item, 100) catch (e) {
+        @debug(e);                           // StockError::Empty
+    };
+    try take(&item, 10);                     // an error here would end `run` and be reported
+    @debug(item.count as! f64 * item.size);  // 250.0
     const label: [const u8] = match (item.shape) {
         inv::Shape::Circle => "circle",
         inv::Shape::Square => "square",
     };
     @syscall_x86_64(1, 1, label.ptr(), label.len());   // write(1, ...): square
-    return item.count as! u8;                // exit code 60
+    return item.count as! u8;                // exit code 50
 }
 ```
 
@@ -97,6 +110,12 @@ run main() -> u8 {
   or pointer arguments and returns the kernel's `isize` result (`-errno` on failure). `a.ptr()` gives a
   pointer to an array's or slice's first element, to pass with `a.len()`. Programs are static
   executables with no C library: their own startup code, syscalls and output.
+- **Errors** are values of error sets (`error FileError { NotFound, Denied }`, combined with
+  `error IoError = FileError | NetError;`). A function returns one through an error union, `-> !T` with
+  the set inferred or `-> E!T` with it checked. A failing call must be handled where it's made: `try`
+  returns the error to the caller, `catch` handles it with a value, arms or a named handler, and postfix
+  `!` traps. Under `try` or `catch`, faulting operations fail with `Fault` errors instead of trapping, and
+  integer overflow is checked. An error that escapes `run` is reported, and the program exits with 1.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
 Not yet: heap memory, a standard library, and calling C. See the specs for what's planned.
@@ -117,6 +136,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.4.3.md`](v0.4.3.md) | Arrays, slices and strings |
 | [`v0.4.4.md`](v0.4.4.md) | Modules and imports |
 | [`v0.4.5.md`](v0.4.5.md) | Raw syscalls, `.ptr()`, `isize`, freestanding binaries |
+| [`v0.4.6.md`](v0.4.6.md) | The error model: error sets, error unions, `try`, `catch`, postfix `!` |
 
 ## Building
 

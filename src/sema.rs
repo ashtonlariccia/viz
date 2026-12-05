@@ -1,12 +1,13 @@
 use std::collections::hash_map::Entry;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 use std::ops::{Add, Div, Mul, Sub};
 
 use crate::ast::{
-    self, Arm, Array, ArrayExpr, BinOp, ConstSlice, Enum, Expr, ExprKind, FieldInit, Func, Ident,
-    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName,
-    UnaryOp, Value, c_name, intern,
+    self, Arm, Array, ArrayExpr, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Enum,
+    ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, OUT_OF_BOUNDS, OVERFLOW, Pattern,
+    PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName, UnaryOp,
+    Value, c_name, intern,
 };
 use crate::diag::{Diagnostic, Span};
 
@@ -46,7 +47,17 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         unassigned: HashSet::new(),
         untaken: 0,
         const_ctx: None,
+        sets: Vec::new(),
+        error_names: Vec::new(),
+        fail: None,
+        cover: None,
+        covers: Vec::new(),
+        unwrapped: false,
+        produced: Vec::new(),
+        fn_sets: Vec::new(),
+        pending: Vec::new(),
     };
+    s.declare_sets(program);
     s.declare_items(program);
     s.containment();
     // Enum values, field defaults and global consts may refer to each other in any order, so each
@@ -60,11 +71,14 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
     for i in 0..s.globals.len() {
         s.check_global(i);
     }
+    s.produced = vec![Vec::new(); program.funcs.len()];
     for (i, f) in program.funcs.iter_mut().enumerate() {
         s.module = f.module;
         s.func_id = i;
         s.func(f);
     }
+    s.infer();
+    s.settle();
     for k in 0..s.imports.len() {
         let import = &s.imports[k];
         if import.used {
@@ -78,6 +92,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>) {
         s.warning(span, message);
     }
     program.global_names = s.globals.iter().map(|g| g.c_name.clone()).collect();
+    program.error_names = s.error_names;
     program.enums = s.enums;
     program.structs = s.structs;
     program.type_names = s.type_names;
@@ -144,6 +159,96 @@ struct Sema<'a> {
     /// What a constant being evaluated outside a function is, for messages: a global const
     /// initializer, an enum value or a field default.
     const_ctx: Option<&'static str>,
+    /// Every error set, indexed by `Type::Error`.
+    sets: Vec<Set>,
+    /// Each error's name, `Set::Variant`, at its code minus 1.
+    error_names: Vec<String>,
+    /// The error part of the current function's return type.
+    fail: Option<Fail>,
+    /// The innermost `try` or `catch` whose reach the current expression is in, an index into
+    /// `covers`.
+    cover: Option<usize>,
+    /// For each `try` and `catch` being checked, innermost last: the errors in its reach.
+    covers: Vec<Vec<Source>>,
+    /// Whether the call being checked is directly under postfix `!`.
+    unwrapped: bool,
+    /// The errors each function can return, from its `return`s and `try`s.
+    produced: Vec<Vec<Source>>,
+    /// The codes of the errors each function can return, once inferred.
+    fn_sets: Vec<BTreeSet<u16>>,
+    /// Checks that need every error set inferred.
+    pending: Vec<Pending>,
+}
+
+/// An error set.
+struct Set {
+    /// Its name, or empty for the set of errors a `catch` handles.
+    name: String,
+    /// The module that declares it; `None` for `Fault` and the sets sema makes.
+    module: Option<usize>,
+    is_pub: bool,
+    /// The variants it declares with `{ }`, and their codes.
+    variants: Vec<(String, u16)>,
+    /// The sets it combines with `=`, as written.
+    members: Vec<(Type, Span)>,
+    /// The codes of all its errors. For the set of a `catch`, filled in once every set is
+    /// inferred.
+    codes: BTreeSet<u16>,
+    /// For the set of a `catch`: where its errors come from.
+    from: Vec<Source>,
+    /// Whether `codes` is computed, for a combined set.
+    eval: Eval,
+}
+
+/// The error part of a function's return type.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Fail {
+    Inferred,
+    Explicit(usize),
+}
+
+/// Errors that a `try` passes on, a `catch` handles, or a `return` returns, and where they
+/// come from.
+#[derive(Clone)]
+struct Source {
+    errors: Errors,
+    span: Span,
+    /// The function called, if the errors come from a call.
+    call: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum Errors {
+    Code(u16),
+    /// Every error of a set.
+    Set(usize),
+    /// What a function with an inferred set can return.
+    Func(usize),
+}
+
+enum Pending {
+    /// A value of error set `from` used as one of set `to`.
+    Fits {
+        from: usize,
+        to: usize,
+        span: Span,
+        module: usize,
+    },
+    /// The arms of a `catch`, or of a `match` on errors of set `set`.
+    Arms {
+        set: usize,
+        arms: Vec<ErrorArm>,
+        els: Option<Span>,
+        span: Span,
+        what: &'static str,
+        module: usize,
+    },
+}
+
+struct ErrorArm {
+    span: Span,
+    /// Each pattern's codes, where it is, and what it names: an error or a set.
+    patterns: Vec<(Vec<u16>, Span, String)>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -175,6 +280,8 @@ enum Name {
     Const(usize),
     Enum(usize),
     Struct(usize),
+    /// An error set, by its index in `Sema::sets`.
+    Error(usize),
 }
 
 /// A name in a module's top-level scope, and the import that binds it, if one does.
@@ -193,6 +300,8 @@ enum Res {
     Dir(usize),
     /// Enum `.0`'s variant at index `.1`.
     Variant(usize, usize),
+    /// The error with the code, of the set.
+    ErrorVariant(usize, u16),
 }
 
 /// The module and locals that `Sema::enter` set aside.
@@ -213,6 +322,10 @@ struct Sig {
     params: Vec<Type>,
     ret: Type,
     is_run: bool,
+    module: usize,
+    fails: Option<Fail>,
+    /// The `!` of an error union return type.
+    fail_span: Span,
 }
 
 struct GlobalSlot {
@@ -266,6 +379,113 @@ impl Sema<'_> {
 
     fn warning(&mut self, span: Span, message: impl Into<String>) {
         self.diags.push(Diagnostic::warning(span, message));
+    }
+
+    /// Makes `Fault` and each declared error set, and gives every error its code: `Fault`'s
+    /// first, then each set's in load order, then declaration order. Combined sets get their
+    /// codes once names resolve, in `set_codes`.
+    fn declare_sets(&mut self, program: &Program) {
+        let fault = ["OutOfBounds", "DivByZero", "Overflow"];
+        self.sets.push(Set {
+            name: "Fault".to_string(),
+            module: None,
+            is_pub: true,
+            variants: Vec::new(),
+            members: Vec::new(),
+            codes: BTreeSet::new(),
+            from: Vec::new(),
+            eval: Eval::Done,
+        });
+        for v in fault {
+            self.add_error(0, v);
+        }
+        for e in &program.errors {
+            self.type_naming("error set", &e.name);
+            let t = self.sets.len();
+            let (members, eval) = match &e.def {
+                ErrorDef::Variants(_) => (Vec::new(), Eval::Done),
+                ErrorDef::Union(members) => (members.clone(), Eval::Unchecked),
+            };
+            self.sets.push(Set {
+                name: e.name.name.clone(),
+                module: Some(e.module),
+                is_pub: e.is_pub,
+                variants: Vec::new(),
+                members,
+                codes: BTreeSet::new(),
+                from: Vec::new(),
+                eval,
+            });
+            let ErrorDef::Variants(variants) = &e.def else {
+                continue;
+            };
+            if variants.is_empty() {
+                self.error(
+                    e.name.span,
+                    format!("error set '{}' has no variants", e.name.name),
+                );
+            }
+            for (k, v) in variants.iter().enumerate() {
+                self.type_naming("variant", v);
+                if variants[..k].iter().any(|w| w.name == v.name) {
+                    self.error(v.span, format!("variant '{}' is already defined", v.name));
+                    continue;
+                }
+                self.add_error(t, &v.name);
+            }
+        }
+    }
+
+    /// Gives set `t`'s new variant `name` the next code.
+    fn add_error(&mut self, t: usize, name: &str) {
+        self.error_names
+            .push(format!("{}::{name}", self.sets[t].name));
+        let code = self.error_names.len() as u16;
+        self.sets[t].variants.push((name.to_string(), code));
+        self.sets[t].codes.insert(code);
+    }
+
+    /// Computes the codes of combined set `t`, from the sets it combines. `stack` holds the sets
+    /// whose codes are being computed, so a set that includes itself is reported.
+    fn set_codes(&mut self, t: usize, stack: &mut Vec<usize>) {
+        if self.sets[t].eval != Eval::Unchecked {
+            return;
+        }
+        self.sets[t].eval = Eval::InProgress;
+        stack.push(t);
+        for (mut ty, span) in self.sets[t].members.clone() {
+            self.resolve(&mut ty, span);
+            let Type::Error(j) = ty else {
+                if !unknown(ty) {
+                    let message = format!("'{}' is not an error set", self.type_name(ty));
+                    self.error(span, message);
+                }
+                continue;
+            };
+            if self.sets[j].eval == Eval::InProgress {
+                let start = stack
+                    .iter()
+                    .position(|&s| s == j)
+                    .expect("j is on the stack");
+                let path: Vec<&str> = stack[start..]
+                    .iter()
+                    .chain([&j])
+                    .map(|&s| self.sets[s].name.as_str())
+                    .collect();
+                let message = format!(
+                    "error set '{}' includes itself: {}",
+                    self.sets[j].name,
+                    path.join(" -> ")
+                );
+                self.error(span, message);
+                continue;
+            }
+            self.set_codes(j, stack);
+            let codes = self.sets[j].codes.clone();
+            self.sets[t].codes.extend(codes);
+        }
+        stack.pop();
+        self.sets[t].eval = Eval::Done;
     }
 
     fn declare_items(&mut self, program: &mut Program) {
@@ -333,8 +553,16 @@ impl Sema<'_> {
         for (i, s) in self.structs.iter().enumerate() {
             items.push((s.name.clone(), Name::Struct(i), s.module, s.is_pub));
         }
+        // `Fault` is set 0, so a declared set's index is one past its position.
+        for (i, e) in program.errors.iter().enumerate() {
+            items.push((e.name.clone(), Name::Error(i + 1), e.module, e.is_pub));
+        }
         items.sort_by_key(|(name, ..)| name.span.start);
         for (name, item, module, is_pub) in items {
+            if name.name == "Fault" {
+                self.error(name.span, "'Fault' is reserved");
+                continue;
+            }
             match self.tops[module].entry(name.name.clone()) {
                 Entry::Occupied(e) => {
                     let message = format!("'{}' is already defined", e.key());
@@ -351,6 +579,9 @@ impl Sema<'_> {
         }
         for import in mem::take(&mut program.imports) {
             self.import(import);
+        }
+        for t in 0..self.sets.len() {
+            self.set_codes(t, &mut Vec::new());
         }
         // Type names resolve once every name is known. An array length may use any constant,
         // so everything a constant needs is resolved on first use, in any order from here.
@@ -372,13 +603,69 @@ impl Sema<'_> {
                 self.resolve(&mut p.ty, p.ty_span);
             }
             self.resolve(&mut f.ret, f.ret_span);
+            let (fails, fail_span) = match &mut f.fails {
+                None => (None, f.ret_span),
+                Some(fails) => {
+                    if let Type::Error(_) = f.ret {
+                        let message = "an error union's value cannot be an error set";
+                        self.error(f.ret_span, message);
+                    }
+                    let fail = if fails.sets.is_empty() {
+                        Fail::Inferred
+                    } else {
+                        Fail::Explicit(self.explicit_set(&mut fails.sets))
+                    };
+                    (Some(fail), fails.span)
+                }
+            };
             self.sigs.push(Sig {
                 params: f.params.iter().map(|p| p.ty).collect(),
                 ret: f.ret,
                 is_run: f.is_run,
+                module: f.module,
+                fails,
+                fail_span,
             });
         }
         self.public_types(program);
+    }
+
+    /// The set an explicit error union return type names: `E`, or `A | B`, made into one set.
+    fn explicit_set(&mut self, sets: &mut [(Type, Span)]) -> usize {
+        let mut found = Vec::new();
+        for (ty, span) in sets.iter_mut() {
+            self.resolve(ty, *span);
+            match *ty {
+                Type::Error(t) => found.push(t),
+                ty if unknown(ty) => {}
+                ty => {
+                    let message = format!("'{}' is not an error set", self.type_name(ty));
+                    self.error(*span, message);
+                }
+            }
+        }
+        if let [t] = found[..] {
+            return t;
+        }
+        let names: Vec<String> = found
+            .iter()
+            .map(|&t| self.type_name(Type::Error(t)))
+            .collect();
+        let codes = found
+            .iter()
+            .flat_map(|&t| self.sets[t].codes.clone())
+            .collect();
+        self.sets.push(Set {
+            name: names.join(" | "),
+            module: None,
+            is_pub: true,
+            variants: Vec::new(),
+            members: Vec::new(),
+            codes,
+            from: Vec::new(),
+            eval: Eval::Done,
+        });
+        self.sets.len() - 1
     }
 
     /// Binds the name of an import in its module's scope.
@@ -446,6 +733,7 @@ impl Sema<'_> {
             }
             Name::Enum(_) => self.type_naming("enum", alias),
             Name::Struct(_) => self.type_naming("struct", alias),
+            Name::Error(_) => self.type_naming("error set", alias),
             _ => {}
         }
     }
@@ -456,7 +744,8 @@ impl Sema<'_> {
         let mut found = Vec::new();
         for f in program.funcs.iter().filter(|f| f.is_pub) {
             let types = f.params.iter().map(|p| (p.ty, p.ty_span));
-            for (ty, span) in types.chain([(f.ret, f.ret_span)]) {
+            let sets = f.fails.iter().flat_map(|fails| fails.sets.iter().copied());
+            for (ty, span) in types.chain([(f.ret, f.ret_span)]).chain(sets) {
                 if let Some(t) = self.private_type(ty) {
                     let message =
                         format!("public function '{}' uses private type '{t}'", f.name.name);
@@ -494,6 +783,7 @@ impl Sema<'_> {
             Type::Ptr(k) => self.private_type(self.pointers[k].to),
             Type::Array(k) => self.private_type(self.arrays[k].elem),
             Type::Slice(k) => self.private_type(self.slices[k].elem),
+            Type::Error(t) => (!self.sets[t].is_pub).then(|| self.sets[t].name.clone()),
             _ => None,
         }
     }
@@ -501,6 +791,10 @@ impl Sema<'_> {
     /// The binding of `name` in module `module`'s top-level scope. Marks the import that binds
     /// it, if one does, as used.
     fn top(&mut self, module: usize, name: &str) -> Option<Res> {
+        // `Fault` is predeclared everywhere, and no item may take its name.
+        if name == "Fault" {
+            return Some(Res::Item(Name::Error(0)));
+        }
         let bound = *self.tops[module].get(name)?;
         if let Some(k) = bound.import {
             self.imports[k].used = true;
@@ -552,8 +846,25 @@ impl Sema<'_> {
                     };
                     Res::Variant(i, v)
                 }
+                Res::Item(Name::Error(t)) if k == path.len() - 1 => {
+                    let set = &self.sets[t];
+                    if let Some(&(_, code)) = set.variants.iter().find(|(v, _)| *v == name.name) {
+                        Res::ErrorVariant(t, code)
+                    } else {
+                        let message = if set.members.is_empty() {
+                            format!("error set '{prefix}' has no variant '{}'", name.name)
+                        } else {
+                            format!(
+                                "error set '{prefix}' combines other sets; write '{}' with the set that declares it",
+                                name.name
+                            )
+                        };
+                        self.error(name.span, message);
+                        return None;
+                    }
+                }
                 _ => {
-                    let message = format!("'{prefix}' is not a module or enum");
+                    let message = format!("'{prefix}' is not a module, enum or error set");
                     self.error(path_span(&path[..k]), message);
                     return None;
                 }
@@ -682,6 +993,10 @@ impl Sema<'_> {
                 *ty = Type::Struct(i);
                 return;
             }
+            Some(Res::Item(Name::Error(t))) => {
+                *ty = Type::Error(t);
+                return;
+            }
             Some(_) => format!("'{name}' is not a type"),
             None => format!("unknown type '{name}'"),
         };
@@ -738,6 +1053,22 @@ impl Sema<'_> {
             }
             Type::ArrayExpr(id) => {
                 format!("[{}, ?]", self.type_name(self.array_exprs[id].elem))
+            }
+            Type::Error(t) => {
+                let set = &self.sets[t];
+                match set.module {
+                    Some(m) if m != self.module => format!("{}::{}", self.modules[m], set.name),
+                    _ if !set.name.is_empty() => set.name.clone(),
+                    // The set of a `catch`, named by its errors once they are inferred.
+                    _ => {
+                        let names: Vec<&str> = set
+                            .codes
+                            .iter()
+                            .map(|&c| self.error_names[usize::from(c) - 1].as_str())
+                            .collect();
+                        format!("error{{{}}}", names.join(", "))
+                    }
+                }
             }
             _ => ty.to_string(),
         }
@@ -1093,6 +1424,7 @@ impl Sema<'_> {
         self.unassigned.clear();
         self.func = f.name.name.clone();
         self.ret = f.ret;
+        self.fail = self.sigs[self.func_id].fails;
         self.live = true;
         self.recursed = false;
         self.escapes = false;
@@ -1234,7 +1566,22 @@ impl Sema<'_> {
                     self.unassigned.insert(name.name.clone());
                 }
             }
-            StmtKind::Assign { target, op, value } => self.assign(target, *op, value),
+            StmtKind::Assign {
+                target,
+                op,
+                value,
+                try_span: None,
+            } => self.assign(target, *op, value),
+            StmtKind::Assign {
+                target,
+                op,
+                value,
+                try_span: Some(try_span),
+            } => {
+                let before = self.path();
+                let (_, sources) = self.covered(|s| s.assign(target, *op, value));
+                self.pass_on(*try_span, &before, sources);
+            }
             StmtKind::Return(value) => {
                 self.return_value(value.as_mut(), stmt.span);
                 self.escapes |= self.live && !self.recursed;
@@ -1273,7 +1620,10 @@ impl Sema<'_> {
                     self.unassigned.extend(c.unassigned);
                 }
                 for s in step {
-                    let StmtKind::Assign { target, op, value } = &mut s.kind else {
+                    let StmtKind::Assign {
+                        target, op, value, ..
+                    } = &mut s.kind
+                    else {
                         unreachable!("the parser only accepts assignments in a step")
                     };
                     self.assign(target, *op, value);
@@ -1406,6 +1756,7 @@ impl Sema<'_> {
                 format!("field '{}' is required", field.name.name)
             }
             Type::Ptr(_) => "a pointer has no zero value".to_string(),
+            Type::Error(_) => "an error has no zero value".to_string(),
             Type::Array(k) => return self.no_fill(self.arrays[k].elem),
             _ => return None,
         })
@@ -1447,6 +1798,12 @@ impl Sema<'_> {
             && value.ty == Some(ty)
         {
             self.op_error(op, op_span, ty, ty);
+        }
+        if let Some((op, op_span)) = op
+            && ty.is_integer()
+            && value.ty == Some(ty)
+        {
+            self.arithmetic_faults(op, value, ty, op_span);
         }
         // Assigning a field doesn't assign the whole of an `undef` struct.
         if op.is_none()
@@ -1601,13 +1958,17 @@ impl Sema<'_> {
             }
             Some(Res::Variant(..)) if assign => "cannot assign to enum variant",
             Some(Res::Variant(..)) => "cannot take the address of enum variant",
+            Some(Res::ErrorVariant(..)) if assign => "cannot assign to error",
+            Some(Res::ErrorVariant(..)) => "cannot take the address of error",
             _ if !assign => {
                 // Reports why the name has no address.
                 self.named(e);
                 return None;
             }
             Some(Res::Item(Name::Func(_))) => "cannot assign to function",
-            Some(Res::Item(Name::Enum(_) | Name::Struct(_))) => "cannot assign to type",
+            Some(Res::Item(Name::Enum(_) | Name::Struct(_) | Name::Error(_))) => {
+                "cannot assign to type"
+            }
             Some(Res::Module(_)) => "cannot assign to module",
             Some(Res::Dir(_)) => "cannot assign to directory",
             None => "unknown name",
@@ -1795,32 +2156,40 @@ impl Sema<'_> {
     fn return_value(&mut self, value: Option<&mut Expr>, span: Span) {
         let ret = self.ret;
         match value {
+            // In an error union function, an error value returns that error.
+            Some(e) if self.fail.is_some() && (ret != Type::Void || !untyped(e)) => {
+                let Some(got) = self.expr(e, (ret != Type::Void).then_some(ret)) else {
+                    return;
+                };
+                if let Type::Error(t) = got {
+                    let errors = match &e.value {
+                        Some(v) => Errors::Code(v.int() as u16),
+                        None => Errors::Set(t),
+                    };
+                    self.produced[self.func_id].push(Source {
+                        errors,
+                        span: e.span,
+                        call: None,
+                    });
+                } else if ret == Type::Void {
+                    let message = format!(
+                        "'{}' can only return an error, found {}",
+                        self.func,
+                        self.type_name(got)
+                    );
+                    self.error(e.span, message);
+                } else {
+                    self.mismatch(e, got, ret);
+                    self.dangling(e);
+                }
+            }
             Some(e) if ret == Type::Void => {
                 let message = format!("cannot return a value from void function '{}'", self.func);
                 self.error(e.span, message);
             }
             Some(e) => {
                 self.check(e, ret);
-                if let ExprKind::Addr { operand } = &e.kind
-                    && let Some((what, name)) = self.local_root(operand)
-                {
-                    let message = format!("cannot return the address of {what} '{name}'");
-                    self.error(e.span, message);
-                }
-                if let ExprKind::Ptr { base } = &e.kind
-                    && matches!(base.ty, Some(Type::Array(_)))
-                    && let Some((what, name)) = self.local_root(base)
-                {
-                    let message = format!("cannot return a pointer into {what} '{name}'");
-                    self.error(e.span, message);
-                }
-                if let ExprKind::Slice { base, .. } = &e.kind
-                    && matches!(base.ty, Some(Type::Array(_)))
-                    && let Some((what, name)) = self.local_root(base)
-                {
-                    let message = format!("cannot return a slice of {what} '{name}'");
-                    self.error(e.span, message);
-                }
+                self.dangling(e);
             }
             None if ret != Type::Void => {
                 let message = format!("missing return value of type {}", self.type_name(ret));
@@ -1830,23 +2199,582 @@ impl Sema<'_> {
         }
     }
 
+    /// Reports returning `e` if it points into a local or parameter.
+    fn dangling(&mut self, e: &Expr) {
+        if let ExprKind::Addr { operand } = &e.kind
+            && let Some((what, name)) = self.local_root(operand)
+        {
+            let message = format!("cannot return the address of {what} '{name}'");
+            self.error(e.span, message);
+        }
+        if let ExprKind::Ptr { base } = &e.kind
+            && matches!(base.ty, Some(Type::Array(_)))
+            && let Some((what, name)) = self.local_root(base)
+        {
+            let message = format!("cannot return a pointer into {what} '{name}'");
+            self.error(e.span, message);
+        }
+        if let ExprKind::Slice { base, .. } = &e.kind
+            && matches!(base.ty, Some(Type::Array(_)))
+            && let Some((what, name)) = self.local_root(base)
+        {
+            let message = format!("cannot return a slice of {what} '{name}'");
+            self.error(e.span, message);
+        }
+    }
+
     fn call_stmt(&mut self, e: &mut Expr) {
-        let (path, args, func) = match &mut e.kind {
-            ExprKind::Call { path, args, func } => (path, args, func),
-            ExprKind::Builtin { name, args } => {
-                e.ty = self.builtin(name, args);
-                return;
-            }
-            _ => unreachable!("the parser only accepts calls as statements"),
-        };
-        let Some(ty) = self.call(path, args, func) else {
+        let Some(ty) = self.effect(e) else {
             return;
         };
-        if ty != Type::Void {
-            let message = format!("ignored return value of '{}'", path_text(path));
+        if ty != Type::Void
+            && let Some(name) = called(e)
+        {
+            let message = format!("ignored return value of '{name}'");
             self.warning(e.span, message);
         }
-        e.ty = Some(ty);
+    }
+
+    /// Types `e`, a call, maybe under `try`, `catch` or postfix `!`, as a statement, whose
+    /// result may be void.
+    fn effect(&mut self, e: &mut Expr) -> Option<Type> {
+        let span = e.span;
+        let ty = match &mut e.kind {
+            ExprKind::Call { path, args, func } => self.call(path, args, func),
+            ExprKind::Builtin { name, args } => self.builtin(name, args),
+            ExprKind::Try { operand } => self.try_expr(span, operand, None, true),
+            ExprKind::Unwrap { operand } => self.unwrap(span, operand, None, true),
+            ExprKind::Catch {
+                operand,
+                handler,
+                span,
+            } => self.catch(*span, operand, handler, None, true),
+            _ => unreachable!("the parser only accepts calls as statements"),
+        };
+        e.ty = ty;
+        ty
+    }
+
+    /// Checks `f`, which checks what a `try` or `catch` covers. Returns its result and the
+    /// errors in its reach.
+    fn covered<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, Vec<Source>) {
+        self.covers.push(Vec::new());
+        let saved = self.cover.replace(self.covers.len() - 1);
+        let r = f(self);
+        self.cover = saved;
+        let sources = self.covers.pop().expect("pushed above");
+        (r, sources)
+    }
+
+    /// Checks `f`, which checks statements inside an expression: no `try` or `catch` reaches
+    /// into them.
+    fn uncovered<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> R {
+        let saved = self.cover.take();
+        let r = f(self);
+        self.cover = saved;
+        r
+    }
+
+    /// Notes that a `try` or `catch`, if one reaches the operation at `span`, handles `Fault`
+    /// error `code` there.
+    fn fault(&mut self, code: u16, span: Span) {
+        if let Some(c) = self.cover {
+            self.covers[c].push(Source {
+                errors: Errors::Code(code),
+                span,
+                call: None,
+            });
+        }
+    }
+
+    /// The `Fault` errors integer operator `op` can produce, given its right side.
+    fn arithmetic_faults(&mut self, op: BinOp, rhs: &Expr, ty: Type, span: Span) {
+        let divisor = rhs.value.as_ref().map(Value::int);
+        match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => self.fault(OVERFLOW, span),
+            BinOp::Div | BinOp::Rem => {
+                if divisor.is_none() {
+                    self.fault(DIV_BY_ZERO, span);
+                }
+                // `MIN % -1` is 0, which isn't an overflow.
+                if op == BinOp::Div && ty.is_signed() && divisor.is_none_or(|d| d == -1) {
+                    self.fault(OVERFLOW, span);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Passes the errors in the reach of the `try` at `span` on to the caller. `before` is the
+    /// path from before the `try`.
+    fn pass_on(&mut self, span: Span, before: &Path, sources: Vec<Source>) {
+        if self.fail.is_none() || self.const_ctx.is_some() {
+            let message = "'try' is only allowed in a function that returns an error union";
+            self.error(span, message);
+            return;
+        }
+        if sources.is_empty() {
+            self.warning(span, "'try' has no effect");
+            return;
+        }
+        // The function may return here, without a call to itself.
+        self.escapes |= before.live && !before.recursed;
+        self.produced[self.func_id].extend(sources);
+    }
+
+    /// `try operand`, at `span`. `stmt` if it's a statement, where `operand` may be void.
+    fn try_expr(
+        &mut self,
+        span: Span,
+        operand: &mut Expr,
+        hint: Option<Type>,
+        stmt: bool,
+    ) -> Option<Type> {
+        let before = self.path();
+        let (ty, sources) = self.covered(|s| {
+            if stmt {
+                s.effect(operand)
+            } else {
+                s.expr(operand, hint)
+            }
+        });
+        let span = Span {
+            start: span.start,
+            end: span.start + "try".len(),
+        };
+        self.pass_on(span, &before, sources);
+        ty
+    }
+
+    /// `operand!`, at `span`: `operand` must be a call that can fail.
+    fn unwrap(
+        &mut self,
+        span: Span,
+        operand: &mut Expr,
+        hint: Option<Type>,
+        stmt: bool,
+    ) -> Option<Type> {
+        let is_call = matches!(operand.kind, ExprKind::Call { .. });
+        self.unwrapped = is_call;
+        let ty = if stmt {
+            self.effect(operand)
+        } else {
+            self.expr(operand, hint)
+        };
+        self.unwrapped = false;
+        let fails = match operand.kind {
+            ExprKind::Call { func: Some(i), .. } => Some(self.sigs[i].fails.is_some()),
+            // A call that wasn't resolved was already reported.
+            ExprKind::Call { func: None, .. } => None,
+            _ => Some(false),
+        };
+        if fails == Some(false) {
+            let bang = Span {
+                start: span.end - 1,
+                end: span.end,
+            };
+            self.error(bang, "postfix '!' needs a call that can fail");
+        }
+        ty
+    }
+
+    /// `operand catch handler`, with `catch` at `span`. `stmt` if it's a statement, where
+    /// `operand` may be void and a handler block may fall through.
+    fn catch(
+        &mut self,
+        span: Span,
+        operand: &mut Expr,
+        handler: &mut CatchKind,
+        hint: Option<Type>,
+        stmt: bool,
+    ) -> Option<Type> {
+        if let Some(ctx) = self.const_ctx {
+            self.error(span, format!("{ctx} cannot use 'catch'"));
+            return None;
+        }
+        let before = self.path();
+        let (ty, sources) = self.covered(|s| {
+            if stmt {
+                s.effect(operand)
+            } else {
+                s.expr(operand, hint)
+            }
+        });
+        if sources.is_empty() {
+            self.warning(span, "'catch' has no effect");
+        }
+        let set = self.sets.len();
+        self.sets.push(Set {
+            name: String::new(),
+            module: None,
+            is_pub: false,
+            variants: Vec::new(),
+            members: Vec::new(),
+            codes: BTreeSet::new(),
+            from: sources,
+            eval: Eval::Done,
+        });
+        // A failure can happen anywhere in the operand, so each handler starts from the path
+        // before it.
+        let mut exits = vec![self.path()];
+        match handler {
+            CatchKind::Value(v) => {
+                self.resume(before.clone());
+                self.catch_value(v, ty);
+                exits.push(self.path());
+            }
+            CatchKind::Leave(s) => {
+                self.resume(before.clone());
+                self.uncovered(|s2| s2.stmt(s));
+            }
+            CatchKind::Arms(arms) => {
+                self.else_last(arms);
+                self.error_arms(span, arms, set, "catch");
+                for arm in arms.iter_mut() {
+                    self.resume(before.clone());
+                    match &mut arm.body {
+                        CatchBody::Expr(v) => self.catch_value(v, ty),
+                        CatchBody::Leave(s) => self.uncovered(|s2| s2.stmt(s)),
+                        CatchBody::Block(body, open) => {
+                            self.uncovered(|s2| s2.scoped(body));
+                            self.must_leave(*open, stmt);
+                        }
+                    }
+                    if self.live {
+                        exits.push(self.path());
+                    }
+                }
+            }
+            CatchKind::Named { name, body, open } => {
+                self.resume(before.clone());
+                self.scopes.push(Vec::new());
+                let local = Local {
+                    ty: Type::Error(set),
+                    kind: LocalKind::Const,
+                    value: None,
+                    used: false,
+                    span: name.span,
+                    reported: false,
+                };
+                self.declare_local(name, "variable", local);
+                self.uncovered(|s| s.stmts(body));
+                self.exit_scope();
+                self.must_leave(*open, stmt);
+                if self.live {
+                    exits.push(self.path());
+                }
+            }
+        }
+        self.join(exits);
+        ty
+    }
+
+    /// Checks the fallback value of a `catch` whose operand has type `ty`.
+    fn catch_value(&mut self, v: &mut Expr, ty: Option<Type>) {
+        match ty {
+            Some(Type::Void) if v.is_call() => {
+                if let Some(got) = self.effect(v)
+                    && got != Type::Void
+                {
+                    let message = format!("expected void, found {}", self.type_name(got));
+                    self.error(v.span, message);
+                }
+            }
+            Some(Type::Void) => self.error(v.span, "expected void, found a value"),
+            Some(ty) => self.check(v, ty),
+            // The operand had an error; the value is still checked for its own.
+            None if untyped(v) => {}
+            None => {
+                self.expr(v, None);
+            }
+        }
+    }
+
+    /// Reports a handler block, opening at `open`, that falls through where the `catch` needs a
+    /// value.
+    fn must_leave(&mut self, open: Span, stmt: bool) {
+        if self.live && !stmt {
+            let message = "this block must leave with 'return', 'break' or 'continue'";
+            self.error(open, message);
+        }
+    }
+
+    /// Reports an `else` arm that isn't last.
+    fn else_last<T>(&mut self, arms: &[Arm<T>]) {
+        let Some((_, rest)) = arms.split_last() else {
+            return;
+        };
+        for arm in rest {
+            if arm.patterns.is_empty() {
+                self.error(arm.span, "'else' must be the last arm");
+            }
+        }
+    }
+
+    /// Checks the patterns of arms on errors of set `set`, of a `catch` or `match` at `span`.
+    /// Which errors they cover is checked once every set is inferred.
+    fn error_arms<T>(&mut self, span: Span, arms: &mut [Arm<T>], set: usize, what: &'static str) {
+        let mut checked = Vec::new();
+        let mut els = None;
+        for arm in arms.iter_mut() {
+            if arm.patterns.is_empty() {
+                els = Some(arm.span);
+                continue;
+            }
+            let mut patterns = Vec::new();
+            for p in &mut arm.patterns {
+                if let Some((codes, message)) = self.error_pattern(p) {
+                    p.errors = codes.clone();
+                    patterns.push((codes, p.span, message));
+                }
+            }
+            checked.push(ErrorArm {
+                span: arm.span,
+                patterns,
+            });
+        }
+        self.pending.push(Pending::Arms {
+            set,
+            arms: checked,
+            els,
+            span,
+            what,
+            module: self.module,
+        });
+    }
+
+    /// The codes of the errors pattern `p` matches, and what to report if none of them can occur.
+    fn error_pattern(&mut self, p: &mut Pattern) -> Option<(Vec<u16>, String)> {
+        let e = match &mut p.kind {
+            PatternKind::Range { .. } => {
+                self.error(p.span, "range pattern on errors");
+                return None;
+            }
+            PatternKind::Value(e) => e,
+        };
+        let span = e.span;
+        let found = match &e.kind {
+            ExprKind::Name(name) if !self.locals.contains_key(name) => self.top(self.module, name),
+            ExprKind::Path(path) => self.lookup(self.module, path),
+            _ => None,
+        };
+        match found {
+            Some(Res::ErrorVariant(_, code)) => {
+                let name = &self.error_names[usize::from(code) - 1];
+                Some((vec![code], format!("error '{name}' cannot occur here")))
+            }
+            Some(Res::Item(Name::Error(t))) => {
+                let codes = self.sets[t].codes.iter().copied().collect();
+                let name = self.type_name(Type::Error(t));
+                Some((codes, format!("no error of '{name}' can occur here")))
+            }
+            Some(Res::Item(Name::Const(i))) => {
+                e.kind = ExprKind::Global(i);
+                let (ty, value) = self.global(i, span)?;
+                let Type::Error(_) = ty else {
+                    let message = format!("expected an error, found {}", self.type_name(ty));
+                    self.error(span, message);
+                    return None;
+                };
+                let code = value?.int() as u16;
+                let name = &self.error_names[usize::from(code) - 1];
+                Some((vec![code], format!("error '{name}' cannot occur here")))
+            }
+            // A path that names nothing was already reported.
+            None if matches!(e.kind, ExprKind::Path(_)) => None,
+            _ => {
+                self.error(span, "expected an error or an error set");
+                None
+            }
+        }
+    }
+
+    /// Infers the error set of every function that returns `!T`, over the call graph: callees
+    /// first, and the functions of a strongly connected component (mutual recursion) together,
+    /// to a fixed point. Then fills in the sets of the `catch`es.
+    fn infer(&mut self) {
+        let deps: Vec<Vec<usize>> = self
+            .produced
+            .iter()
+            .map(|sources| {
+                let mut deps = Vec::new();
+                for s in sources {
+                    self.funcs_in(s.errors, &mut deps);
+                }
+                deps
+            })
+            .collect();
+        self.fn_sets = self
+            .sigs
+            .iter()
+            .map(|sig| match sig.fails {
+                Some(Fail::Explicit(t)) => self.sets[t].codes.clone(),
+                _ => BTreeSet::new(),
+            })
+            .collect();
+        for component in components(&deps) {
+            loop {
+                let mut changed = false;
+                for &f in &component {
+                    if self.sigs[f].fails != Some(Fail::Inferred) {
+                        continue;
+                    }
+                    let mut codes = BTreeSet::new();
+                    for s in &self.produced[f] {
+                        self.collect(s.errors, &mut codes);
+                    }
+                    if codes != self.fn_sets[f] {
+                        self.fn_sets[f] = codes;
+                        changed = true;
+                    }
+                }
+                if !changed {
+                    break;
+                }
+            }
+        }
+        for t in 0..self.sets.len() {
+            if self.sets[t].from.is_empty() {
+                continue;
+            }
+            let mut codes = BTreeSet::new();
+            for s in &self.sets[t].from {
+                self.collect(s.errors, &mut codes);
+            }
+            self.sets[t].codes = codes;
+        }
+    }
+
+    /// The functions with an inferred set whose errors `errors` includes.
+    fn funcs_in(&self, errors: Errors, out: &mut Vec<usize>) {
+        match errors {
+            Errors::Code(_) => {}
+            Errors::Func(f) => out.push(f),
+            Errors::Set(t) => {
+                for s in &self.sets[t].from {
+                    self.funcs_in(s.errors, out);
+                }
+            }
+        }
+    }
+
+    /// Adds the codes of `errors`, as inferred so far, to `out`.
+    fn collect(&self, errors: Errors, out: &mut BTreeSet<u16>) {
+        match errors {
+            Errors::Code(c) => {
+                out.insert(c);
+            }
+            Errors::Func(f) => out.extend(&self.fn_sets[f]),
+            Errors::Set(t) if self.sets[t].from.is_empty() => out.extend(&self.sets[t].codes),
+            Errors::Set(t) => {
+                for s in &self.sets[t].from {
+                    self.collect(s.errors, out);
+                }
+            }
+        }
+    }
+
+    /// The name of the error with `code`.
+    fn error_name(&self, code: u16) -> &str {
+        &self.error_names[usize::from(code) - 1]
+    }
+
+    /// Runs the checks that need every error set inferred.
+    fn settle(&mut self) {
+        for p in mem::take(&mut self.pending) {
+            match p {
+                Pending::Fits {
+                    from,
+                    to,
+                    span,
+                    module,
+                } => {
+                    self.module = module;
+                    let codes = &self.sets[to].codes;
+                    if let Some(&c) = self.sets[from].codes.difference(codes).next() {
+                        let message = format!(
+                            "expected {}, found {}, which includes '{}'",
+                            self.type_name(Type::Error(to)),
+                            self.type_name(Type::Error(from)),
+                            self.error_name(c)
+                        );
+                        self.error(span, message);
+                    }
+                }
+                Pending::Arms {
+                    set,
+                    arms,
+                    els,
+                    span,
+                    what,
+                    module,
+                } => {
+                    self.module = module;
+                    let possible = self.sets[set].codes.clone();
+                    let mut covered = BTreeSet::new();
+                    for arm in arms {
+                        let mut new = false;
+                        let mut impossible = false;
+                        let mut hits = Vec::new();
+                        for (codes, at, message) in arm.patterns.iter() {
+                            let hit: BTreeSet<u16> = codes
+                                .iter()
+                                .copied()
+                                .filter(|c| possible.contains(c))
+                                .collect();
+                            if hit.is_empty() {
+                                self.error(*at, message.clone());
+                                impossible = true;
+                            }
+                            new |= !hit.is_subset(&covered);
+                            hits.push(hit);
+                        }
+                        if !impossible && !new && !arm.patterns.is_empty() {
+                            self.warning(arm.span, "unreachable code");
+                        }
+                        covered.extend(hits.into_iter().flatten());
+                    }
+                    match (els, possible.difference(&covered).next()) {
+                        (Some(at), None) => self.warning(at, "unreachable code"),
+                        (None, Some(&c)) => {
+                            let message = format!(
+                                "{what} is not exhaustive: {} not covered",
+                                self.error_name(c)
+                            );
+                            self.error(span, message);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        for f in 0..self.sigs.len() {
+            self.module = self.sigs[f].module;
+            match self.sigs[f].fails {
+                Some(Fail::Explicit(t)) => {
+                    for s in mem::take(&mut self.produced[f]) {
+                        let mut codes = BTreeSet::new();
+                        self.collect(s.errors, &mut codes);
+                        let Some(&c) = codes.difference(&self.sets[t].codes).next() else {
+                            continue;
+                        };
+                        let (name, set) = (self.error_name(c), self.type_name(Type::Error(t)));
+                        let message = match &s.call {
+                            Some(callee) => {
+                                format!("error '{name}' from '{callee}' is not in {set}")
+                            }
+                            None => format!("error '{name}' is not in {set}"),
+                        };
+                        self.error(s.span, message);
+                    }
+                }
+                Some(Fail::Inferred) if self.fn_sets[f].is_empty() => {
+                    let span = self.sigs[f].fail_span;
+                    self.warning(span, "function never returns an error");
+                }
+                _ => {}
+            }
+        }
     }
 
     /// Checks a call of `path`, and sets `func` to the function called.
@@ -1857,6 +2785,8 @@ impl Sema<'_> {
         func: &mut Option<usize>,
     ) -> Option<Type> {
         let (name, span) = (path_text(path), path_span(path));
+        // Only this call is under the `!`, not those in its arguments.
+        let unwrapped = mem::take(&mut self.unwrapped);
         if let Some(ctx) = self.const_ctx {
             self.error(span, format!("{ctx} cannot call functions"));
             return None;
@@ -1898,6 +2828,22 @@ impl Sema<'_> {
         if i == self.func_id && self.live {
             self.recursed = true;
             self.self_call.get_or_insert(span);
+        }
+        if let Some(fail) = sig.fails
+            && !unwrapped
+        {
+            let errors = match fail {
+                Fail::Inferred => Errors::Func(i),
+                Fail::Explicit(t) => Errors::Set(t),
+            };
+            match self.cover {
+                Some(c) => self.covers[c].push(Source {
+                    errors,
+                    span,
+                    call: Some(name),
+                }),
+                None => self.error(span, format!("unhandled error: '{name}' can fail")),
+            }
         }
         if unknown(sig.ret) {
             return None;
@@ -1967,9 +2913,14 @@ impl Sema<'_> {
         if unknown(want) {
             return;
         }
-        if let Some(got) = self.expr(e, Some(want))
-            && !self.converts(got, want)
-        {
+        if let Some(got) = self.expr(e, Some(want)) {
+            self.mismatch(e, got, want);
+        }
+    }
+
+    /// Reports `e`, of type `got`, if it can't be used where `want` is expected.
+    fn mismatch(&mut self, e: &Expr, got: Type, want: Type) {
+        if !self.converts(got, want, e.span) {
             let message = format!(
                 "expected {}, found {}",
                 self.type_name(want),
@@ -1979,8 +2930,20 @@ impl Sema<'_> {
         }
     }
 
-    /// Whether a value of type `from` can be used where `to` is expected.
-    fn converts(&self, from: Type, to: Type) -> bool {
+    /// Whether a value of type `from`, at `span`, can be used where `to` is expected. Whether
+    /// one error set fits in another is checked once every set is inferred.
+    fn converts(&mut self, from: Type, to: Type, span: Span) -> bool {
+        if let (Type::Error(a), Type::Error(b)) = (from, to) {
+            if a != b {
+                self.pending.push(Pending::Fits {
+                    from: a,
+                    to: b,
+                    span,
+                    module: self.module,
+                });
+            }
+            return true;
+        }
         from == to || self.adds_const(from, to)
     }
 
@@ -2220,6 +3183,13 @@ impl Sema<'_> {
                 };
                 (Type::Usize, value)
             }
+            ExprKind::Try { operand } => (self.try_expr(span, operand, hint, false)?, None),
+            ExprKind::Unwrap { operand } => (self.unwrap(span, operand, hint, false)?, None),
+            ExprKind::Catch {
+                operand,
+                handler,
+                span,
+            } => (self.catch(*span, operand, handler, hint, false)?, None),
         };
         e.ty = Some(ty);
         e.value = value;
@@ -2338,6 +3308,10 @@ impl Sema<'_> {
             self.error(index.span, message);
             return None;
         }
+        // A constant index into an array was checked above.
+        if len.is_none() || index.value.is_none() {
+            self.fault(OUT_OF_BOUNDS, index.span);
+        }
         (!unknown(elem)).then_some(elem)
     }
 
@@ -2440,6 +3414,14 @@ impl Sema<'_> {
                 return None;
             }
         }
+        // Constant ends on an array were checked above.
+        if len.is_none() || [lo, hi].iter().any(|end| matches!(end, Some(None))) {
+            let span = Span {
+                start: base.span.start,
+                end: hi_span.or(lo_span).unwrap_or(base.span).end,
+            };
+            self.fault(OUT_OF_BOUNDS, span);
+        }
         let ty = Type::Slice(intern(&mut self.slices, Slice { elem, is_const }));
         let Some(ctx) = self.const_ctx else {
             return Some((ty, None));
@@ -2513,8 +3495,11 @@ impl Sema<'_> {
                 let value = self.enums[i].variants[v].value;
                 return Some((Type::Enum(i), Some(Value::Int(value))));
             }
+            Some(Res::ErrorVariant(t, code)) => {
+                return Some((Type::Error(t), Some(Value::Int(code.into()))));
+            }
             Some(Res::Item(Name::Func(_))) => format!("function '{text}' used as a value"),
-            Some(Res::Item(Name::Enum(_) | Name::Struct(_))) => {
+            Some(Res::Item(Name::Enum(_) | Name::Struct(_) | Name::Error(_))) => {
                 format!("type '{text}' used as a value")
             }
             Some(Res::Module(_)) => format!("module '{text}' used as a value"),
@@ -2643,6 +3628,9 @@ impl Sema<'_> {
             Some(_) => unreachable!("only numbers are negated"),
             None => None,
         };
+        if value.is_none() && ty.is_signed() {
+            self.fault(OVERFLOW, span);
+        }
         Some((ty, value))
     }
 
@@ -2681,7 +3669,11 @@ impl Sema<'_> {
         // With an expected type, each branch converts to it on its own.
         let ty = match hint {
             _ if tt == et => tt,
-            Some(want) if self.converts(tt, want) && self.converts(et, want) => want,
+            Some(want)
+                if self.converts(tt, want, then.span) && self.converts(et, want, els.span) =>
+            {
+                want
+            }
             _ => {
                 let message = format!(
                     "'if' branches have different types: {} and {}",
@@ -2718,6 +3710,7 @@ impl Sema<'_> {
         let first = arms.iter().position(|a| !untyped(&a.body)).unwrap_or(0);
         let (ty, mut all_recursed) =
             self.branch(&mut arms[first].body, hint, skipped(first), recursed);
+        let first_span = arms[first].body.span;
         let mut mismatch = false;
         // With an expected type, each arm converts to it on its own.
         let mut result = ty;
@@ -2737,8 +3730,8 @@ impl Sema<'_> {
                 && t != ty
             {
                 if let Some(want) = hint
-                    && self.converts(ty, want)
-                    && self.converts(t, want)
+                    && self.converts(ty, want, first_span)
+                    && self.converts(t, want, arm.body.span)
                 {
                     result = Some(want);
                     continue;
@@ -2779,12 +3772,16 @@ impl Sema<'_> {
             return None;
         }
         let last = arms.len() - 1;
-        for arm in &arms[..last] {
-            if arm.patterns.is_empty() {
-                self.error(arm.span, "'else' must be the last arm");
-            }
-        }
+        self.else_last(arms);
         let ty = ty?;
+        if let Type::Error(set) = ty {
+            self.error_arms(span, arms, set, "match");
+            // The first arm that matches runs, as patterns on errors may overlap.
+            let v = scrutinee.value.as_ref()?.int() as u16;
+            return arms.iter().position(|a| {
+                a.patterns.is_empty() || a.patterns.iter().any(|p| p.errors.contains(&v))
+            });
+        }
         if ty.is_float()
             || matches!(
                 ty,
@@ -2995,9 +3992,11 @@ impl Sema<'_> {
             let (lt, rt) = self.operands(lhs, rhs, None)?;
             let equality = matches!(op, BinOp::Eq | BinOp::Ne);
             let allowed = lt.is_integer() || lt.is_float() || (equality && !is_aggregate(lt));
-            // `*T` and `*const T` compare as addresses.
-            let same =
-                lt == rt || (equality && (self.adds_const(lt, rt) || self.adds_const(rt, lt)));
+            // `*T` and `*const T` compare as addresses, and any two errors compare, since each
+            // error is unique in the program.
+            let same = lt == rt
+                || (equality && (self.adds_const(lt, rt) || self.adds_const(rt, lt)))
+                || (equality && matches!((lt, rt), (Type::Error(_), Type::Error(_))));
             if !same || !allowed {
                 self.op_error(op, op_span, lt, rt);
                 return None;
@@ -3017,6 +4016,9 @@ impl Sema<'_> {
             }
             _ => None,
         };
+        if value.is_none() && op.is_arithmetic() && operand_ty.is_integer() {
+            self.arithmetic_faults(op, rhs, operand_ty, op_span);
+        }
         Some((ty, value))
     }
 
@@ -3322,7 +4324,8 @@ fn class(ty: Type) -> Option<Class> {
         | Type::Ptr(_)
         | Type::Array(_)
         | Type::Slice(_)
-        | Type::ArrayExpr(_) => {
+        | Type::ArrayExpr(_)
+        | Type::Error(_) => {
             return None;
         }
     })
@@ -3333,7 +4336,7 @@ fn class(ty: Type) -> Option<Class> {
 /// if it needs `as!`.
 fn conversion(from: Type, to: Type) -> Option<Conversion> {
     // Not even to the same type.
-    if is_aggregate(from) || matches!(from, Type::Ptr(_)) {
+    if is_aggregate(from) || matches!(from, Type::Ptr(_) | Type::Error(_)) {
         return None;
     }
     if from == to {
@@ -3465,7 +4468,83 @@ fn has_call(e: &Expr) -> bool {
         ExprKind::Slice { base, lo, hi, .. } => {
             has_call(base) || [lo, hi].into_iter().flatten().any(|e| has_call(e))
         }
+        ExprKind::Try { operand } => has_call(operand),
+        ExprKind::Unwrap { .. } => true,
+        // Its handler may hold statements; it's never needed as a constant.
+        ExprKind::Catch { .. } => true,
     }
+}
+
+/// The name of the function `e`, a statement, calls, if it isn't a builtin.
+fn called(e: &Expr) -> Option<String> {
+    match &e.kind {
+        ExprKind::Call { path, .. } => Some(path_text(path)),
+        ExprKind::Try { operand }
+        | ExprKind::Unwrap { operand }
+        | ExprKind::Catch { operand, .. } => called(operand),
+        _ => None,
+    }
+}
+
+/// The strongly connected components of the graph whose edges from each node are `deps`, each
+/// after every component it has an edge to.
+fn components(deps: &[Vec<usize>]) -> Vec<Vec<usize>> {
+    struct Tarjan<'d> {
+        deps: &'d [Vec<usize>],
+        index: Vec<Option<usize>>,
+        low: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        next: usize,
+        out: Vec<Vec<usize>>,
+    }
+    impl Tarjan<'_> {
+        fn visit(&mut self, v: usize) {
+            self.index[v] = Some(self.next);
+            self.low[v] = self.next;
+            self.next += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+            for &w in &self.deps[v] {
+                match self.index[w] {
+                    None => {
+                        self.visit(w);
+                        self.low[v] = self.low[v].min(self.low[w]);
+                    }
+                    Some(i) if self.on_stack[w] => self.low[v] = self.low[v].min(i),
+                    Some(_) => {}
+                }
+            }
+            if Some(self.low[v]) == self.index[v] {
+                let mut component = Vec::new();
+                loop {
+                    let w = self.stack.pop().expect("v is on the stack");
+                    self.on_stack[w] = false;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self.out.push(component);
+            }
+        }
+    }
+    let n = deps.len();
+    let mut t = Tarjan {
+        deps,
+        index: vec![None; n],
+        low: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        next: 0,
+        out: Vec::new(),
+    };
+    for v in 0..n {
+        if t.index[v].is_none() {
+            t.visit(v);
+        }
+    }
+    t.out
 }
 
 /// `a::b::c`.

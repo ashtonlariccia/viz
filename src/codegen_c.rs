@@ -21,6 +21,7 @@ const INTEGERS: [Type; 10] = [
 
 pub fn emit(program: &Program) -> String {
     let mut out = format!("{RUNTIME}\n");
+    error_names(&mut out, &program.errors);
     for from in [Type::F32, Type::F64] {
         for to in INTEGERS {
             saturate(&mut out, from, to);
@@ -51,6 +52,20 @@ pub fn emit(program: &Program) -> String {
         }
     }
     out.push_str(&defs.out);
+    let mut unions = Vec::new();
+    for f in program.funcs.iter().filter(|f| f.fails) {
+        let name = union_name(f.ret);
+        if unions.contains(&name) {
+            continue;
+        }
+        let val = if f.ret == Type::Void {
+            String::new()
+        } else {
+            format!(" {} val;", ctype_of(program, f.ret))
+        };
+        writeln!(out, "typedef struct {{ uint16_t err;{val} }} {name};").unwrap();
+        unions.push(name);
+    }
     // Each type's debug printer may call any other's.
     for &ty in &defs.defined {
         if let Some(name) = debug_name(program, ty) {
@@ -81,13 +96,42 @@ pub fn emit(program: &Program) -> String {
     for f in &program.funcs {
         func(&mut out, program, f);
     }
-    writeln!(
-        out,
-        "\nuint8_t vzrt_run(void) {{ return vz_{}(); }}",
-        program.run
-    )
-    .unwrap();
+    if program.run_fails {
+        // An error that escapes `run` goes to the runtime's unhandled-error hook.
+        writeln!(
+            out,
+            "\nuint8_t vzrt_run(void) {{ {} r = vz_{}(); if (r.err) vzrt_unhandled(r.err); return r.val; }}",
+            union_name(Type::U8),
+            program.run
+        )
+        .unwrap();
+    } else {
+        writeln!(
+            out,
+            "\nuint8_t vzrt_run(void) {{ return vz_{}(); }}",
+            program.run
+        )
+        .unwrap();
+    }
     out
+}
+
+/// The function the runtime gets an error's name from, `Set::Variant`, by its code.
+fn error_names(out: &mut String, names: &[String]) {
+    out.push_str(
+        "static const char *vzrt_error_name(uint16_t code, size_t *n) {\n    switch (code) {\n",
+    );
+    for (i, name) in names.iter().enumerate() {
+        writeln!(
+            out,
+            "    case {}: *n = {}; return \"{name}\";",
+            i + 1,
+            name.len()
+        )
+        .unwrap();
+    }
+    // Every code is a case.
+    out.push_str("    }\n    __builtin_unreachable();\n}\n\n");
 }
 
 /// Float to integer conversion is UB in C when the value doesn't fit, so each one goes through
@@ -138,7 +182,29 @@ fn signature(p: &Program, f: &Func) -> String {
     } else {
         params.join(", ")
     };
-    format!("static {} vz_{}({params})", ctype_of(p, f.ret), f.name)
+    let ret = if f.fails {
+        union_name(f.ret)
+    } else {
+        ctype_of(p, f.ret)
+    };
+    format!("static {ret} vz_{}({params})", f.name)
+}
+
+/// The C struct for an error union of `ty`: `{ uint16_t err; T val; }`, where `err` is 0 on
+/// success. Named from `ty`'s kind and index, which identify it.
+fn union_name(ty: Type) -> String {
+    let key = match ty {
+        Type::Enum(i) => format!("e{i}"),
+        Type::Struct(i) => format!("s{i}"),
+        Type::Ptr(k) => format!("p{k}"),
+        Type::Array(k) => format!("a{k}"),
+        Type::Slice(k) => format!("l{k}"),
+        Type::Named(_) | Type::ArrayExpr(_) | Type::Error(_) => {
+            unreachable!("sema rejects these as a value type")
+        }
+        _ => ty.to_string(),
+    };
+    format!("vzr_{key}")
 }
 
 fn func(out: &mut String, p: &Program, f: &Func) {
@@ -151,7 +217,15 @@ fn func(out: &mut String, p: &Program, f: &Func) {
         for i in &block.insts {
             writeln!(out, "    {}", inst(p, f, i)).unwrap();
         }
+        let union = || union_name(f.ret);
         let term = match &block.term {
+            Term::Ret(Some(t)) if f.fails => {
+                format!("{{ {} r = {{0}}; r.val = t{}; return r; }}", union(), t.0)
+            }
+            Term::Ret(None) if f.fails => format!("{{ {} r = {{0}}; return r; }}", union()),
+            Term::RetErr(t) => {
+                format!("{{ {} r = {{0}}; r.err = t{}; return r; }}", union(), t.0)
+            }
             Term::Ret(Some(t)) => format!("return t{};", t.0),
             Term::Ret(None) => "return;".to_string(),
             Term::Jmp(b) => format!("goto b{};", b.0),
@@ -159,6 +233,7 @@ fn func(out: &mut String, p: &Program, f: &Func) {
                 format!("if (t{}) goto b{}; else goto b{};", cond.0, then.0, els.0)
             }
             Term::Trap(Trap::DivZero) => "vzrt_trap_div();".to_string(),
+            Term::Trap(Trap::Unwrap { err }) => format!("vzrt_trap_unwrap(t{});", err.0),
             Term::Trap(Trap::Index { index, len }) => {
                 format!("vzrt_trap_index(t{}, t{});", index.0, len.0)
             }
@@ -268,7 +343,8 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
         Inst::Cast { dst, src } => {
             let (d, s) = (dst.0, src.0);
             let (from, to) = (f.temps[s], f.temps[d]);
-            if let Type::Ptr(_) = to {
+            // A pointer gaining `const`, and an error going to a wider set, keep their bits.
+            if let Type::Ptr(_) | Type::Error(_) = to {
                 format!("t{d} = t{s};")
             } else if let Type::Slice(_) = to {
                 // Two slice types are two C structs, even when one only adds `const`.
@@ -283,13 +359,47 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
                 format!("t{d} = ({})({})t{s};", ctype(to), unsigned_ctype(to))
             }
         }
-        Inst::Call { dst, func, args } => {
+        Inst::Call {
+            dst,
+            func,
+            args,
+            err,
+        } => {
             let args: Vec<String> = args.iter().map(|a| format!("t{}", a.0)).collect();
             let call = format!("vz_{func}({})", args.join(", "));
-            match dst {
-                Some(d) => format!("t{} = {call};", d.0),
-                None => format!("{call};"),
+            match (dst, err) {
+                (Some(d), None) => format!("t{} = {call};", d.0),
+                (None, None) => format!("{call};"),
+                (Some(d), Some(e)) => {
+                    let union = union_name(f.temps[d.0]);
+                    format!(
+                        "{{ {union} r = {call}; t{} = r.err; t{} = r.val; }}",
+                        e.0, d.0
+                    )
+                }
+                (None, Some(e)) => format!("t{} = {call}.err;", e.0),
             }
+        }
+        Inst::Overflows { op, dst, lhs, rhs } => {
+            let (d, l, r) = (dst.0, lhs.0, rhs.0);
+            let ty = f.temps[l];
+            let builtin = match op {
+                BinOp::Add => "add",
+                BinOp::Sub => "sub",
+                BinOp::Mul => "mul",
+                BinOp::Div => {
+                    let (min, _) = ty.range().expect("only integers overflow");
+                    let (min, minus_one) =
+                        (literal(ty, Value::Int(min)), literal(ty, Value::Int(-1)));
+                    return format!("t{d} = t{r} == {minus_one} && t{l} == {min};");
+                }
+                _ => unreachable!("only + - * and / overflow"),
+            };
+            // Compiler builtins, not libc, so they work freestanding.
+            format!(
+                "t{d} = __builtin_{builtin}_overflow(t{l}, t{r}, &({}){{0}});",
+                ctype(ty)
+            )
         }
         Inst::Debug { src } => {
             let t = src.0;
@@ -313,6 +423,7 @@ fn print(p: &Program, ty: Type, value: &str) -> String {
             format!("{name}({value});")
         }
         Type::Ptr(_) => format!("vzrt_debug_ptr((uintptr_t){value});"),
+        Type::Error(_) => format!("vzrt_debug_error({value});"),
         ty if ty.is_signed() => format!("vzrt_debug_i64((int64_t){value});"),
         _ => format!("vzrt_debug_u64((uint64_t){value});"),
     }
@@ -719,6 +830,8 @@ fn ctype(ty: Type) -> &'static str {
         Type::F32 => "float",
         Type::F64 => "double",
         Type::Void => "void",
+        // An error is its code.
+        Type::Error(_) => "uint16_t",
         Type::Named(_)
         | Type::Enum(_)
         | Type::Struct(_)

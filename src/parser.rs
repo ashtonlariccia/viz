@@ -1,7 +1,7 @@
 use crate::ast::{
-    Arm, ArrayExpr, BinOp, Enum, Expr, ExprKind, Field, FieldInit, Func, Global, Ident, Param,
-    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Type, TypeName, UnaryOp,
-    Use, UseItems, UsePath, Variant, intern,
+    Arm, ArrayExpr, BinOp, CatchBody, CatchKind, Enum, ErrorDef, ErrorSet, Expr, ExprKind, Fails,
+    Field, FieldInit, Func, Global, Ident, Param, Pattern, PatternKind, Pointer, Program, Slice,
+    Stmt, StmtKind, Struct, Type, TypeName, UnaryOp, Use, UseItems, UsePath, Variant, intern,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::unescape;
@@ -25,6 +25,7 @@ pub fn parse(
         program,
         module,
         closers: closers(tokens),
+        try_end: None,
     };
     let mut declared = false;
     while p.peek() != TokenKind::Eof {
@@ -55,11 +56,12 @@ pub fn parse(
             TokenKind::Const => p.global(is_pub).map(|g| p.program.globals.push(g)),
             TokenKind::Enum => p.enum_decl(is_pub).map(|e| p.program.enums.push(e)),
             TokenKind::Struct => p.struct_decl(is_pub).map(|s| p.program.structs.push(s)),
+            TokenKind::Error => p.error_decl(is_pub).map(|e| p.program.errors.push(e)),
             TokenKind::Use => Err(p.error_here("'use' cannot be pub")),
-            _ if is_pub => Err(p.error_here("expected 'fn', 'const', 'enum' or 'struct'")),
-            _ => {
-                Err(p.error_here("expected 'use', 'pub', 'fn', 'run', 'const', 'enum' or 'struct'"))
-            }
+            _ if is_pub => Err(p.error_here("expected 'fn', 'const', 'enum', 'struct' or 'error'")),
+            _ => Err(p.error_here(
+                "expected 'use', 'pub', 'fn', 'run', 'const', 'enum', 'struct' or 'error'",
+            )),
         };
         if let Err(e) = item {
             p.diags.push(e);
@@ -80,6 +82,8 @@ struct Parser<'a> {
     module: usize,
     /// For each `(`, `[` or `{` token, the index of the token that closes it, if one does.
     closers: Vec<Option<usize>>,
+    /// The token right after the last `try` expression, where its operand stopped.
+    try_end: Option<usize>,
 }
 
 /// For each `(`, `[` or `{` token, the index of the token that closes it. A closer that doesn't
@@ -123,6 +127,7 @@ fn starts_item(kind: TokenKind) -> bool {
             | TokenKind::Run
             | TokenKind::Enum
             | TokenKind::Struct
+            | TokenKind::Error
             | TokenKind::Use
             | TokenKind::Pub
     )
@@ -247,6 +252,7 @@ impl Parser<'_> {
             }
         }
         self.expect(TokenKind::Arrow, "'->'")?;
+        let fails = self.error_sets()?;
         let (ret, ret_span) = self.ty()?;
         let (body, end) = self.block()?;
         Ok(Func {
@@ -257,6 +263,7 @@ impl Parser<'_> {
             params,
             ret,
             ret_span,
+            fails,
             body,
             end,
         })
@@ -346,8 +353,83 @@ impl Parser<'_> {
         Ok(())
     }
 
+    /// The error part of a return type, `!` or `A | B !`, if there is one.
+    fn error_sets(&mut self) -> Result<Option<Fails>, Diagnostic> {
+        if self.peek() == TokenKind::Bang {
+            let span = self.next().span;
+            return Ok(Some(Fails {
+                span,
+                sets: Vec::new(),
+            }));
+        }
+        let ahead = self.tokens[self.pos..]
+            .iter()
+            .position(|t| !matches!(t.kind, TokenKind::Ident | TokenKind::ColonColon));
+        let after = ahead.map(|n| self.tokens[self.pos + n].kind);
+        if self.peek() != TokenKind::Ident
+            || !matches!(after, Some(TokenKind::Bang | TokenKind::Pipe))
+        {
+            return Ok(None);
+        }
+        let sets = self.set_names()?;
+        let span = self.expect(TokenKind::Bang, "'!'")?.span;
+        Ok(Some(Fails { span, sets }))
+    }
+
+    /// `A | B | ...`: error set names, each a `Type::Named`, and their spans.
+    fn set_names(&mut self) -> Result<Vec<(Type, Span)>, Diagnostic> {
+        let mut sets = Vec::new();
+        loop {
+            let path = self.path()?;
+            let span = path_span(&path);
+            sets.push((self.type_name(path), span));
+            if self.peek() != TokenKind::Pipe {
+                return Ok(sets);
+            }
+            self.next();
+        }
+    }
+
+    /// `error Name { Variant, ... }` or `error Name = A | B;`.
+    fn error_decl(&mut self, is_pub: bool) -> Result<ErrorSet, Diagnostic> {
+        self.next();
+        let name = self.ident("error set name")?;
+        let def = if self.peek() == TokenKind::Eq {
+            self.next();
+            let sets = self.set_names()?;
+            self.semi()?;
+            ErrorDef::Union(sets)
+        } else {
+            self.expect(TokenKind::LBrace, "'{' or '='")?;
+            let mut variants = Vec::new();
+            while self.peek() != TokenKind::RBrace {
+                variants.push(self.ident("variant name")?);
+                self.arm_separator()?;
+            }
+            self.next();
+            ErrorDef::Variants(variants)
+        };
+        Ok(ErrorSet {
+            module: self.module,
+            is_pub,
+            name,
+            def,
+        })
+    }
+
     fn ty(&mut self) -> Result<(Type, Span), Diagnostic> {
+        let (ty, span) = self.ty_part()?;
+        if self.peek() == TokenKind::Bang {
+            return Err(self.error_here("an error union is only allowed as a return type"));
+        }
+        Ok((ty, span))
+    }
+
+    fn ty_part(&mut self) -> Result<(Type, Span), Diagnostic> {
         let t = self.tokens[self.pos];
+        if t.kind == TokenKind::Bang {
+            return Err(self.error_here("an error union is only allowed as a return type"));
+        }
         if t.kind == TokenKind::Star {
             self.next();
             let is_const = self.peek() == TokenKind::Const;
@@ -695,9 +777,23 @@ impl Parser<'_> {
             _ => {
                 let e = self.expr()?;
                 if e.is_place() && self.at_assign_op() {
-                    return self.assignment_rest(e);
+                    return self.assignment_rest(e, None);
                 }
-                if !matches!(e.kind, ExprKind::Call { .. } | ExprKind::Builtin { .. }) {
+                if let ExprKind::Try { operand } = &e.kind
+                    && operand.is_place()
+                    && self.at_assign_op()
+                {
+                    let start = e.span.start;
+                    let ExprKind::Try { operand } = e.kind else {
+                        unreachable!("matched above")
+                    };
+                    let try_span = Span {
+                        start,
+                        end: start + "try".len(),
+                    };
+                    return self.assignment_rest(*operand, Some(try_span));
+                }
+                if !e.is_call() {
                     return Err(Diagnostic::error(
                         e.span,
                         "expression statement must be a call",
@@ -719,15 +815,24 @@ impl Parser<'_> {
         if !target.is_place() || !self.at_assign_op() {
             return Err(Diagnostic::error(start, "expected assignment"));
         }
-        self.assignment_rest(target)
+        self.assignment_rest(target, None)
     }
 
     /// The `=` or `op=` and the value after an assignment's target.
-    fn assignment_rest(&mut self, target: Expr) -> Result<StmtKind, Diagnostic> {
+    fn assignment_rest(
+        &mut self,
+        target: Expr,
+        try_span: Option<Span>,
+    ) -> Result<StmtKind, Diagnostic> {
         let t = self.next();
         let op = compound_op(t.kind).map(|op| (op, t.span));
         let value = self.expr()?;
-        Ok(StmtKind::Assign { target, op, value })
+        Ok(StmtKind::Assign {
+            target,
+            op,
+            value,
+            try_span,
+        })
     }
 
     fn if_stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -922,6 +1027,7 @@ impl Parser<'_> {
                     span: lo.span,
                     kind: PatternKind::Value(lo),
                     interval: None,
+                    errors: Vec::new(),
                 });
             }
         };
@@ -935,6 +1041,7 @@ impl Parser<'_> {
             kind: PatternKind::Range { lo, hi, inclusive },
             span,
             interval: None,
+            errors: Vec::new(),
         })
     }
 
@@ -973,8 +1080,83 @@ impl Parser<'_> {
         Ok(cond)
     }
 
+    /// `catch` binds looser than everything else, and chains to the left.
     fn expr(&mut self) -> Result<Expr, Diagnostic> {
-        self.binary(1)
+        let mut e = self.binary(1)?;
+        while self.peek() == TokenKind::Catch {
+            if self.try_end == Some(self.pos) {
+                let message =
+                    "'try' reaches this 'catch': write '(try a) catch b' or 'try (a catch b)'";
+                return Err(self.error_here(message));
+            }
+            let span = self.next().span;
+            let handler = match self.peek() {
+                TokenKind::LBrace => CatchKind::Arms(self.catch_arms()?),
+                TokenKind::LParen => {
+                    self.next();
+                    let name = self.ident("name")?;
+                    self.expect(TokenKind::RParen, "')'")?;
+                    let open = self.tokens[self.pos].span;
+                    let (body, _) = self.block()?;
+                    CatchKind::Named { name, body, open }
+                }
+                TokenKind::Return | TokenKind::Break | TokenKind::Continue => {
+                    let span = self.tokens[self.pos].span;
+                    let kind = self.simple_stmt()?;
+                    CatchKind::Leave(Box::new(Stmt { kind, span }))
+                }
+                _ => CatchKind::Value(Box::new(self.binary(1)?)),
+            };
+            let span_all = Span {
+                start: e.span.start,
+                end: self.tokens[self.pos - 1].span.end,
+            };
+            let kind = ExprKind::Catch {
+                operand: Box::new(e),
+                handler: Box::new(handler),
+                span,
+            };
+            e = Expr::new(kind, span_all);
+        }
+        Ok(e)
+    }
+
+    /// `{ patterns => body, ... }` after `catch`.
+    fn catch_arms(&mut self) -> Result<Vec<Arm<CatchBody>>, Diagnostic> {
+        self.next();
+        let mut arms = Vec::new();
+        while self.peek() != TokenKind::RBrace {
+            let (patterns, span) = self.arm_patterns()?;
+            self.expect(TokenKind::FatArrow, "'=>'")?;
+            let body = match self.peek() {
+                TokenKind::LBrace => {
+                    let open = self.tokens[self.pos].span;
+                    let (body, _) = self.block()?;
+                    if self.peek() == TokenKind::Comma {
+                        self.next();
+                    }
+                    CatchBody::Block(body, open)
+                }
+                TokenKind::Return | TokenKind::Break | TokenKind::Continue => {
+                    let span = self.tokens[self.pos].span;
+                    let kind = self.simple_stmt()?;
+                    self.arm_separator()?;
+                    CatchBody::Leave(Box::new(Stmt { kind, span }))
+                }
+                _ => {
+                    let e = self.expr()?;
+                    self.arm_separator()?;
+                    CatchBody::Expr(e)
+                }
+            };
+            arms.push(Arm {
+                patterns,
+                span,
+                body,
+            });
+        }
+        self.next();
+        Ok(arms)
     }
 
     /// Precedence climbing over the binary levels; `cast` handles the tighter ones.
@@ -1047,8 +1229,8 @@ impl Parser<'_> {
         Ok(Expr::new(kind, span))
     }
 
-    /// A primary expression or a dereference, then any `.field`s, `.len()`s, `.ptr()`s, and
-    /// `[...]`s, which bind tighter than unary operators.
+    /// A primary expression or a dereference, then any `.field`s, `.len()`s, `.ptr()`s, `[...]`s
+    /// and postfix `!`s, which bind tighter than unary operators.
     fn postfix(&mut self) -> Result<Expr, Diagnostic> {
         let mut e = if self.peek() == TokenKind::Star {
             self.deref()?
@@ -1087,6 +1269,13 @@ impl Parser<'_> {
                     }
                 }
                 TokenKind::LBracket => self.index(e)?,
+                TokenKind::Bang => {
+                    let end = self.next().span.end;
+                    let kind = ExprKind::Unwrap {
+                        operand: Box::new(e),
+                    };
+                    Expr::new(kind, Span { start, end })
+                }
                 _ => return Ok(e),
             };
         }
@@ -1286,8 +1475,9 @@ impl Parser<'_> {
                 let cond = self.condition()?;
                 let then = self.expr()?;
                 self.expect(TokenKind::Else, "'else'")?;
-                // A full expression, so `else` extends as far right as possible.
-                let els = self.expr()?;
+                // Every binary level, so `else` extends as far right as possible, but not over a
+                // `catch`, which takes the whole `if` to its left.
+                let els = self.binary(1)?;
                 let span = Span {
                     start: t.span.start,
                     end: els.span.end,
@@ -1296,6 +1486,20 @@ impl Parser<'_> {
                     cond: Box::new(cond),
                     then: Box::new(then),
                     els: Box::new(els),
+                };
+                return Ok(Expr::new(kind, span));
+            }
+            // Like `else`: as far right as possible, short of a `catch`.
+            TokenKind::Try => {
+                self.next();
+                let operand = self.binary(1)?;
+                self.try_end = Some(self.pos);
+                let span = Span {
+                    start: t.span.start,
+                    end: operand.span.end,
+                };
+                let kind = ExprKind::Try {
+                    operand: Box::new(operand),
                 };
                 return Ok(Expr::new(kind, span));
             }
@@ -1445,6 +1649,22 @@ mod tests {
                 format!("[{}]", elems.join(" "))
             }
             ExprKind::ArrayFill(value) => format!("[{} ..]", show(value)),
+            ExprKind::If { cond, then, els } => {
+                format!("(if {} {} {})", show(cond), show(then), show(els))
+            }
+            ExprKind::Try { operand } => format!("(try {})", show(operand)),
+            ExprKind::Unwrap { operand } => format!("(unwrap {})", show(operand)),
+            ExprKind::Catch {
+                operand, handler, ..
+            } => {
+                let handler = match &**handler {
+                    CatchKind::Value(v) => show(v),
+                    CatchKind::Leave(_) => "leave".to_string(),
+                    CatchKind::Arms(arms) => format!("{} arms", arms.len()),
+                    CatchKind::Named { name, .. } => format!("({})", name.name),
+                };
+                format!("(catch {} {handler})", show(operand))
+            }
             _ => unreachable!("not used in these tests"),
         }
     }
@@ -1556,6 +1776,45 @@ mod tests {
         assert_eq!(expr("s.len"), "(. s len)");
         assert_eq!(expr("s.ptr()"), "(ptr s)");
         assert_eq!(expr("s.ptr"), "(. s ptr)");
+    }
+
+    #[test]
+    fn try_reaches_right() {
+        assert_eq!(expr("try a[i] + b[j]"), "(try (+ (index a i) (index b j)))");
+        assert_eq!(
+            expr("(try a[i]) + b[j]"),
+            "(+ (try (index a i)) (index b j))"
+        );
+        assert_eq!(expr("a * try b + c"), "(* a (try (+ b c)))");
+        assert_eq!(expr("try f(try g())"), "(try f((try g())))");
+    }
+
+    #[test]
+    fn catch_takes_the_left() {
+        assert_eq!(expr("a[i] + b catch 0"), "(catch (+ (index a i) b) 0)");
+        assert_eq!(expr("x == f() catch y"), "(catch (== x f()) y)");
+        assert_eq!(expr("f() catch g() catch 0"), "(catch (catch f() g()) 0)");
+        assert_eq!(expr("f() catch 1 + 2"), "(catch f() (+ 1 2))");
+        assert_eq!(
+            expr("if (c) f() else g() catch 0"),
+            "(catch (if c f() g()) 0)"
+        );
+        assert_eq!(expr("(try f()) catch 0"), "(catch (try f()) 0)");
+        assert_eq!(expr("try (f() catch 0)"), "(try (catch f() 0))");
+        assert_eq!(expr("f() catch (e) { return e; }"), "(catch f() (e))");
+        assert_eq!(expr("f() catch { else => 1 }"), "(catch f() 1 arms)");
+        assert_eq!(expr("f() catch return 1"), "(catch f() leave)");
+    }
+
+    #[test]
+    fn unwrap_binds_like_fields() {
+        assert_eq!(expr("f()!"), "(unwrap f())");
+        assert_eq!(expr("f()!.x"), "(. (unwrap f()) x)");
+        assert_eq!(expr("f()![0]"), "(index (unwrap f()) 0)");
+        assert_eq!(expr("-f()!"), "(- (unwrap f()))");
+        assert_eq!(expr("!f()!"), "(! (unwrap f()))");
+        assert_eq!(expr("*f()!"), "(unwrap (deref f()))");
+        assert_eq!(expr("f()!= x"), "(!= f() x)");
     }
 
     #[test]

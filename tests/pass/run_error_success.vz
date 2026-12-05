@@ -1,0 +1,14 @@
+// expect: 3
+// An error union `run` that succeeds exits with its value.
+error FileError { NotFound }
+
+fn open(n: u8) -> !u8 {
+    if (n == 0) {
+        return FileError::NotFound;
+    }
+    return n;
+}
+
+run main() -> FileError!u8 {
+    return try open(3);
+}

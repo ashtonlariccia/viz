@@ -1,0 +1,12 @@
+// error: 9:27
+// error: 10:20
+fn plain(n: u8) -> u8 {
+    return n;
+}
+
+run main() -> u8 {
+    const x: u8 = 1;
+    const a: u8 = plain(x)!;
+    const b: u8 = x!;
+    return a + b;
+}

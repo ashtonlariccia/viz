@@ -1,0 +1,26 @@
+// error: 15:12
+// warning: 18:16
+// warning: 20:12
+// error: 20:18
+error Bad { Input }
+
+fn check(n: u8) -> !u8 {
+    if (n == 0) {
+        return Bad::Input;
+    }
+    return n;
+}
+
+fn plain(n: u8) -> u8 {
+    return try check(n);
+}
+
+fn bounds() -> !i32 {
+    const a: [i32, 3] = [1, 2, 3];
+    return try a[5];
+}
+
+run main() -> u8 {
+    const b: i32 = bounds() catch 0;
+    return plain(1) + b as! u8;
+}

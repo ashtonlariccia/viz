@@ -1,0 +1,21 @@
+// error: 7:20
+// error: 8:16
+// error: 12:15
+// error: 19:12
+error Bad { Input }
+
+const A: i32 = (3) catch 3;
+const B: i32 = try 3;
+const C: Bad = Bad::Input;
+
+struct Holder {
+    n: u8 = 1 catch 2,
+}
+
+run main() -> u8 {
+    @debug(A);
+    @debug(B);
+    @debug(C);
+    @debug(Holder {});
+    return 0;
+}

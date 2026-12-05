@@ -1,0 +1,29 @@
+// error: 16:16
+// error: 18:16
+// error: 22:18
+error FileError { NotFound }
+error NetError { Refused }
+
+fn connect(n: u8) -> !u8 {
+    if (n == 0) {
+        return NetError::Refused;
+    }
+    return n;
+}
+
+fn open(n: u8) -> FileError!u8 {
+    if (n == 0) {
+        return NetError::Refused;
+    }
+    return try connect(n);
+}
+
+fn first(a: [const u8]) -> FileError | NetError!u8 {
+    return try a[0];
+}
+
+run main() -> u8 {
+    const a: u8 = open(1) catch 0;
+    const b: u8 = first("x") catch 0;
+    return a + b;
+}

@@ -1,0 +1,80 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 3
+// stdout: 10
+// stdout: 20
+// stdout: 6
+// stdout: 7
+error ParseError { Empty, BadDigit }
+error RangeError { TooBig }
+
+fn digit(c: u8) -> !u8 {
+    if (c < '0' || c > '9') {
+        return ParseError::BadDigit;
+    }
+    return c - '0';
+}
+
+fn parse(s: [const u8]) -> !u8 {
+    if (s.len() == 0) {
+        return ParseError::Empty;
+    }
+    const first: u8 = s[0];
+    const d: u8 = try digit(first);
+    if (d > 5) {
+        return RangeError::TooBig;
+    }
+    return d;
+}
+
+// Only the errors the chain can produce: no `Fault`, since `s[0]` is outside every `try`.
+fn handle(s: [const u8]) -> u8 {
+    return parse(s) catch {
+        ParseError::Empty => 1,
+        ParseError::BadDigit => 2,
+        RangeError::TooBig => 3,
+    };
+}
+
+// Mutual recursion: both sets are inferred together.
+fn even(n: u8) -> !bool {
+    if (n == 0) {
+        return true;
+    }
+    if (n == 200) {
+        return RangeError::TooBig;
+    }
+    const m: u8 = n - 1;
+    return try odd(m);
+}
+
+fn odd(n: u8) -> !bool {
+    if (n == 0) {
+        return false;
+    }
+    if (n == 100) {
+        return ParseError::Empty;
+    }
+    const m: u8 = n - 1;
+    return try even(m);
+}
+
+fn parity(n: u8) -> u8 {
+    const r: bool = even(n) catch {
+        RangeError::TooBig => { return 10; },
+        ParseError::Empty => { return 20; },
+    };
+    return if (r) 6 else 7;
+}
+
+run main() -> u8 {
+    @debug(handle(""));
+    @debug(handle("x"));
+    @debug(handle("9"));
+    @debug(parity(200));
+    @debug(parity(101));
+    @debug(parity(4));
+    @debug(parity(5));
+    return 0;
+}

@@ -1,0 +1,33 @@
+// expect: 0
+// stdout: 42
+// stdout: 7
+error Bad { Input }
+
+struct Pair {
+    left: u8,
+    right: u8,
+}
+
+fn check(n: u8) -> !u8 {
+    if (n == 0) {
+        return Bad::Input;
+    }
+    return n;
+}
+
+fn pair(n: u8) -> !Pair {
+    return Pair { left: try check(n), right: 7 };
+}
+
+fn touch(n: u8) -> !void {
+    if (n == 0) {
+        return Bad::Input;
+    }
+}
+
+run main() -> u8 {
+    @debug(check(42)!);
+    @debug(pair(1)!.right);
+    touch(3)!;
+    return 0;
+}

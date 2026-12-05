@@ -1,0 +1,22 @@
+// error: 13:32
+// error: 14:36
+error Bad { Input }
+
+fn check(n: u8) -> !u8 {
+    if (n == 0) {
+        return Bad::Input;
+    }
+    return n;
+}
+
+fn f(n: u8) -> !u8 {
+    const a: u8 = try check(n) catch 0;
+    const b: u8 = n + try check(n) catch 0;
+    const c: u8 = (try check(n)) catch 0;
+    const d: u8 = try (check(n) catch 0);
+    return a + b + c + d;
+}
+
+run main() -> u8 {
+    return f(1) catch 0;
+}

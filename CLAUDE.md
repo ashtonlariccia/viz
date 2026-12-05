@@ -9,13 +9,13 @@ the full pipeline end to end.
 - `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, `v0.2.1.md` adds the
   temporary `@debug` builtin on top of that, `v0.3.md` adds casts and floats, `v0.4.md` adds `match`,
   `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, `v0.4.3.md` adds arrays, slices,
-  strings and `undef`, `v0.4.4.md` adds modules and imports, and `v0.4.5.md` adds raw syscalls, `isize`
-  and freestanding binaries.
+  strings and `undef`, `v0.4.4.md` adds modules and imports, `v0.4.5.md` adds raw syscalls, `isize`
+  and freestanding binaries, and `v0.4.6.md` adds the error model.
   They win over this file, over comments, and over your own ideas.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
   Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
   as the code.
-- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2, v0.4.3, v0.4.4 and v0.4.5 specify. Deferred features (see "Deferred and open items" in `v0.md`)
+- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2, v0.4.3, v0.4.4, v0.4.5 and v0.4.6 specify. Deferred features (see "Deferred and open items" in `v0.md`)
   get no code, stubs, or keywords. No speculative generality.
 - `README.md` describes the current language. Whenever a version lands, update its current version,
   feature list, specs table and example in the same change.
@@ -69,7 +69,8 @@ src/
   ir.rs         IR types
   lower.rs      AST → IR
   codegen_c.rs  IR → C source
-  runtime.c     the C runtime emitted into every program: _start, syscalls, traps, @debug output
+  runtime.c     the C runtime emitted into every program: _start, syscalls, traps, the
+                unhandled-error hook, @debug output
 tests/
   pass/         programs that must compile and exit with a given code
   fail/         programs that must be rejected at a given location

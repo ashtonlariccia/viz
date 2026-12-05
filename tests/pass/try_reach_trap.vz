@@ -1,0 +1,15 @@
+// trap: index out of bounds: index 2, length 2
+// stdout: 3
+// The parentheses limit `try` to `a[i]`, so `b[j]` is bare and traps.
+
+fn first(a: [const u8], i: usize, b: [const u8], j: usize) -> !void {
+    @debug(try a[i]);
+    @debug((try a[i]) + b[j]);
+}
+
+run main() -> u8 {
+    const a: [u8, 2] = [3, 200];
+    const b: [u8, 2] = [4, 100];
+    first(a[..], 0, b[..], 2) catch (e) { @debug(e); };
+    return 0;
+}

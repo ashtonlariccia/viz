@@ -16,6 +16,9 @@ pub struct Program {
     pub global_names: Vec<String>,
     pub enums: Vec<Enum>,
     pub structs: Vec<Struct>,
+    pub errors: Vec<ErrorSet>,
+    /// Each error variant's name, `Set::Variant`, at its code minus 1. Set by sema.
+    pub error_names: Vec<String>,
     /// Each type name the source writes, indexed by `Type::Named`.
     pub type_names: Vec<TypeName>,
     /// Every pointer type the program uses, each once, indexed by `Type::Ptr`.
@@ -121,6 +124,11 @@ pub struct Field {
     pub fill: Option<Value>,
 }
 
+/// The codes of the `Fault` errors, which come before every other error's.
+pub const OUT_OF_BOUNDS: u16 = 1;
+pub const DIV_BY_ZERO: u16 = 2;
+pub const OVERFLOW: u16 = 3;
+
 /// The value an uninitialized `var` or omitted field of type `ty` starts with, or `None` if it
 /// must be initialized. Reads the fills sema sets.
 pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> Option<Value> {
@@ -136,7 +144,7 @@ pub fn fill(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) -> O
             .map(|v| Value::Fill(Box::new(v), arrays[k].len)),
         Type::Slice(_) => Some(Value::Slice(ConstSlice::Empty)),
         Type::F32 | Type::F64 => Some(Value::Float(0.0)),
-        Type::Void | Type::Named(_) | Type::Ptr(_) | Type::ArrayExpr(_) => None,
+        Type::Void | Type::Named(_) | Type::Ptr(_) | Type::ArrayExpr(_) | Type::Error(_) => None,
         _ => Some(Value::Int(0)),
     }
 }
@@ -158,9 +166,34 @@ pub struct Func {
     pub params: Vec<Param>,
     pub ret: Type,
     pub ret_span: Span,
+    /// Set if the return type is an error union, `!ret` or `E!ret`.
+    pub fails: Option<Fails>,
     pub body: Vec<Stmt>,
     /// The closing brace.
     pub end: Span,
+}
+
+/// The error part of an error union return type.
+pub struct Fails {
+    /// The `!`.
+    pub span: Span,
+    /// The sets written before the `!`, each a `Type::Named` and its span. Empty if the set is
+    /// inferred.
+    pub sets: Vec<(Type, Span)>,
+}
+
+/// `error Name { A, B }` or `error Name = A | B;`.
+pub struct ErrorSet {
+    pub module: usize,
+    pub is_pub: bool,
+    pub name: Ident,
+    pub def: ErrorDef,
+}
+
+pub enum ErrorDef {
+    Variants(Vec<Ident>),
+    /// The sets combined, each a `Type::Named` and its span.
+    Union(Vec<(Type, Span)>),
 }
 
 pub struct Param {
@@ -196,6 +229,8 @@ pub enum StmtKind {
         target: Expr,
         op: Option<(BinOp, Span)>,
         value: Expr,
+        /// The `try` of `try target op= value`.
+        try_span: Option<Span>,
     },
     Return(Option<Expr>),
     /// `if (c) {} else if (c) {} else {}`: one condition and body per `if`, then the `else` body.
@@ -233,6 +268,8 @@ pub struct Pattern {
     pub span: Span,
     /// The closed interval of values the pattern matches, set by sema. Bools are 0 and 1.
     pub interval: Option<(i128, i128)>,
+    /// The codes of the errors the pattern matches, for a pattern on errors. Set by sema.
+    pub errors: Vec<u16>,
 }
 
 pub enum PatternKind {
@@ -261,6 +298,18 @@ impl Expr {
             span,
             ty: None,
             value: None,
+        }
+    }
+
+    /// Whether the expression can be a statement: a call, or a call under `try`, `catch` or
+    /// postfix `!`.
+    pub fn is_call(&self) -> bool {
+        match &self.kind {
+            ExprKind::Call { .. } | ExprKind::Builtin { .. } => true,
+            ExprKind::Try { operand }
+            | ExprKind::Unwrap { operand }
+            | ExprKind::Catch { operand, .. } => operand.is_call(),
+            _ => false,
         }
     }
 
@@ -426,6 +475,45 @@ pub enum ExprKind {
     Ptr {
         base: Box<Expr>,
     },
+    /// `try operand`.
+    Try {
+        operand: Box<Expr>,
+    },
+    /// `operand catch ...`. `span` is the `catch`.
+    Catch {
+        operand: Box<Expr>,
+        handler: Box<CatchKind>,
+        span: Span,
+    },
+    /// `operand!`.
+    Unwrap {
+        operand: Box<Expr>,
+    },
+}
+
+/// What follows `catch`.
+pub enum CatchKind {
+    /// `catch value`.
+    Value(Box<Expr>),
+    /// `catch return ...`, `catch break` or `catch continue`.
+    Leave(Box<Stmt>),
+    /// `catch { arms }`.
+    Arms(Vec<Arm<CatchBody>>),
+    /// `catch (name) { body }`, and the body's opening brace.
+    Named {
+        name: Ident,
+        body: Vec<Stmt>,
+        open: Span,
+    },
+}
+
+/// The body of a `catch` arm.
+pub enum CatchBody {
+    Expr(Expr),
+    /// `return ...`, `break` or `continue`.
+    Leave(Box<Stmt>),
+    /// A block, and its opening brace.
+    Block(Vec<Stmt>, Span),
 }
 
 pub struct FieldInit {
@@ -526,6 +614,9 @@ pub enum Type {
     /// An array type as written, an index into `Program::array_exprs`. Sema resolves it to
     /// `Array`, and one that stays `ArrayExpr` was already reported.
     ArrayExpr(usize),
+    /// An error set, by sema's index: `Fault`, then each declared set in `Program::errors`
+    /// order, then the sets sema makes itself.
+    Error(usize),
 }
 
 /// `*to`, or `*const to`.
@@ -596,7 +687,8 @@ impl Type {
             | Type::Ptr(_)
             | Type::Array(_)
             | Type::Slice(_)
-            | Type::ArrayExpr(_) => return None,
+            | Type::ArrayExpr(_)
+            | Type::Error(_) => return None,
         })
     }
 
@@ -639,7 +731,8 @@ impl fmt::Display for Type {
             | Type::Ptr(_)
             | Type::Array(_)
             | Type::Slice(_)
-            | Type::ArrayExpr(_) => {
+            | Type::ArrayExpr(_)
+            | Type::Error(_) => {
                 unreachable!("sema names user types itself")
             }
         })

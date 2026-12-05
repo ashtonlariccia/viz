@@ -1,0 +1,32 @@
+// expect: 0
+// stdout: FileError::NotFound
+// stdout: 2
+// stdout: Mine::Lost
+use "./io.vz";
+use "./io.vz"::FileError;
+
+error Mine { Lost }
+error Any = FileError | Mine;
+
+fn either(n: u8) -> !u8 {
+    if (n == 9) {
+        return Mine::Lost;
+    }
+    return try io::open(n);
+}
+
+run main() -> u8 {
+    const e: io::FileError = io::FileError::NotFound;
+    @debug(e);
+    const n: u8 = io::open(1) catch {
+        FileError::NotFound => 1,
+        io::FileError::Denied => 2,
+    };
+    @debug(n);
+    const m: u8 = either(9) catch (err) {
+        const any: Any = err;
+        @debug(any);
+        return 0;
+    };
+    return m;
+}

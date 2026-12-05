@@ -1,0 +1,16 @@
+// error: 6:15
+// error: 10:12
+error Bad { Input }
+
+struct Holder {
+    value: Bad!u8,
+}
+
+fn f() -> u8 {
+    var x: !u8 = 1;
+    return x;
+}
+
+run main() -> u8 {
+    return 0;
+}

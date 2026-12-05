@@ -1,0 +1,18 @@
+// expect: 1
+// stdout: 1
+// stderr: error: FileError::NotFound
+error FileError { NotFound }
+
+fn open(n: u8) -> !u8 {
+    if (n == 0) {
+        return FileError::NotFound;
+    }
+    return n;
+}
+
+run main() -> !u8 {
+    @debug(try open(1));
+    const fd: u8 = try open(0);
+    @debug(fd);
+    return 0;
+}

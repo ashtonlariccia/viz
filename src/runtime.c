@@ -166,6 +166,32 @@ _Noreturn static void vzrt_trap_slice(size_t lo, size_t hi, size_t len, int incl
     vzrt_trap(buf, (size_t)(p - buf));
 }
 
+/* The name of the error with the code, `Set::Variant`, and its length in n. Defined by the
+   generated code. */
+static const char *vzrt_error_name(uint16_t code, size_t *n);
+
+/* Postfix `!` on a call that failed. */
+_Noreturn static void vzrt_trap_unwrap(uint16_t code) {
+    static const char what[] = VZRT_TRAP "unwrapped error ";
+    size_t n;
+    const char *name = vzrt_error_name(code, &n);
+    vzrt_write(2, what, sizeof what - 1);
+    vzrt_write(2, name, n);
+    vzrt_trap("\n", 1);
+}
+
+/* The unhandled-error hook: an error escaped `run`. On Linux it writes "error: <name>" to
+   stderr and exits with 1. */
+_Noreturn static void vzrt_unhandled(uint16_t code) {
+    size_t n;
+    const char *name = vzrt_error_name(code, &n);
+    vzrt_write(2, "error: ", 7);
+    vzrt_write(2, name, n);
+    vzrt_write(2, "\n", 1);
+    vzrt_syscall(231, 1, 0, 0, 0, 0, 0);
+    __builtin_unreachable();
+}
+
 /* What an empty slice points at. C makes NULL + 0 undefined, and slicing an empty slice does
    exactly that. */
 static max_align_t vzrt_empty;
@@ -191,6 +217,13 @@ static void vzrt_debug_i64(int64_t v) {
         *--start = '-';
     }
     vzrt_out(start, (size_t)(buf + sizeof buf - start));
+}
+
+/* An error prints its qualified name, `Set::Variant`. */
+static void vzrt_debug_error(uint16_t code) {
+    size_t n;
+    const char *name = vzrt_error_name(code, &n);
+    vzrt_out(name, n);
 }
 
 /* Lowercase hex with a 0x prefix. */

@@ -96,6 +96,7 @@ fn run_test(test: &Path, pass: bool, dir: &Path) -> Result<(), String> {
     let mut trap = false;
     let mut trap_message = None;
     let mut stdout = None;
+    let mut run_stderr_want = None;
     let mut want = Vec::new();
     for line in src.lines() {
         let Some(header) = line.strip_prefix("//") else {
@@ -114,6 +115,10 @@ fn run_test(test: &Path, pass: bool, dir: &Path) -> Result<(), String> {
             let out: &mut String = stdout.get_or_insert_default();
             out.push_str(line.trim());
             out.push('\n');
+        } else if let Some(line) = header.strip_prefix("stderr:") {
+            let err: &mut String = run_stderr_want.get_or_insert_default();
+            err.push_str(line.trim());
+            err.push('\n');
         } else if let Some(at) = header.strip_prefix("error:") {
             want.push(format!("error {}", at.trim()));
         } else if let Some(at) = header.strip_prefix("warning:") {
@@ -123,11 +128,17 @@ fn run_test(test: &Path, pass: bool, dir: &Path) -> Result<(), String> {
         }
     }
     let expects_error = want.iter().any(|w| w.starts_with("error "));
-    if pass && (exit_code.is_some() == trap || expects_error) {
-        return Err("pass test needs exactly one of 'expect:' or 'trap', and no 'error:'".into());
+    if pass && (exit_code.is_some() == trap || expects_error || trap && run_stderr_want.is_some()) {
+        return Err(
+            "pass test needs exactly one of 'expect:' or 'trap', no 'error:', and no 'stderr:' with 'trap'"
+                .into(),
+        );
     }
-    if !pass && (!expects_error || exit_code.is_some() || trap || stdout.is_some()) {
-        return Err("fail test needs 'error:', and no 'expect:', 'trap' or 'stdout:'".into());
+    let run_headers = exit_code.is_some() || trap || stdout.is_some() || run_stderr_want.is_some();
+    if !pass && (!expects_error || run_headers) {
+        return Err(
+            "fail test needs 'error:', and no 'expect:', 'trap', 'stdout:' or 'stderr:'".into(),
+        );
     }
 
     let stem = file.file_stem().unwrap();
@@ -182,6 +193,11 @@ fn run_test(test: &Path, pass: bool, dir: &Path) -> Result<(), String> {
         && run_stdout != want
     {
         return Err(format!("expected stdout {want:?}, got {run_stdout:?}"));
+    }
+    if let Some(want) = run_stderr_want
+        && run_stderr != want
+    {
+        return Err(format!("expected stderr {want:?}, got {run_stderr:?}"));
     }
     Ok(())
 }
@@ -323,7 +339,7 @@ struct Kind {
     global: &'static str,
 }
 
-const KINDS: [Kind; 14] = [
+const KINDS: [Kind; 15] = [
     Kind {
         ty: "i32",
         var: "i",
@@ -384,6 +400,12 @@ const KINDS: [Kind; 14] = [
         local: "csl",
         global: "GSL",
     },
+    Kind {
+        ty: "Oops",
+        var: "er",
+        local: "cer",
+        global: "GR",
+    },
     // Literals, a path of their own: numbers and array literals take their type from context.
     Kind {
         ty: "i32",
@@ -417,7 +439,7 @@ const BINARY: [&str; 13] = [
 const UNARY: [&str; 4] = ["-", "!", "*", "&"];
 const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
 const CASTS: [&str; 2] = ["as", "as!"];
-const TARGETS: [&str; 11] = [
+const TARGETS: [&str; 12] = [
     "i32",
     "u8",
     "isize",
@@ -429,6 +451,7 @@ const TARGETS: [&str; 11] = [
     "*const i32",
     "[i32, 2]",
     "[const i32]",
+    "Oops",
 ];
 
 const MATRIX_DECLS: &str = "\
@@ -443,6 +466,9 @@ const GE: Mode = Mode::Write;
 const GS: Point = Point { x: 1, y: 2 };
 const GA: [i32, 2] = [1, 2];
 const GSL: [const i32] = GA[..];
+error Oops { Bad, Worse }
+const GR: Oops = Oops::Bad;
+fn boom(c: bool) -> !i32 { if (c) { return Oops::Bad; } return 4; }
 ";
 
 const MATRIX_LOCALS: &str = "\
@@ -456,6 +482,7 @@ const MATRIX_LOCALS: &str = "\
     var p: *i32 = &i;
     var a: [i32, 2] = [1, 2];
     var sl: [const i32] = a[..];
+    var er: Oops = Oops::Worse;
     const ci: i32 = 7;
     const cu: u8 = 200;
     const cz: isize = -5;
@@ -466,11 +493,12 @@ const MATRIX_LOCALS: &str = "\
     const cp: *i32 = &i;
     const ca: [i32, 2] = [1, 2];
     const csl: [const i32] = a[..];
+    const cer: Oops = Oops::Bad;
 ";
 
 /// The names `MATRIX_DECLS` declares.
-const DEFS: [&str; 11] = [
-    "Mode", "Point", "GI", "GU", "GZ", "GF", "GB", "GE", "GS", "GA", "GSL",
+const DEFS: [&str; 14] = [
+    "Mode", "Point", "GI", "GU", "GZ", "GF", "GB", "GE", "GS", "GA", "GSL", "Oops", "GR", "boom",
 ];
 
 /// `src` with each name in `DEFS` qualified as `defs::name`.
@@ -526,10 +554,11 @@ run main() -> u8 {
     Ok(())
 }
 
-/// Every operator, and `@syscall_x86_64` with each argument, against every type kind, in four
-/// contexts: runtime operands, folded local consts, an initializer whose declared type is a
-/// hint, and a global const initializer (compound assignment uses the first and second, plus
-/// global consts as targets). Each
+/// Every operator, `@syscall_x86_64` with each argument, and `try`, `catch` and postfix `!`,
+/// against every type kind, in four contexts: runtime operands, folded local consts, an
+/// initializer whose declared type is a hint, and a global const initializer (compound
+/// assignment uses the first and second, plus global consts as targets). `try`, `catch` and `!`
+/// run in a `run` that returns an error union. Each
 /// case must compile and run, or be rejected with diagnostics. Never a panic, a `cc` failure,
 /// or a crash. Returns the number of cases and a description of each bug. If `modular`, the types
 /// and global consts come from another module, named as `defs::Point`.
@@ -601,6 +630,32 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
             "{MATRIX_DECLS}{line}\nrun main() -> u8 {{\n    @debug(R);\n    return 0;\n}}\n"
         );
         programs.push((src, line));
+    }
+    // `boom(false)` succeeds, so a binary that compiles runs to the end.
+    let fallible = |line: &str| {
+        let src = format!(
+            "{MATRIX_DECLS}run main() -> !u8 {{\n{MATRIX_LOCALS}    {line}\n    return 0;\n}}\n"
+        );
+        (src, line.to_string())
+    };
+    for template in ["try ($0)", "($0) catch $0", "($0)!", "boom(false) catch $0"] {
+        for k in &KINDS {
+            let ty = if template.starts_with("boom") {
+                "i32"
+            } else {
+                k.ty
+            };
+            for at in contexts {
+                let e = fill(template, &[k], at);
+                programs.push(fallible(&format!("@debug({e});")));
+                programs.push(fallible(&format!("var r: {ty} = {e}; @debug(r);")));
+            }
+            let line = format!("const R: {ty} = {};", fill(template, &[k], |k| k.global));
+            let src = format!(
+                "{MATRIX_DECLS}{line}\nrun main() -> u8 {{\n    @debug(R);\n    return 0;\n}}\n"
+            );
+            programs.push((src, line));
+        }
     }
     if modular {
         for (src, _) in &mut programs {
