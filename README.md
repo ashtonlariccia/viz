@@ -4,8 +4,8 @@ Viz is a low-level, general-purpose language aiming for a middle ground between 
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a static Linux x86_64
 binary that links no C library.
 
-**Current version: v0.4.8** (allocator primitives: sizes, pointer and memory conversions,
-`defer`). The long-term priority is runtime speed; for now the priority is a small, precise spec.
+**Current version: v0.5**: the language is ready for a standard library. The long-term priority
+is runtime speed; for now the priority is a small, precise spec.
 
 ## Example
 
@@ -165,27 +165,13 @@ run main() -> !void {
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
 Not yet: a standard library (where heap allocators will live, built on the primitives above), and
-calling C. See the specs for what's planned.
+calling C. See the spec for what's planned.
 
-## Specs
+## Spec
 
-The specs are the source of truth, each one layered on the previous:
-
-| File | Adds |
-| --- | --- |
-| [`v0.md`](v0.md) | The core language |
-| [`v0.2.md`](v0.2.md) | Control flow and compound assignment |
-| [`v0.2.1.md`](v0.2.1.md) | The temporary `@debug` builtin |
-| [`v0.3.md`](v0.3.md) | Casts (`as`, `as!`) and floats |
-| [`v0.4.md`](v0.4.md) | `match` |
-| [`v0.4.1.md`](v0.4.1.md) | Enums and structs |
-| [`v0.4.2.md`](v0.4.2.md) | Pointers |
-| [`v0.4.3.md`](v0.4.3.md) | Arrays, slices and strings |
-| [`v0.4.4.md`](v0.4.4.md) | Modules and imports |
-| [`v0.4.5.md`](v0.4.5.md) | Raw syscalls, `.ptr()`, `isize`, freestanding binaries |
-| [`v0.4.6.md`](v0.4.6.md) | The error model: error sets, error unions, `try`, `catch`, postfix `!` |
-| [`v0.4.7.md`](v0.4.7.md) | Generics, generic structs, type aliases, type inference, context parameters |
-| [`v0.4.8.md`](v0.4.8.md) | Allocator primitives: `@sizeof`, `@alignof`, pointer casts, `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`, `errdefer` |
+[`spec.md`](spec.md) is the language reference and the source of truth, organized by topic. The
+milestone specs it consolidates, `v0.md` through `v0.4.8.md`, are kept in
+[`docs/history/`](docs/history/); its appendix lists what each one added.
 
 ## Building
 

@@ -1,26 +1,19 @@
 # Viz — compiler project
 
 Viz is a low-level, general-purpose language. `vzc` is its compiler, written in Rust.
-Source files use `.vz`. The current target is **v0**: the smallest language that exercises
-the full pipeline end to end.
+Source files use `.vz`. The current version is **v0.5**: the language is ready for a standard library.
 
 ## Source of truth
 
-- `v0.md` is the language spec, `v0.2.md` is the v0.2 change on top of it, `v0.2.1.md` adds the
-  temporary `@debug` builtin on top of that, `v0.3.md` adds casts and floats, `v0.4.md` adds `match`,
-  `v0.4.1.md` adds enums and structs, `v0.4.2.md` adds pointers, `v0.4.3.md` adds arrays, slices,
-  strings and `undef`, `v0.4.4.md` adds modules and imports, `v0.4.5.md` adds raw syscalls, `isize`
-  and freestanding binaries, `v0.4.6.md` adds the error model, `v0.4.7.md` adds generics, type
-  inference and context parameters, and `v0.4.8.md` adds allocator primitives (`@sizeof`, `@alignof`,
-  pointer casts, `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`/`errdefer`).
-  They win over this file, over comments, and over your own ideas.
+- `spec.md` is the language reference. It wins over this file, over comments, and over your own ideas.
+- `docs/history/` keeps the milestone specs (`v0.md` through `v0.4.8.md`) that `spec.md` consolidates,
+  unchanged. They record how each feature was designed; where they differ from `spec.md`, `spec.md` wins.
 - If the spec doesn't cover a case, **stop and ask Ashton**. Propose an answer, but don't pick one silently.
-  Once he decides, add it to the spec file it belongs to (`v0.2.md` for v0.2 features) in the same change
-  as the code.
-- Implement only what v0, v0.2, v0.2.1, v0.3, v0.4, v0.4.1, v0.4.2, v0.4.3, v0.4.4, v0.4.5, v0.4.6, v0.4.7 and v0.4.8 specify. Deferred features (see "Deferred and open items" in `v0.md`)
+  Once he decides, add it to `spec.md`, in the section for its topic, in the same change as the code.
+- Implement only what `spec.md` specifies. Deferred features (see "Deferred and open items" in `spec.md`)
   get no code, stubs, or keywords. No speculative generality.
 - `README.md` describes the current language. Whenever a version lands, update its current version,
-  feature list, specs table and example in the same change.
+  feature list, spec links and example in the same change.
 
 ## Versioning
 
@@ -85,7 +78,7 @@ tests/
 ### Rules per phase
 
 - **Lexer/parser:** hand-written, no parser generators. Every token and AST node carries a `Span`.
-- **Parser:** precedence climbing matching the six levels in `v0.md`. Comparisons are non-associative:
+- **Parser:** precedence climbing matching the precedence table in `spec.md`. Comparisons are non-associative:
   `a < b < c` is a parse error, not a type error.
 - **Sema:** collect all top-level declarations first, so functions and global consts can be used before
   they're declared. Evaluate global consts at compile time; detect cycles and overflow there.
@@ -155,7 +148,7 @@ Every feature lands with tests. Each test is a `.vz` file, or a directory of the
 - `cargo test` runs the harness over both folders.
 - Cover the edges the spec names: wrap at every width, `MIN / -1`, divide by zero, out-of-range
   literals, shadowing, naming rules, missing returns, const cycles, const overflow.
-- The example program in `v0.md` (exit code 42) is the first acceptance test.
+- The example program in `docs/history/v0.md` (exit code 42) is the first acceptance test.
 - Every new type kind (arrays, slices, ...) gets added to the operator matrix in the same change.
 
 ## Build order
