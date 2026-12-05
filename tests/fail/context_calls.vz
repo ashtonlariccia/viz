@@ -1,0 +1,23 @@
+// error: 17:12
+// error: 18:12
+// error: 19:12
+// error: 20:12
+// error: 21:19
+// A function with a context group is called with `;` and exactly its context arguments, and one
+// without a group can't be given one.
+fn plain(a: i32) -> i32 {
+    return a;
+}
+
+fn ctx(a: i32; b: i32) -> i32 {
+    return a + b;
+}
+
+run main() -> u8 {
+    @debug(plain(1; 2));
+    @debug(ctx(1, 2));
+    @debug(ctx(1; 2, 3));
+    @debug(ctx(; 2));
+    @debug(ctx(1; true));
+    return 0;
+}

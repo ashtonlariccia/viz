@@ -22,6 +22,8 @@ pub struct Program {
     pub errors: Vec<String>,
     /// Whether `run` returns an error union.
     pub run_fails: bool,
+    /// Whether `run` returns void, so the exit code is 0.
+    pub run_void: bool,
 }
 
 pub struct Enum {

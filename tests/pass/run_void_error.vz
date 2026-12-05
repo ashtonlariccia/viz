@@ -1,0 +1,15 @@
+// expect: 1
+// stderr: error: Boom::Bad
+// An error that escapes a `run` returning `!void` goes to the unhandled-error hook.
+error Boom { Bad }
+
+fn fail(c: bool) -> !void {
+    if (c) {
+        return Boom::Bad;
+    }
+}
+
+run main() -> !void {
+    try fail(false);
+    try fail(true);
+}

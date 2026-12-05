@@ -1,0 +1,19 @@
+// error: 7:16
+// error: 9:24
+// error: 11:11
+// error: 14:12
+// A context group follows one `;` and isn't empty, in a declaration or a call. Type parameters go
+// first in the data group.
+fn empty(a: i32;) -> void {}
+
+fn twice(a: i32; b: i32; c: i32) -> void {}
+
+fn late(; T: type) -> void {}
+
+fn call() -> void {
+    empty(1;);
+}
+
+run main() -> u8 {
+    return 0;
+}

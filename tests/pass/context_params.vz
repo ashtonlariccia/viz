@@ -1,0 +1,41 @@
+// expect: 0
+// stdout: 1
+// stdout: 2
+// stdout: 3
+// stdout: 6
+// stdout: 1
+// stdout: 4
+// stdout: 11
+// Context parameters follow a `;`, in the declaration and in every call. Arguments are evaluated
+// left to right across both groups, and either group may be the only one with arguments.
+struct Arena {
+    used: usize,
+}
+
+fn note(n: i32) -> i32 {
+    @debug(n);
+    return n;
+}
+
+fn take(a: i32, b: i32; arena: *Arena, extra: i32) -> i32 {
+    *arena.used += 1;
+    return a + b + extra;
+}
+
+fn used(; arena: *Arena) -> usize {
+    return *arena.used;
+}
+
+fn keep(T: type, x: T; arena: *Arena) -> T {
+    *arena.used += 10;
+    return x;
+}
+
+run main() -> u8 {
+    var arena: Arena = Arena { used: 0 };
+    @debug(take(note(1), note(2); &arena, note(3)));
+    @debug(used(; &arena));
+    @debug(keep(u8, 4; &arena));
+    @debug(used(; &arena));
+    return 0;
+}

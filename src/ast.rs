@@ -209,7 +209,10 @@ pub struct Func {
     pub name: Ident,
     /// The `type` parameters of a generic function. Empty on its instantiations.
     pub type_params: Vec<Ident>,
+    /// The data parameters, then the context parameters.
     pub params: Vec<Param>,
+    /// Where the context group starts in `params`, if the function has one: `fn f(a: A; c: C)`.
+    pub context: Option<usize>,
     pub ret: Type,
     pub ret_span: Span,
     /// Set if the return type is an error union, `!ret` or `E!ret`.
@@ -451,7 +454,10 @@ pub enum ExprKind {
     Global(usize),
     Call {
         path: Vec<Ident>,
+        /// The type arguments, the data arguments, then the context arguments.
         args: Vec<Expr>,
+        /// Where the context group starts in `args`, if the call has one: `f(a; c)`.
+        context: Option<usize>,
         /// The function called, by index in `Program::funcs`. Set by sema.
         func: Option<usize>,
     },

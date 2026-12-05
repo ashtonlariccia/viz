@@ -1,0 +1,6 @@
+// error: 4:12
+// warning: 4:12
+// `run` takes no parameters, of either kind.
+run main(; a: i32) -> u8 {
+    return 0;
+}

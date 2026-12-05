@@ -1,0 +1,15 @@
+// expect: 0
+// stdout: 5
+// A `run` returning `!void` that succeeds exits with 0.
+error Boom { Bad }
+
+fn half(n: i32) -> !i32 {
+    if (n % 2 != 0) {
+        return Boom::Bad;
+    }
+    return n / 2;
+}
+
+run main() -> !void {
+    @debug(try half(10));
+}

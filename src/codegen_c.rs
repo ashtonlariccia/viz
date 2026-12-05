@@ -96,23 +96,24 @@ pub fn emit(program: &Program) -> String {
     for f in &program.funcs {
         func(&mut out, program, f);
     }
-    if program.run_fails {
-        // An error that escapes `run` goes to the runtime's unhandled-error hook.
-        writeln!(
-            out,
-            "\nuint8_t vzrt_run(void) {{ {} r = vz_{}(); if (r.err) vzrt_unhandled(r.err); return r.val; }}",
-            union_name(Type::U8),
-            program.run
-        )
-        .unwrap();
+    // A void `run` exits with 0. An error that escapes `run` goes to the runtime's
+    // unhandled-error hook.
+    let ret = if program.run_void {
+        Type::Void
     } else {
-        writeln!(
-            out,
-            "\nuint8_t vzrt_run(void) {{ return vz_{}(); }}",
+        Type::U8
+    };
+    let code = if program.run_void { "0" } else { "r.val" };
+    let body = match (program.run_fails, program.run_void) {
+        (true, _) => format!(
+            "{} r = vz_{}(); if (r.err) vzrt_unhandled(r.err); return {code};",
+            union_name(ret),
             program.run
-        )
-        .unwrap();
-    }
+        ),
+        (false, true) => format!("vz_{}(); return 0;", program.run),
+        (false, false) => format!("return vz_{}();", program.run),
+    };
+    writeln!(out, "\nuint8_t vzrt_run(void) {{ {body} }}").unwrap();
     out
 }
 

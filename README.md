@@ -4,8 +4,8 @@ Viz is a low-level, general-purpose language aiming for a middle ground between 
 Its compiler, `vzc`, is written in Rust and compiles `.vz` source through C to a static Linux x86_64
 binary that links no C library.
 
-**Current version: v0.4.6** (error model). The long-term priority is runtime
-speed; for now the priority is a small, precise spec.
+**Current version: v0.4.7** (generics, type inference, context parameters). The long-term
+priority is runtime speed; for now the priority is a small, precise spec.
 
 ## Example
 
@@ -19,25 +19,48 @@ pub struct Item {
     count: i64,
 }
 
+pub struct Audit {
+    changes: u32,
+}
+
 pub error StockError { Empty }
 
 pub fn grow(item: *Item, by: f64) -> void {
     *item.size *= by;                        // (*item).size
 }
 
-pub fn take(item: *Item, n: i64) -> StockError!void {
+pub fn take(item: *Item, n: i64; audit: *Audit) -> StockError!void {
     if (*item.count < n) {
         return StockError::Empty;
     }
     *item.count -= n;
+    *audit.changes += 1;
 }
 
 // main.vz
 use "./inventory.vz" as inv;
-use "./inventory.vz"::{Item, grow, take};
+use "./inventory.vz"::{Item, Audit, grow, take};
 
-fn total(counts: [const i64]) -> !i64 {
-    var sum: i64;
+struct Pair(A: type, B: type) {
+    first: A,
+    second: B,
+}
+
+const COUNT: type = i64;
+
+fn largest(T: type, xs: [const T]) -> T {
+    var best = xs[0];                        // T, checked in each copy
+    var i: usize = 1;
+    while (i < xs.len()) : (i += 1) {
+        if (xs[i] > best) {
+            best = xs[i];
+        }
+    }
+    return best;
+}
+
+fn total(counts: [const COUNT]) -> !COUNT {
+    var sum: COUNT;
     var i: usize;
     while (i < counts.len()) : (i += 1) {
         try sum += counts[i];                // overflow is an error, not a wrap
@@ -45,24 +68,29 @@ fn total(counts: [const i64]) -> !i64 {
     return sum;
 }
 
-run main() -> !u8 {
-    var counts: [i64, 4] = [0, 10, 20, 30];
-    @debug(try total(counts[..]));           // 60
-    var item: Item = Item { count: total(counts[1..])! };
+run main() -> !void {
+    var counts: [COUNT, _] = [0, 10, 20, 30];   // [i64, 4]
+    const sum = try total(counts[..]);       // inferred: i64
+    @debug(largest(i64, counts[..]));        // 30
+    var item: Item = Item { count: sum };
     item.shape = inv::Shape::Square;
     grow(&item, 2.0);
     @debug(item);                            // Item { shape: Square, size: 5.0, count: 60 }
-    take(&item, 100) catch (e) {
+    var audit: Audit = Audit { changes: 0 };
+    take(&item, 100; &audit) catch (e) {
         @debug(e);                           // StockError::Empty
     };
-    try take(&item, 10);                     // an error here would end `run` and be reported
-    @debug(item.count as! f64 * item.size);  // 250.0
-    const label: [const u8] = match (item.shape) {
+    try take(&item, 10; &audit);             // an error here would end `run` and be reported
+    const pair: Pair(u32, f64) = Pair(u32, f64) {
+        first: audit.changes,
+        second: item.count as! f64 * item.size,
+    };
+    @debug(pair);                            // Pair(u32, f64) { first: 1, second: 250.0 }
+    const label = match (item.shape) {
         inv::Shape::Circle => "circle",
         inv::Shape::Square => "square",
     };
     @syscall_x86_64(1, 1, label.ptr(), label.len());   // write(1, ...): square
-    return item.count as! u8;                // exit code 50
 }
 ```
 
@@ -71,8 +99,10 @@ run main() -> !u8 {
 - **Types:** `i8` `i16` `i32` `i64`, `u8` `u16` `u32` `u64`, `isize` and `usize` (32 or 64 bits),
   `f32`, `f64`, `bool`, and `void` for return types.
 - **Declarations:** functions with explicit return types, called in any order; one `run` entry point
-  whose `u8` result is the exit code; global `const` evaluated at compile time; local `const` and
-  zero-initialized `var`. Every binding is annotated.
+  whose `u8` result is the exit code (or `void`, which exits with 0); global `const` evaluated at
+  compile time; local `const` and zero-initialized `var`. A binding's type may be left out when its
+  initializer's is built in (`var n = 5;` is an `i32`, `const s = "hi";` a `[const u8]`), and
+  `[T, _]` counts an array literal.
 - **Operators:** arithmetic, comparison and short-circuit logic. Integer overflow wraps, integer
   division by zero traps at runtime, and floats follow IEEE 754.
 - **No implicit conversions.** `x as T` is for lossless casts only; `x as! T` is an explicit lossy
@@ -116,6 +146,12 @@ run main() -> !u8 {
   returns the error to the caller, `catch` handles it with a value, arms or a named handler, and postfix
   `!` traps. Under `try` or `catch`, faulting operations fail with `Fault` errors instead of trapping, and
   integer overflow is checked. An error that escapes `run` is reported, and the program exits with 1.
+- **Generics:** functions take types as parameters, written first in every call
+  (`fn max(T: type, a: T, b: T) -> T`, called as `max(i32, 3, 7)`), and structs take them too
+  (`struct List(T: type) { ... }`, used as `List(i32)`). Each list of type arguments makes its own
+  fully checked copy, with no runtime cost. `const BYTE: type = u8;` gives a type a second name.
+- **Context parameters** follow a `;`, for resources such as allocators: `fn make(n: usize; a: *Arena)`,
+  called as `make(10; &arena)`.
 - **`@debug(x)`** prints a value. It's temporary, until the standard library has real output.
 
 Not yet: heap memory, a standard library, and calling C. See the specs for what's planned.
@@ -137,6 +173,7 @@ The specs are the source of truth, each one layered on the previous:
 | [`v0.4.4.md`](v0.4.4.md) | Modules and imports |
 | [`v0.4.5.md`](v0.4.5.md) | Raw syscalls, `.ptr()`, `isize`, freestanding binaries |
 | [`v0.4.6.md`](v0.4.6.md) | The error model: error sets, error unions, `try`, `catch`, postfix `!` |
+| [`v0.4.7.md`](v0.4.7.md) | Generics, generic structs, type aliases, type inference, context parameters |
 
 ## Building
 

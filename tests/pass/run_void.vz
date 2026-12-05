@@ -1,0 +1,7 @@
+// expect: 0
+// stdout: 3
+// `run` may return void, and then exits with 0.
+run main() -> void {
+    const x: i32 = 3;
+    @debug(x);
+}

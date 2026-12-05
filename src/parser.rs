@@ -240,16 +240,21 @@ impl Parser<'_> {
         self.expect(TokenKind::LParen, "'('")?;
         let mut type_params = Vec::new();
         let mut params = Vec::new();
+        let mut context = None;
         loop {
             if self.peek() == TokenKind::RParen {
                 self.next();
                 break;
             }
+            if self.peek() == TokenKind::Semi {
+                self.context_group(&mut context, params.len())?;
+                continue;
+            }
             let name = self.ident("parameter name")?;
             self.expect(TokenKind::Colon, "':'")?;
             let (ty, ty_span) = self.ty()?;
             if ty == Type::Meta {
-                if !params.is_empty() {
+                if !params.is_empty() || context.is_some() {
                     let message = "type parameters must come before every other parameter";
                     self.diags.push(Diagnostic::error(name.span, message));
                 }
@@ -257,7 +262,7 @@ impl Parser<'_> {
             } else {
                 params.push(Param { name, ty, ty_span });
             }
-            if !self.list_separator()? {
+            if self.peek() != TokenKind::Semi && !self.list_separator()? {
                 break;
             }
         }
@@ -272,6 +277,7 @@ impl Parser<'_> {
             name,
             type_params,
             params,
+            context,
             ret,
             ret_span,
             fails,
@@ -316,7 +322,7 @@ impl Parser<'_> {
             return Ok(false);
         }
         let comma = self.next();
-        if self.peek() == TokenKind::RParen {
+        if matches!(self.peek(), TokenKind::RParen | TokenKind::Semi) {
             self.diags
                 .push(Diagnostic::warning(comma.span, "trailing comma"));
         }
@@ -1597,7 +1603,7 @@ impl Parser<'_> {
                     }
                     _ => return Ok(Expr::new(ExprKind::Path(path), span)),
                 }
-                let args = self.args()?;
+                let (args, context) = self.args()?;
                 let span = Span {
                     start: t.span.start,
                     end: self.tokens[self.pos - 1].span.end,
@@ -1605,6 +1611,7 @@ impl Parser<'_> {
                 let kind = ExprKind::Call {
                     path,
                     args,
+                    context,
                     func: None,
                 };
                 return Ok(Expr::new(kind, span));
@@ -1615,7 +1622,11 @@ impl Parser<'_> {
                     name: self.text(t.span)[1..].to_string(),
                     span: t.span,
                 };
-                let args = self.args()?;
+                let (args, context) = self.args()?;
+                if context.is_some() {
+                    let message = format!("'@{}' takes no context group", name.name);
+                    return Err(Diagnostic::error(name.span, message));
+                }
                 let span = Span {
                     start: t.span.start,
                     end: self.tokens[self.pos - 1].span.end,
@@ -1677,21 +1688,48 @@ impl Parser<'_> {
         unescape(&text[1..text.len() - 1]).expect("the lexer checked escapes")
     }
 
-    /// `( args )` after a function or builtin name.
-    fn args(&mut self) -> Result<Vec<Expr>, Diagnostic> {
+    /// `( args )` after a function or builtin name, and where a context group starts, if one
+    /// does: `(a, b; c)`.
+    fn args(&mut self) -> Result<(Vec<Expr>, Option<usize>), Diagnostic> {
         self.expect(TokenKind::LParen, "'('")?;
         let mut args = Vec::new();
+        let mut context = None;
         loop {
             if self.peek() == TokenKind::RParen {
                 self.next();
                 break;
             }
+            if self.peek() == TokenKind::Semi {
+                self.context_group(&mut context, args.len())?;
+                continue;
+            }
             args.push(self.expr()?);
-            if !self.list_separator()? {
+            if self.peek() != TokenKind::Semi && !self.list_separator()? {
                 break;
             }
         }
-        Ok(args)
+        Ok((args, context))
+    }
+
+    /// The `;` that starts a context group, after `count` other parameters or arguments, at most
+    /// once, and with something after it.
+    fn context_group(
+        &mut self,
+        context: &mut Option<usize>,
+        count: usize,
+    ) -> Result<(), Diagnostic> {
+        let semi = self.next().span;
+        if context.is_some() {
+            return Err(Diagnostic::error(
+                semi,
+                "only one ';' separates the context group",
+            ));
+        }
+        if self.peek() == TokenKind::RParen {
+            return Err(Diagnostic::error(semi, "a context group cannot be empty"));
+        }
+        *context = Some(count);
+        Ok(())
     }
 }
 

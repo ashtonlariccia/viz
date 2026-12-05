@@ -453,6 +453,8 @@ struct ImportUse {
 #[derive(Clone)]
 struct Sig {
     params: Vec<Type>,
+    /// Where the context group starts in `params`, if there is one.
+    context: Option<usize>,
     ret: Type,
     is_run: bool,
     module: usize,
@@ -825,8 +827,8 @@ impl Sema<'_> {
         for (i, f) in program.funcs.iter_mut().enumerate() {
             if f.type_params.is_empty() {
                 let sig = self.signature(f);
-                if f.is_run && sig.ret != Type::U8 {
-                    self.error(f.ret_span, "'run' must return u8");
+                if f.is_run && !matches!(sig.ret, Type::U8 | Type::Void) {
+                    self.error(f.ret_span, "'run' must return u8 or void");
                 }
                 self.sigs.push(sig);
                 continue;
@@ -835,6 +837,7 @@ impl Sema<'_> {
             self.generic_funcs.insert(i, f.clone());
             self.sigs.push(Sig {
                 params: Vec::new(),
+                context: None,
                 ret: Type::Void,
                 is_run: f.is_run,
                 module: f.module,
@@ -868,6 +871,7 @@ impl Sema<'_> {
         };
         Sig {
             params: f.params.iter().map(|p| p.ty).collect(),
+            context: f.context,
             ret: f.ret,
             is_run: f.is_run,
             module: f.module,
@@ -3323,7 +3327,12 @@ impl Sema<'_> {
     fn effect(&mut self, e: &mut Expr) -> Option<Type> {
         let span = e.span;
         let ty = match &mut e.kind {
-            ExprKind::Call { path, args, func } => self.call(path, args, func),
+            ExprKind::Call {
+                path,
+                args,
+                context,
+                func,
+            } => self.call(path, args, *context, func),
             ExprKind::Builtin { name, args } => self.builtin(name, args),
             ExprKind::Try { operand } => self.try_expr(span, operand, None, true),
             ExprKind::Unwrap { operand } => self.unwrap(span, operand, None, true),
@@ -3875,6 +3884,7 @@ impl Sema<'_> {
         &mut self,
         path: &[Ident],
         args: &mut [Expr],
+        context: Option<usize>,
         func: &mut Option<usize>,
     ) -> Option<Type> {
         let (name, span) = (path_text(path), path_span(path));
@@ -3926,17 +3936,20 @@ impl Sema<'_> {
             self.error(span, message);
         }
         let args = &mut args[skip..];
-        if args.len() != sig.params.len() {
-            let plural = if sig.params.len() == 1 { "" } else { "s" };
-            let message = format!(
-                "'{name}' takes {} argument{plural}, found {}",
-                sig.params.len(),
-                args.len()
-            );
-            self.error(span, message);
-        }
-        for (arg, &ty) in args.iter_mut().zip(&sig.params) {
-            self.check(arg, ty);
+        let split = context.map(|c| c.saturating_sub(skip));
+        let params = sig.params.clone();
+        match (sig.context, split) {
+            (Some(at), Some(split)) => {
+                let (data, rest) = args.split_at_mut(split);
+                self.check_args(&name, span, data, &params[..at], "");
+                self.check_args(&name, span, rest, &params[at..], "context ");
+            }
+            (None, None) => self.check_args(&name, span, args, &params, ""),
+            (Some(_), None) => {
+                let message = format!("'{name}' takes a context group, after a ';'");
+                self.error(span, message);
+            }
+            (None, Some(_)) => self.error(span, format!("'{name}' takes no context group")),
         }
         if i == self.func_id && self.live {
             self.recursed = true;
@@ -3962,6 +3975,30 @@ impl Sema<'_> {
             return None;
         }
         Some(sig.ret)
+    }
+
+    /// Checks the arguments of one group of a call of `name`, at `span`, against its parameters'
+    /// types: the data group, or with `what` set to "context ", the context group.
+    fn check_args(
+        &mut self,
+        name: &str,
+        span: Span,
+        args: &mut [Expr],
+        params: &[Type],
+        what: &str,
+    ) {
+        if args.len() != params.len() {
+            let plural = if params.len() == 1 { "" } else { "s" };
+            let message = format!(
+                "'{name}' takes {} {what}argument{plural}, found {}",
+                params.len(),
+                args.len()
+            );
+            self.error(span, message);
+        }
+        for (arg, &ty) in args.iter_mut().zip(params) {
+            self.check(arg, ty);
+        }
     }
 
     fn builtin(&mut self, name: &Ident, args: &mut [Expr]) -> Option<Type> {
@@ -4126,8 +4163,13 @@ impl Sema<'_> {
             ExprKind::Name(_) | ExprKind::Path(_) | ExprKind::Global(_) => {
                 unreachable!("names are typed above")
             }
-            ExprKind::Call { path, args, func } => {
-                let ty = self.call(path, args, func)?;
+            ExprKind::Call {
+                path,
+                args,
+                context,
+                func,
+            } => {
+                let ty = self.call(path, args, *context, func)?;
                 if ty == Type::Void {
                     let message = format!("void function '{}' used as a value", path_text(path));
                     self.error(span, message);

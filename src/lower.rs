@@ -68,6 +68,7 @@ pub fn lower(program: &ast::Program) -> Program {
         strings: statics.strings,
         errors: program.error_names.clone(),
         run_fails: run.fails.is_some(),
+        run_void: run.ret == Type::Void,
     }
 }
 
