@@ -1,7 +1,7 @@
 // error: 15:12
 // warning: 18:16
-// warning: 20:12
 // error: 20:18
+// A `try` whose operand already has an error gets no 'has no effect' warning.
 error Bad { Input }
 
 fn check(n: u8) -> !u8 {

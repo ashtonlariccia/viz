@@ -1466,7 +1466,8 @@ block: no `try` or `catch` reaches into a `{ }`.
 
 - `try` is only allowed in a function whose return type is an error union, including `run`. Elsewhere: error.
 - The propagated errors join the function's inferred set, or must fit its explicit set.
-- `try` on an expression with nothing that can fail gets a warning (`'try' has no effect`).
+- `try` on an expression with nothing that can fail gets a warning (`'try' has no effect`), unless checking the expression
+  already reported an error, which may be why nothing can fail.
 - `try x += e;` is the statement form for checked compound assignment, and `try x = e;` for plain assignment. The
   statement form also covers the indexes in the target: `try a[i] += 1;` checks the index and the addition.
 - `try` and `catch` aren't allowed in a constant expression.
@@ -1482,7 +1483,8 @@ there. `catch` takes the whole expression to its left within the current express
 `f() catch g() catch 0` means `(f() catch g()) catch 0`, where the second `catch` handles `g`. A `try` that reaches a
 `catch` without parentheses is an error: write `(try a) catch b` or `try (a catch b)`.
 
-A `catch` on an expression with nothing that can fail gets a warning (`'catch' has no effect`).
+A `catch` on an expression with nothing that can fail gets a warning (`'catch' has no effect`), unless checking the
+expression already reported an error.
 
 **1. Fallback value:** `expr catch value`
 
@@ -1860,9 +1862,11 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
 
 - **Lexer:** builtin tokens are `@` + identifier. `as!` is one token. Float literal text is parsed with Rust's
   `str::parse::<f64>` / `::<f32>`, which are correctly rounded. `1..=5` and `1..5` lex as integer, range, integer.
-  `**` lexes as two `*`. Integer literals parse into a `u128` by base; `0X`/`0B`/`0O` get the error
-  `integer prefixes are lowercase: '0x'`. Longest match: `<<=` before `<<` before `<=` before `<`. Non-ASCII bytes are allowed inside string literals; escapes are handled in string and char
-  literals.
+  `**` lexes as two `*`. The lexer validates integer literals: `0X`/`0B`/`0O` get the error
+  `integer prefixes are lowercase: '0x'`, and a digit the base doesn't allow is an error at that digit. The parser
+  converts the text to a `u128` by base, and a value above `u128` max is an error at the literal. Longest match: `<<=`
+  before `<<` before `<=` before `<`. Non-ASCII bytes are allowed inside string literals; escapes are handled in string
+  and char literals.
 - **Parser:** statement form vs expression form of `if` and `match` follows the first token. In `match` statement arms,
   a non-block body must be one of the allowed simple statements. Prefix `*` takes the nearest operand (name, call, or
   parenthesized expression) *before* postfix `.field` and `[...]`; `&` takes the whole postfix chain after it. `[` in
@@ -1984,7 +1988,7 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
   so the runtime defines all 14: `__divti3 __modti3 __udivti3 __umodti3`, `__divmodti4 __udivmodti4` (quotient and
   remainder in one call, which GCC 16 uses from `-O2`), `__floattidf __floattisf __floatuntidf __floatuntisf`, and
   `__fixdfti __fixsfti __fixunsdfti __fixunssfti`. Shifts and checked `+ - *` are inlined. A harness unit test compiles
-  a program using every 128-bit operation and checks that it links at `-O0` and `-O2`.
+  a program using every 128-bit operation and checks that it links with GCC and Clang at `-O0` and `-O2`.
 
 ### 17.6 Known limitations
 

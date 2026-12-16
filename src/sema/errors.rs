@@ -232,8 +232,15 @@ impl Sema<'_> {
     }
 
     /// Passes the errors in the reach of the `try` at `span` on to the caller. `before` is the
-    /// path from before the `try`.
-    pub(super) fn pass_on(&mut self, span: Span, before: &Path, sources: Vec<Source>) {
+    /// path from before the `try`. `failed` is set if checking its operand reported an error,
+    /// which may be why nothing is in its reach.
+    pub(super) fn pass_on(
+        &mut self,
+        span: Span,
+        before: &Path,
+        sources: Vec<Source>,
+        failed: bool,
+    ) {
         if self.deferring.is_some() && self.const_ctx.is_none() {
             self.error(span, "'try' is not allowed in deferred code");
             return;
@@ -244,7 +251,9 @@ impl Sema<'_> {
             return;
         }
         if sources.is_empty() {
-            self.warning(span, "'try' has no effect");
+            if !failed {
+                self.warning(span, "'try' has no effect");
+            }
             return;
         }
         // The function may return here, without a call to itself, running every `defer` and
@@ -266,6 +275,7 @@ impl Sema<'_> {
         stmt: bool,
     ) -> Option<Type> {
         let before = self.path();
+        let errors = self.error_count;
         let (ty, sources) = self.covered(|s| {
             if stmt {
                 s.effect(operand)
@@ -277,7 +287,7 @@ impl Sema<'_> {
             start: span.start,
             end: span.start + "try".len(),
         };
-        self.pass_on(span, &before, sources);
+        self.pass_on(span, &before, sources, self.error_count > errors);
         ty
     }
 
@@ -328,6 +338,7 @@ impl Sema<'_> {
             return None;
         }
         let before = self.path();
+        let errors = self.error_count;
         let (ty, sources) = self.covered(|s| {
             if stmt {
                 s.effect(operand)
@@ -335,7 +346,8 @@ impl Sema<'_> {
                 s.expr(operand, hint)
             }
         });
-        if sources.is_empty() {
+        // Checking an operand that had an error may be why nothing in it can fail.
+        if sources.is_empty() && self.error_count == errors {
             self.warning(span, "'catch' has no effect");
         }
         let set = self.sets.len();

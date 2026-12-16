@@ -208,8 +208,9 @@ impl Sema<'_> {
                 try_span: Some(try_span),
             } => {
                 let before = self.path();
+                let errors = self.error_count;
                 let (_, sources) = self.covered(|s| s.assign(target, *op, value));
-                self.pass_on(*try_span, &before, sources);
+                self.pass_on(*try_span, &before, sources, self.error_count > errors);
             }
             StmtKind::Return(value) => {
                 if self.deferring.is_some() {

@@ -1,0 +1,15 @@
+// error: 7:22
+// error: 9:14
+// warning: 10:17
+// A `catch` whose operand already has an error gets no 'has no effect' warning; one whose operand
+// simply can't fail still does.
+fn f(x: u8, a: [i32, 3]) -> i32 {
+    var y: u8 = x << 9 catch 0;
+    @debug(y);
+    @debug(a[5] catch 0);
+    return a[1] catch 0;
+}
+
+run main() -> u8 {
+    return f(1, [1, 2, 3]) as! u8;
+}

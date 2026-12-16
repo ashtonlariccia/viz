@@ -68,10 +68,10 @@ fn main() -> ExitCode {
     }
     total += 1;
     match int128_helpers(&work.join("int128_helpers")) {
-        Ok(()) => println!("ok   128-bit helpers link at -O0 and -O2"),
+        Ok(()) => println!("ok   128-bit helpers link with gcc and clang at -O0 and -O2"),
         Err(e) => {
             failed += 1;
-            println!("FAIL 128-bit helpers link at -O0 and -O2: {e}");
+            println!("FAIL 128-bit helpers link with gcc and clang at -O0 and -O2: {e}");
         }
     }
     total += 1;
@@ -382,8 +382,8 @@ run main() -> u8 {
 /// A compiled program must be a static executable with no C library: no `PT_INTERP` segment
 /// asks for a dynamic loader, and no `DT_NEEDED` entry names a shared library.
 /// Compiles a program that uses every 128-bit operation, on values the C compiler can't fold, and
-/// checks that it links and runs as vzc builds it, at -O2, and again at -O0, where the C compiler
-/// inlines less. With no C library, a libgcc helper the runtime doesn't define fails the link.
+/// checks that it links and runs as vzc builds it, then as gcc and clang build it at -O0 and
+/// -O2. With no C library, a libgcc helper the runtime doesn't define fails the link.
 fn int128_helpers(dir: &Path) -> Result<(), String> {
     const SRC: &str = "\
 fn checked(a: i128, b: u128) -> !i128 {
@@ -446,34 +446,39 @@ run main() -> u8 {
     if !run.success() {
         return Err(format!("the -O2 binary failed: {run}"));
     }
-    // The flags vzc passes, at -O0.
-    let out = Command::new("cc")
-        .args([
-            "-std=c11",
-            "-O0",
-            "-ffp-contract=off",
-            "-fno-strict-aliasing",
-            "-nostdlib",
-            "-static",
-            "-ffreestanding",
-            "-fno-stack-protector",
-            "-fno-builtin",
-            "-o",
-            "wide_o0",
-            "wide.vz.c",
-        ])
-        .current_dir(dir)
-        .output()
-        .unwrap();
-    if !out.status.success() {
-        return Err(format!(
-            "cc -O0 failed\n{}",
-            String::from_utf8_lossy(&out.stderr)
-        ));
-    }
-    let run = Command::new(dir.join("wide_o0")).status().unwrap();
-    if !run.success() {
-        return Err(format!("the -O0 binary failed: {run}"));
+    // The flags vzc passes, with each C compiler, at -O0, where it inlines less, and -O2.
+    for compiler in ["gcc", "clang"] {
+        for opt in ["-O0", "-O2"] {
+            let binary = format!("wide_{compiler}{opt}");
+            let out = Command::new(compiler)
+                .args([
+                    "-std=c11",
+                    opt,
+                    "-ffp-contract=off",
+                    "-fno-strict-aliasing",
+                    "-nostdlib",
+                    "-static",
+                    "-ffreestanding",
+                    "-fno-stack-protector",
+                    "-fno-builtin",
+                    "-o",
+                    &binary,
+                    "wide.vz.c",
+                ])
+                .current_dir(dir)
+                .output()
+                .map_err(|e| format!("cannot run {compiler}: {e}"))?;
+            if !out.status.success() {
+                return Err(format!(
+                    "{compiler} {opt} failed\n{}",
+                    String::from_utf8_lossy(&out.stderr)
+                ));
+            }
+            let run = Command::new(dir.join(&binary)).status().unwrap();
+            if !run.success() {
+                return Err(format!("the {compiler} {opt} binary failed: {run}"));
+            }
+        }
     }
     Ok(())
 }

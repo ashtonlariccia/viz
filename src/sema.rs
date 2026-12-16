@@ -30,6 +30,7 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>, files: &[diag::
         .partition(|s| !s.type_params.is_empty());
     let mut s = Sema {
         diags,
+        error_count: 0,
         modules: program.modules.clone(),
         module: 0,
         tops: vec![HashMap::new(); count],
@@ -186,6 +187,8 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>, files: &[diag::
 
 struct Sema<'a> {
     diags: &'a mut Vec<Diagnostic>,
+    /// How many errors were reported, counting ones not repeated in `diags`.
+    error_count: usize,
     /// Each module's name, as types declared in another module are qualified in messages.
     modules: Vec<String>,
     /// The module whose names are being resolved.
@@ -556,6 +559,9 @@ impl Sema<'_> {
     /// in, innermost first, and a diagnostic already reported at the same place, from another
     /// instantiation or from checking the generic itself, isn't repeated.
     fn push(&mut self, mut d: Diagnostic) {
+        if d.severity == Severity::Error {
+            self.error_count += 1;
+        }
         if d.severity == Severity::Warning
             && let Some(g) = self.copy
         {

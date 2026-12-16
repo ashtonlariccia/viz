@@ -31,6 +31,9 @@
       devShells.${system}.default = pkgs.mkShell {
         packages = [
           rust
+          # Unwrapped, so it adds `clang` without a `cc` that would shadow gcc. The 128-bit link
+          # test builds with both.
+          pkgs.llvmPackages.clang-unwrapped
         ];
       };
     };

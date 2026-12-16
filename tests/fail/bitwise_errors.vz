@@ -18,8 +18,8 @@
 // error: 48:11
 // error: 49:10
 // error: 52:7
-// warning: 57:12
 // error: 57:21
+// error: 59:15
 // Bitwise operators take integers only, a shift amount is unsigned, and a constant amount must
 // be below the width, 32 for usize and isize, which may be 32-bit.
 enum Mode: u8 { Read, Write }
@@ -55,6 +55,9 @@ fn ops(x: u8, i: i32, b: bool, fl: f64, m: Mode, p: *u8, y: u16) -> void {
 
 fn tried(x: u8) -> !void {
     @debug(try x << 9);
+    var y: u8 = x;
+    try y <<= 9;
+    @debug(y);
     return Fault::Overflow;
 }
 
