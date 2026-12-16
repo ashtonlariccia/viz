@@ -502,6 +502,12 @@ impl Sema<'_> {
             self.error(span, message);
             return;
         }
+        if let Some((op, op_span)) = op
+            && op.is_shift()
+        {
+            self.shift_amount(op, op_span, ty, value, false);
+            return;
+        }
         self.check(value, ty);
         if let Some((op, op_span)) = op
             && !arithmetic(op, ty)

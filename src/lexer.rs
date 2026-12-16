@@ -61,6 +61,46 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                 }
                 TokenKind::Builtin
             }
+            b'0' if matches!(next, Some(b'x' | b'b' | b'o' | b'X' | b'B' | b'O')) => {
+                let prefix = next.expect("matched above");
+                // The digits, and any letters a mistyped digit runs into.
+                i = alphanumeric(bytes, i + 2);
+                if prefix.is_ascii_uppercase() {
+                    let span = Span {
+                        start,
+                        end: start + 2,
+                    };
+                    let message = format!(
+                        "integer prefixes are lowercase: '0{}'",
+                        prefix.to_ascii_lowercase() as char
+                    );
+                    errors.push(Diagnostic::error(span, message));
+                    continue;
+                }
+                let (radix, base) = match prefix {
+                    b'x' => (16, "hex"),
+                    b'b' => (2, "binary"),
+                    _ => (8, "octal"),
+                };
+                if i == start + 2 {
+                    let span = Span { start, end: i };
+                    errors.push(Diagnostic::error(
+                        span,
+                        format!("missing digits in {base} literal"),
+                    ));
+                    continue;
+                }
+                if let Some(k) = (start + 2..i).find(|&k| !(bytes[k] as char).is_digit(radix)) {
+                    let span = Span {
+                        start: k,
+                        end: k + 1,
+                    };
+                    let message = format!("invalid digit '{}' in {base} literal", bytes[k] as char);
+                    errors.push(Diagnostic::error(span, message));
+                    continue;
+                }
+                TokenKind::Int
+            }
             b'0'..=b'9' => {
                 i = digits(bytes, i);
                 let mut kind = TokenKind::Int;
@@ -154,6 +194,13 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                         (TokenKind::Dot, 1)
                     }
                     (b':', Some(b':')) => (TokenKind::ColonColon, 2),
+                    (b'<', Some(b'<')) if bytes.get(i + 2) == Some(&b'=') => (TokenKind::ShlEq, 3),
+                    (b'>', Some(b'>')) if bytes.get(i + 2) == Some(&b'=') => (TokenKind::ShrEq, 3),
+                    (b'<', Some(b'<')) => (TokenKind::Shl, 2),
+                    (b'>', Some(b'>')) => (TokenKind::Shr, 2),
+                    (b'&', Some(b'=')) => (TokenKind::AmpEq, 2),
+                    (b'|', Some(b'=')) => (TokenKind::PipeEq, 2),
+                    (b'^', Some(b'=')) => (TokenKind::CaretEq, 2),
                     (b'!', Some(b'=')) => (TokenKind::BangEq, 2),
                     (b'<', Some(b'=')) => (TokenKind::Le, 2),
                     (b'>', Some(b'=')) => (TokenKind::Ge, 2),
@@ -184,6 +231,8 @@ pub fn lex(src: &str, errors: &mut Vec<Diagnostic>) -> Vec<Token> {
                     (b'>', _) => (TokenKind::Gt, 1),
                     (b'|', _) => (TokenKind::Pipe, 1),
                     (b'&', _) => (TokenKind::Amp, 1),
+                    (b'^', _) => (TokenKind::Caret, 1),
+                    (b'~', _) => (TokenKind::Tilde, 1),
                     _ => {
                         i += 1;
                         let span = Span { start, end: i };
@@ -275,6 +324,14 @@ fn digits(bytes: &[u8], mut i: usize) -> usize {
     i
 }
 
+/// Returns the index just past the run of ASCII letters and digits starting at `i`.
+fn alphanumeric(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_alphanumeric() {
+        i += 1;
+    }
+    i
+}
+
 pub fn keyword(s: &str) -> TokenKind {
     match s {
         "fn" => TokenKind::Fn,
@@ -307,10 +364,12 @@ pub fn keyword(s: &str) -> TokenKind {
         "i16" => TokenKind::I16,
         "i32" => TokenKind::I32,
         "i64" => TokenKind::I64,
+        "i128" => TokenKind::I128,
         "u8" => TokenKind::U8,
         "u16" => TokenKind::U16,
         "u32" => TokenKind::U32,
         "u64" => TokenKind::U64,
+        "u128" => TokenKind::U128,
         "isize" => TokenKind::Isize,
         "usize" => TokenKind::Usize,
         "f32" => TokenKind::F32,

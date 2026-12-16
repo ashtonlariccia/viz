@@ -1,0 +1,267 @@
+// expect: 0
+// stdout: 8
+// stdout: 14
+// stdout: 6
+// stdout: 243
+// stdout: 8
+// stdout: 14
+// stdout: 6
+// stdout: 65523
+// stdout: 8
+// stdout: 14
+// stdout: 6
+// stdout: 4294967283
+// stdout: 8
+// stdout: 14
+// stdout: 6
+// stdout: 18446744073709551603
+// stdout: 8
+// stdout: 14
+// stdout: 6
+// stdout: 340282366920938463463374607431768211443
+// stdout: 8
+// stdout: 14
+// stdout: 6
+// stdout: 18446744073709551603
+// stdout: 0
+// stdout: -11
+// stdout: -11
+// stdout: 15
+// stdout: 0
+// stdout: -11
+// stdout: -11
+// stdout: 15
+// stdout: 0
+// stdout: -11
+// stdout: -11
+// stdout: 15
+// stdout: 0
+// stdout: -11
+// stdout: -11
+// stdout: 15
+// stdout: 0
+// stdout: -11
+// stdout: -11
+// stdout: 15
+// stdout: 0
+// stdout: -11
+// stdout: -11
+// stdout: 15
+// stdout: 254
+// stdout: 127
+// stdout: 128
+// stdout: 1
+// stdout: 65534
+// stdout: 32767
+// stdout: 32768
+// stdout: 1
+// stdout: 4294967294
+// stdout: 2147483647
+// stdout: 2147483648
+// stdout: 1
+// stdout: 18446744073709551614
+// stdout: 9223372036854775807
+// stdout: 9223372036854775808
+// stdout: 1
+// stdout: 340282366920938463463374607431768211454
+// stdout: 170141183460469231731687303715884105727
+// stdout: 170141183460469231731687303715884105728
+// stdout: 1
+// stdout: 18446744073709551614
+// stdout: 9223372036854775807
+// stdout: 9223372036854775808
+// stdout: 1
+// stdout: -30
+// stdout: -8
+// stdout: -128
+// stdout: -1
+// stdout: -30
+// stdout: -8
+// stdout: -32768
+// stdout: -1
+// stdout: -30
+// stdout: -8
+// stdout: -2147483648
+// stdout: -1
+// stdout: -30
+// stdout: -8
+// stdout: -9223372036854775808
+// stdout: -1
+// stdout: -30
+// stdout: -8
+// stdout: -170141183460469231731687303715884105728
+// stdout: -1
+// stdout: -30
+// stdout: -8
+// stdout: -9223372036854775808
+// stdout: -1
+// stdout: 8
+// stdout: 16
+// stdout: 32
+// stdout: 64
+// stdout: 128
+// stdout: 256
+// stdout: -128
+// stdout: 61440
+// stdout: 61455
+// stdout: 4080
+// stdout: 65280
+// stdout: 255
+// stdout: 1020
+// stdout: true
+// stdout: 255
+// stdout: 65535
+// stdout: 4294967295
+// stdout: 18446744073709551615
+// stdout: 340282366920938463463374607431768211455
+// stdout: -1
+// stdout: -1
+// stdout: -1
+// stdout: -1
+// stdout: -1
+// stdout: -1
+// stdout: 255
+// stdout: -1
+// stdout: 61440
+// stdout: -128
+// stdout: -4
+// stdout: -1
+// stdout: 340282366920938463463374607431768211455
+// stdout: -170141183460469231731687303715884105728
+// stdout: 1
+// stdout: 73
+// stdout: 15
+// stdout: 85
+// stdout: 2147483648
+// stdout: -1
+// stdout: 6
+// Each bitwise operator at every width and sign at runtime, every unsigned shift amount type,
+// the compound forms, then the same rules folded in constants.
+
+const MASK: u8 = 0b11110000;
+const ALL_U8: u8 = ~0;
+const ALL_I32: i32 = ~0;
+const HIGH: u16 = 0xF0F0 & 0xFF00;
+const SIGN: i8 = (1 as i8) << 7;
+const QUARTER: i32 = -16 >> 2;
+const STAYS: i64 = -1 >> 5;
+const ALL_U128: u128 = ~0;
+const MIN_I128: i128 = 1 << 127;
+const TOP: u64 = 0x8000000000000000 >> 63;
+const EXEC: u32 = 0o755 & 0o111;
+const LOW: u8 = ~MASK;
+const FLIP: u8 = 0xAA ^ 0xFF;
+const BIG: usize = (1 as usize) << 31;
+
+fn logic(T: type, a: T, b: T) -> void {
+    @debug(a & b);
+    @debug(a | b);
+    @debug(a ^ b);
+    @debug(~a);
+}
+
+fn shifts(T: type, x: T, top: u8) -> void {
+    @debug(x << 1);
+    @debug(x >> 1);
+    @debug(x << top);
+    @debug(x >> top);
+}
+
+fn ones(T: type) -> void {
+    var x: T = ~0;
+    @debug(x);
+}
+
+run main() -> u8 {
+    logic(u8, 12, 10);
+    logic(u16, 12, 10);
+    logic(u32, 12, 10);
+    logic(u64, 12, 10);
+    logic(u128, 12, 10);
+    logic(usize, 12, 10);
+    logic(i8, -16, 5);
+    logic(i16, -16, 5);
+    logic(i32, -16, 5);
+    logic(i64, -16, 5);
+    logic(i128, -16, 5);
+    logic(isize, -16, 5);
+
+    shifts(u8, 0xFF, 7);
+    shifts(u16, 0xFFFF, 15);
+    shifts(u32, 0xFFFFFFFF, 31);
+    shifts(u64, 0xFFFFFFFFFFFFFFFF, 63);
+    shifts(u128, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF, 127);
+    shifts(usize, 18446744073709551615 as! usize, 63);
+    shifts(i8, -15, 7);
+    shifts(i16, -15, 15);
+    shifts(i32, -15, 31);
+    shifts(i64, -15, 63);
+    shifts(i128, -15, 127);
+    shifts(isize, -15, 63);
+
+    // The amount can be any unsigned type, whatever the left side's type.
+    var one: u64 = 1;
+    var a8: u8 = 3;
+    var a16: u16 = 4;
+    var a32: u32 = 5;
+    var a64: u64 = 6;
+    var a128: u128 = 7;
+    var aw: usize = 8;
+    @debug(one << a8);
+    @debug(one << a16);
+    @debug(one << a32);
+    @debug(one << a64);
+    @debug(one << a128);
+    @debug(one << aw);
+    var small: i8 = 1;
+    @debug(small << a128);
+
+    var c: u32 = 0xF0F0;
+    c &= 0xFF00;
+    @debug(c);
+    c |= 0x000F;
+    @debug(c);
+    c ^= 0xFFFF;
+    @debug(c);
+    c <<= 4;
+    @debug(c);
+    c >>= 8;
+    @debug(c);
+    var k: u8 = 2;
+    c <<= k;
+    @debug(c);
+
+    // Bitwise binds tighter than comparison.
+    @debug(c & 0x3 == 0);
+
+    ones(u8);
+    ones(u16);
+    ones(u32);
+    ones(u64);
+    ones(u128);
+    ones(i8);
+    ones(i16);
+    ones(i32);
+    ones(i64);
+    ones(i128);
+    ones(isize);
+
+    @debug(ALL_U8);
+    @debug(ALL_I32);
+    @debug(HIGH);
+    @debug(SIGN);
+    @debug(QUARTER);
+    @debug(STAYS);
+    @debug(ALL_U128);
+    @debug(MIN_I128);
+    @debug(TOP);
+    @debug(EXEC);
+    @debug(LOW);
+    @debug(FLIP);
+    @debug(BIG);
+    const s: i8 = -128;
+    @debug(s >> 7);
+    const t: u8 = 0b0110;
+    @debug(t & 0b1110);
+    return 0;
+}

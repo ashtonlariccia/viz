@@ -1,0 +1,22 @@
+// error: 11:15
+// error: 12:15
+// error: 13:17
+// error: 14:18
+// error: 15:16
+// error: 16:18
+// error: 17:15
+// error: 20:12
+// A prefixed literal is typed like a decimal one, so it must fit, and `-` applies to it as to any
+// literal: `0xFF` is 255, never -1.
+const C: i8 = 0xFF;
+const D: u8 = 0x100;
+const E: i128 = 0x80000000000000000000000000000000;
+const F: i128 = -0x80000000000000000000000000000001;
+const G: u64 = 0x10000000000000000;
+const H: usize = 0x100000000;
+const K: u8 = -0x1;
+
+run main() -> u8 {
+    @debug(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF);
+    return 0;
+}

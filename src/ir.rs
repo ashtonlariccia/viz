@@ -140,8 +140,8 @@ pub enum Inst {
         dst: Temp,
         src: Temp,
     },
-    /// Operands have the same type. Arithmetic wraps; division never sees a zero divisor. Float
-    /// operations follow IEEE 754.
+    /// Operands have the same type, except a shift's amount. Arithmetic wraps; division never
+    /// sees a zero divisor. Float operations follow IEEE 754.
     Binary {
         op: BinOp,
         dst: Temp,
@@ -233,6 +233,13 @@ pub enum BinOp {
     Le,
     Gt,
     Ge,
+    And,
+    Or,
+    Xor,
+    /// The amount is any unsigned type, and below the left side's width.
+    Shl,
+    /// Arithmetic on a signed left side, logical on an unsigned one. The amount is as for `Shl`.
+    Shr,
 }
 
 pub enum Term {
@@ -281,5 +288,10 @@ pub enum Trap {
         addr: Temp,
         align: u64,
         name: String,
+    },
+    /// A shift of a `ty` by `amount`, which is not below its width.
+    BadShift {
+        amount: Temp,
+        ty: Type,
     },
 }

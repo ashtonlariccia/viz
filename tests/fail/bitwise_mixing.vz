@@ -1,0 +1,22 @@
+// error: 11:18
+// error: 12:18
+// error: 13:19
+// error: 14:18
+// error: 15:19
+// error: 16:18
+// error: 17:18
+// Mixing a bitwise operator with any other arithmetic or bitwise operator needs parentheses. The
+// error is at the second operator.
+fn f(a: u32, b: u32, c: u32) -> void {
+    @debug(a & b | c);
+    @debug(a + b << 2);
+    @debug(a << b + 1);
+    @debug(a * b & c);
+    @debug(a << 1 >> 2);
+    @debug(a | b & c);
+    @debug(a ^ b & c == 0);
+}
+
+run main() -> u8 {
+    return 0;
+}

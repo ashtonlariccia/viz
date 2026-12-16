@@ -1,0 +1,9 @@
+// trap: bad shift: shift by 340282366920938463463374607431768211455, i64 has 64 bits
+// A 128-bit amount is printed in full.
+run main() -> u8 {
+    var x: i64 = -1;
+    var n: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
+    x >>= n;
+    @debug(x);
+    return 0;
+}

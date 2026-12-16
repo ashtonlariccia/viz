@@ -25,7 +25,8 @@ Source files use `.vz`. The current version is **v0.5**: the language is ready f
   strings, undef · v0.4.4 modules/imports · v0.4.5 OS access ·
   v0.4.6 error model · v0.4.7 generics, inference and context params ·
   v0.4.8 allocator primitives (`@sizeof`, `@alignof`, pointer `as`/`as!`,
-  `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`/`errdefer`) · v0.5 stdlib-ready.
+  `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`/`errdefer`) · v0.5 stdlib-ready ·
+  v0.5.1 hex/binary/octal literals, `i128`/`u128`, bitwise operators (`docs/history/v0.5.1.md`).
 
 ## Working agreement
 
@@ -93,7 +94,8 @@ tests/
 C silently breaks several v0 rules. The generated code must work around each one:
 
 - **Types:** `#include <stdint.h>` / `<stddef.h>`. `iN`/`uN` → `intN_t`/`uintN_t`,
-  `usize` → `size_t`, `bool` → `uint8_t`.
+  `usize` → `size_t`, `bool` → `uint8_t`,
+  `i128`/`u128` → `__int128`/`unsigned __int128`.
 - **Integer promotion:** in C, `u8 + u8` is computed as `int`. **Cast every arithmetic result back to its
   Viz type immediately.** This is the easiest bug to ship.
 - **Wrapping signed arithmetic:** signed overflow is UB in C. Do `+ - *` and unary `-` in the unsigned

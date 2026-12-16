@@ -482,7 +482,7 @@ impl Sema<'_> {
         self.enum_declared[i] = Eval::Done;
         if !is_unsigned(backing) && !unknown(backing) {
             let message = format!(
-                "enum backing type must be an unsigned integer, found {}",
+                "enum backing type must be an unsigned integer up to 64 bits, found {}",
                 self.type_name(backing)
             );
             self.error(span, message);
@@ -664,7 +664,9 @@ impl Sema<'_> {
         );
         let backing = self.enums[i].backing;
         if is_unsigned(backing) {
-            let (_, mut max) = backing.range().expect("unsigned types are integers");
+            let (_, max) = backing.range().expect("unsigned types are integers");
+            // A backing type is at most 64 bits.
+            let mut max = max as i128;
             if let Some((_, high)) = narrow(backing) {
                 max = high;
             }

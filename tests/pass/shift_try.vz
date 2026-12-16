@@ -1,0 +1,64 @@
+// expect: 0
+// stdout: 128
+// stdout: Fault::BadShift
+// stdout: -128
+// stdout: Fault::BadShift
+// stdout: Fault::BadShift
+// stdout: 2147483648
+// stdout: Fault::BadShift
+// stdout: 32768
+// stdout: 7
+// stdout: -3
+// stdout: -1
+// stdout: 2
+// A shift amount at or past the width gives Fault::BadShift under `try` and `catch`, compound
+// forms included. A constant amount can't, so it adds nothing to the set.
+
+fn shl(x: u8, n: u8) -> !void {
+    @debug(try x << n);
+}
+
+fn shr(x: i128, n: u128) -> !void {
+    @debug(try x >> n);
+}
+
+fn shift_assign(x: u32, n: usize) -> !void {
+    var y: u32 = x;
+    try y <<= n;
+    @debug(y);
+}
+
+fn caught(x: u16, n: u16) -> u16 {
+    return x << n catch 7;
+}
+
+fn arms(x: i64, n: u8) -> i64 {
+    return (x >> n) catch {
+        Fault::BadShift => -1,
+    };
+}
+
+fn constant(x: u8) -> !u8 {
+    if (x > 10) {
+        return Fault::Overflow;
+    }
+    return try (x << 1) + 0;
+}
+
+run main() -> u8 {
+    shl(1, 7) catch (e) { @debug(e); };
+    shl(1, 8) catch (e) { @debug(e); };
+    shr(-1024, 3) catch (e) { @debug(e); };
+    shr(-1, 128) catch (e) { @debug(e); };
+    shr(-1, 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF) catch (e) { @debug(e); };
+    shift_assign(1, 31) catch (e) { @debug(e); };
+    shift_assign(1, 32) catch (e) { @debug(e); };
+    @debug(caught(3, 15));
+    @debug(caught(3, 16));
+    @debug(arms(-5, 1));
+    @debug(arms(5, 64));
+    @debug(constant(1) catch {
+        Fault::Overflow => 0,
+    });
+    return 0;
+}

@@ -67,6 +67,14 @@ fn main() -> ExitCode {
         }
     }
     total += 1;
+    match int128_helpers(&work.join("int128_helpers")) {
+        Ok(()) => println!("ok   128-bit helpers link at -O0 and -O2"),
+        Err(e) => {
+            failed += 1;
+            println!("FAIL 128-bit helpers link at -O0 and -O2: {e}");
+        }
+    }
+    total += 1;
     match misaligned_trap(&work.join("misaligned_trap")) {
         Ok(()) => println!("ok   misaligned @bytes_as trap message"),
         Err(e) => {
@@ -373,6 +381,103 @@ run main() -> u8 {
 
 /// A compiled program must be a static executable with no C library: no `PT_INTERP` segment
 /// asks for a dynamic loader, and no `DT_NEEDED` entry names a shared library.
+/// Compiles a program that uses every 128-bit operation, on values the C compiler can't fold, and
+/// checks that it links and runs as vzc builds it, at -O2, and again at -O0, where the C compiler
+/// inlines less. With no C library, a libgcc helper the runtime doesn't define fails the link.
+fn int128_helpers(dir: &Path) -> Result<(), String> {
+    const SRC: &str = "\
+fn checked(a: i128, b: u128) -> !i128 {
+    var x: i128 = try a + a;
+    x = try x - a;
+    x = try x * a;
+    x = try -x;
+    var y: u128 = try b + b;
+    y = try y - b;
+    y = try y * b;
+    return x ^ (y as! i128);
+}
+
+run main() -> u8 {
+    var a: i128 = @syscall_x86_64(39) as i128;
+    var b: u128 = a as! u128;
+    var f: f64 = (a as! f64) * 1.5;
+    var g: f32 = (a as! f32) * 1.5;
+    var n: u128 = b & 7;
+    @debug(a / 3);
+    @debug(a % 3);
+    @debug(b / 3);
+    @debug(b % 3);
+    @debug(-a);
+    @debug(a * a);
+    @debug(b * b - b + b);
+    @debug(((~a & a) | (b as! i128)) ^ a);
+    @debug(a << n);
+    @debug(a >> n);
+    @debug(b << n);
+    @debug(b >> n);
+    @debug(a as! f64);
+    @debug(a as! f32);
+    @debug(b as! f64);
+    @debug(b as! f32);
+    @debug(f as! i128);
+    @debug(f as! u128);
+    @debug(g as! i128);
+    @debug(g as! u128);
+    @debug(a < (b as! i128));
+    @debug(checked(a, b) catch 0);
+    return 0;
+}
+";
+    fs::create_dir_all(dir).unwrap();
+    let file = dir.join("wide.vz");
+    fs::write(&file, SRC).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_vzc"))
+        .arg(&file)
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "vzc failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let run = Command::new(dir.join("wide")).status().unwrap();
+    if !run.success() {
+        return Err(format!("the -O2 binary failed: {run}"));
+    }
+    // The flags vzc passes, at -O0.
+    let out = Command::new("cc")
+        .args([
+            "-std=c11",
+            "-O0",
+            "-ffp-contract=off",
+            "-fno-strict-aliasing",
+            "-nostdlib",
+            "-static",
+            "-ffreestanding",
+            "-fno-stack-protector",
+            "-fno-builtin",
+            "-o",
+            "wide_o0",
+            "wide.vz.c",
+        ])
+        .current_dir(dir)
+        .output()
+        .unwrap();
+    if !out.status.success() {
+        return Err(format!(
+            "cc -O0 failed\n{}",
+            String::from_utf8_lossy(&out.stderr)
+        ));
+    }
+    let run = Command::new(dir.join("wide_o0")).status().unwrap();
+    if !run.success() {
+        return Err(format!("the -O0 binary failed: {run}"));
+    }
+    Ok(())
+}
+
 fn static_elf(dir: &Path) -> Result<(), String> {
     const SRC: &str = "\
 run main() -> u8 {
@@ -461,7 +566,7 @@ struct Kind {
     global: &'static str,
 }
 
-const KINDS: [Kind; 17] = [
+const KINDS: [Kind; 19] = [
     Kind {
         ty: "i32",
         var: "i",
@@ -486,6 +591,18 @@ const KINDS: [Kind; 17] = [
         var: "w",
         local: "cw",
         global: "GW",
+    },
+    Kind {
+        ty: "i128",
+        var: "h",
+        local: "ch",
+        global: "GH",
+    },
+    Kind {
+        ty: "u128",
+        var: "q",
+        local: "cq",
+        global: "GQ",
     },
     Kind {
         ty: "f64",
@@ -568,17 +685,20 @@ const KINDS: [Kind; 17] = [
     },
 ];
 
-const BINARY: [&str; 13] = [
-    "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||",
+const BINARY: [&str; 18] = [
+    "+", "-", "*", "/", "%", "==", "!=", "<", "<=", ">", ">=", "&&", "||", "&", "|", "^", "<<",
+    ">>",
 ];
-const UNARY: [&str; 4] = ["-", "!", "*", "&"];
-const COMPOUND: [&str; 5] = ["+=", "-=", "*=", "/=", "%="];
+const UNARY: [&str; 5] = ["-", "!", "*", "&", "~"];
+const COMPOUND: [&str; 10] = ["+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>="];
 const CASTS: [&str; 2] = ["as", "as!"];
-const TARGETS: [&str; 15] = [
+const TARGETS: [&str; 17] = [
     "i32",
     "u8",
     "isize",
     "usize",
+    "i128",
+    "u128",
     "f64",
     "bool",
     "Mode",
@@ -599,6 +719,8 @@ const GI: i32 = 7;
 const GU: u8 = 200;
 const GZ: isize = -5;
 const GW: usize = 4096;
+const GH: i128 = -9;
+const GQ: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
 const GF: f64 = 1.5;
 const GB: bool = true;
 const GE: Mode = Mode::Write;
@@ -617,6 +739,8 @@ const MATRIX_LOCALS: &str = "\
     var u: u8 = 200;
     var z: isize = -5;
     var w: usize = 4096;
+    var h: i128 = -9;
+    var q: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
     var f: f64 = 1.5;
     var b: bool = true;
     var e: Mode = Mode::Write;
@@ -630,6 +754,8 @@ const MATRIX_LOCALS: &str = "\
     const cu: u8 = 200;
     const cz: isize = -5;
     const cw: usize = 4096;
+    const ch: i128 = -9;
+    const cq: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
     const cf: f64 = 1.5;
     const cb: bool = true;
     const ce: Mode = Mode::Write;
@@ -643,9 +769,9 @@ const MATRIX_LOCALS: &str = "\
 ";
 
 /// The names `MATRIX_DECLS` declares.
-const DEFS: [&str; 17] = [
+const DEFS: [&str; 19] = [
     "Mode", "Point", "GI", "GU", "GZ", "GW", "GF", "GB", "GE", "GS", "GA", "GSL", "Oops", "GR",
-    "boom", "Box", "GG",
+    "boom", "Box", "GG", "GH", "GQ",
 ];
 
 /// `src` with each name in `DEFS` qualified as `defs::name`.
@@ -858,7 +984,7 @@ fn generic_matrix(dir: &Path) -> (usize, Vec<String>) {
     );
     let mut programs = Vec::new();
     // The literal kinds repeat the types of the others.
-    for k in KINDS.iter().take(13) {
+    for k in KINDS.iter().take(15) {
         for line in &lines {
             let src = format!(
                 "{MATRIX_DECLS}fn generic(T: type, x: T, y: T) -> void {{\n    {line}\n}}\n\

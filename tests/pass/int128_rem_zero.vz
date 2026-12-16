@@ -1,0 +1,7 @@
+// trap: division by zero
+run main() -> u8 {
+    var a: i128 = -170141183460469231731687303715884105728;
+    var b: i128 = 0;
+    @debug(a % b);
+    return 0;
+}

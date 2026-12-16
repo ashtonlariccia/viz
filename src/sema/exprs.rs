@@ -1,7 +1,7 @@
 use std::ops::{Add, Div, Mul, Sub};
 
 use super::decls::{path_span, path_text};
-use super::types::{is_aggregate, is_wide, narrow, unknown};
+use super::types::{fits, is_aggregate, is_wide, narrow, rank, unknown, unsigned, wrap};
 use super::*;
 
 impl Sema<'_> {
@@ -595,6 +595,11 @@ impl Sema<'_> {
                             self.type_name(ty)
                         );
                         self.error(arg.span, message);
+                    } else if ty.bits() == Some(128) {
+                        let what = if n == 0 { "number" } else { "argument" };
+                        let message =
+                            format!("syscall {what} cannot be {ty}; cast it to 64 bits with 'as!'");
+                        self.error(arg.span, message);
                     }
                 }
                 Some((Type::Isize, None))
@@ -652,7 +657,7 @@ impl Sema<'_> {
         let (ty, value) = match &mut e.kind {
             ExprKind::Int(v) => {
                 let ty = hint.expect("untyped literals without a hint are rejected above");
-                (ty, Some(self.int_literal(i128::from(*v), ty, span)?))
+                (ty, Some(self.int_literal(*v, ty, span)?))
             }
             ExprKind::Float(text) => {
                 let ty = hint.expect("untyped literals without a hint are rejected above");
@@ -721,11 +726,16 @@ impl Sema<'_> {
                 let value = operand.value.as_ref().map(|v| Value::Int(1 - v.int()));
                 (Type::Bool, value)
             }
+            ExprKind::Unary {
+                op: UnaryOp::BitNot,
+                operand,
+            } => self.bit_not(operand, hint, span)?,
             ExprKind::Binary {
                 op,
                 op_span,
                 lhs,
                 rhs,
+                ..
             } => self.binary(*op, *op_span, lhs, rhs, hint)?,
             ExprKind::If { cond, then, els } => self.if_expr(cond, then, els, hint)?,
             ExprKind::Match { scrutinee, arms } => self.match_expr(span, scrutinee, arms, hint)?,
@@ -1291,24 +1301,25 @@ impl Sema<'_> {
             && let Some(ty) = hint
             && ty.is_signed()
         {
-            let v = i128::from(v);
             let (min, _) = ty.range().expect("signed types are integers");
+            // `i128::MIN` negated is itself, and is the one value past `i128::MAX` that fits.
+            let neg = (v <= i128::MIN.unsigned_abs()).then(|| (v as i128).wrapping_neg());
             if let Some((low, _)) = narrow(ty)
-                && -v < low
+                && neg.is_some_and(|n| n < low)
             {
                 let message =
                     format!("integer literal {v} out of range for {ty}, which may be 32-bit");
                 self.error(operand.span, message);
                 return None;
             }
-            if -v < min {
+            let Some(neg) = neg.filter(|&n| n >= min) else {
                 self.error(
                     operand.span,
                     format!("integer literal {v} out of range for {ty}"),
                 );
                 return None;
-            }
-            return Some((ty, Some(Value::Int(-v))));
+            };
+            return Some((ty, Some(Value::Int(neg))));
         }
         let ty = self.expr(operand, hint)?;
         if !ty.is_signed() && !ty.is_float() {
@@ -1331,6 +1342,104 @@ impl Sema<'_> {
             self.fault(OVERFLOW, span);
         }
         Some((ty, value))
+    }
+
+    /// `~operand`. A literal operand takes its type from context.
+    pub(super) fn bit_not(&mut self, operand: &mut Expr, hint: Option<Type>, span: Span) -> Typed {
+        let ty = self.expr(operand, hint)?;
+        if !ty.is_integer() {
+            self.error(span, format!("cannot apply '~' to {}", self.type_name(ty)));
+            return None;
+        }
+        let value = match &operand.value {
+            Some(_) if self.untaken > 0 => None,
+            Some(v) => {
+                let v = v.int();
+                let r = self.in_range(Some(wrap(!v, ty)), ty, is_wide(v, ty), span)?;
+                Some(Value::Int(r))
+            }
+            None => None,
+        };
+        Some((ty, value))
+    }
+
+    /// `lhs << rhs` or `lhs >> rhs`. Unlike the other binary operators, the sides have their own
+    /// types: a literal on the left takes its type from context only.
+    pub(super) fn shift(
+        &mut self,
+        op: BinOp,
+        op_span: Span,
+        lhs: &mut Expr,
+        rhs: &mut Expr,
+        hint: Option<Type>,
+    ) -> Typed {
+        let Some(ty) = self.expr(lhs, hint) else {
+            // Checking an untyped amount without a type would only repeat the lhs error.
+            if !untyped(rhs) {
+                self.expr(rhs, None);
+            }
+            return None;
+        };
+        let wide = ty.is_integer() && lhs.value.as_ref().is_some_and(|v| is_wide(v.int(), ty));
+        self.shift_amount(op, op_span, ty, rhs, wide)?;
+        let value = match (&lhs.value, &rhs.value) {
+            (Some(l), Some(r)) if self.untaken == 0 => {
+                Some(self.fold(op, l.clone(), r.clone(), ty, op_span)?)
+            }
+            _ => None,
+        };
+        Some((ty, value))
+    }
+
+    /// Types and checks `rhs`, the amount of a shift of a `ty`: any unsigned integer, and if
+    /// constant, less than `ty`'s width. A literal takes the unsigned type of that width. `wide`
+    /// is set if the left side is a constant that `as!` made wider than 32 bits.
+    pub(super) fn shift_amount(
+        &mut self,
+        op: BinOp,
+        op_span: Span,
+        ty: Type,
+        rhs: &mut Expr,
+        wide: bool,
+    ) -> Option<()> {
+        if !ty.is_integer() {
+            let rt = if untyped(rhs) {
+                ty
+            } else {
+                self.expr(rhs, None)?
+            };
+            self.op_error(op, op_span, ty, rt);
+            return None;
+        }
+        let rt = self.expr(rhs, Some(unsigned(ty)))?;
+        if !rt.is_integer() {
+            self.op_error(op, op_span, ty, rt);
+            return None;
+        }
+        if rt.is_signed() {
+            let message = format!("shift amount must be unsigned, found {rt}");
+            self.error(rhs.span, message);
+            return None;
+        }
+        let bits = ty.bits().expect("checked above");
+        match &rhs.value {
+            None => self.fault(BAD_SHIFT, op_span),
+            Some(_) if self.untaken > 0 => {}
+            Some(n) => {
+                // Unsigned, so its bit pattern is its value.
+                let n = n.int() as u128;
+                let message = if n >= u128::from(bits) {
+                    format!("shift by {n}, {ty} has {bits} bits")
+                } else if narrow(ty).is_some() && !wide && n >= 32 {
+                    format!("shift by {n}, {ty} may be 32-bit")
+                } else {
+                    return Some(());
+                };
+                self.error(rhs.span, message);
+                return None;
+            }
+        }
+        Some(())
     }
 
     pub(super) fn if_expr(
@@ -1496,7 +1605,7 @@ impl Sema<'_> {
         for p in arms.iter_mut().flat_map(|a| &mut a.patterns) {
             p.interval = self.pattern(p, ty);
             match p.interval {
-                Some((lo, hi)) => intervals.push((lo, hi, p.span)),
+                Some((lo, hi)) => intervals.push((rank(lo, ty), rank(hi, ty), p.span)),
                 None => ok = false,
             }
         }
@@ -1511,8 +1620,8 @@ impl Sema<'_> {
             if let Some((end, prev)) = covered {
                 if lo <= end {
                     let later = if at.start > prev.start { at } else { prev };
-                    let message = format!("value {} is already covered", self.show(lo, ty));
-                    self.error(later, message);
+                    let shown = self.show(rank(lo, ty), ty);
+                    self.error(later, format!("value {shown} is already covered"));
                 }
                 if hi <= end {
                     continue;
@@ -1546,31 +1655,37 @@ impl Sema<'_> {
                 self.error(span, format!("match on {ty} needs an 'else' arm"));
             }
         } else {
-            let (min, max) = ty.range().unwrap_or((0, 1));
-            let mut next = min;
+            let (min, max) = match ty.range() {
+                Some((min, max)) => (rank(min, ty), rank(max as i128, ty)),
+                None => (0, 1),
+            };
+            // The lowest value not covered yet, or `None` once the intervals reach the top.
+            let mut next = Some(min);
             for &(lo, hi, _) in &intervals {
-                if lo > next {
-                    break;
+                match next {
+                    Some(n) if lo <= n && hi >= n => next = hi.checked_add(1),
+                    Some(n) if lo <= n => {}
+                    _ => break,
                 }
-                next = next.max(hi + 1);
             }
-            if next <= max && !has_else {
-                let message = format!(
-                    "match is not exhaustive: {} not covered",
-                    self.show(next, ty)
-                );
-                self.error(span, message);
-            }
-            if next > max && has_else {
-                self.warning(arms[last].span, "unreachable code");
+            match next.filter(|&n| n <= max) {
+                Some(n) if !has_else => {
+                    let shown = self.show(rank(n, ty), ty);
+                    self.error(
+                        span,
+                        format!("match is not exhaustive: {shown} not covered"),
+                    );
+                }
+                None if has_else => self.warning(arms[last].span, "unreachable code"),
+                _ => {}
             }
         }
-        let v = scrutinee.value.as_ref()?.int();
+        let v = rank(scrutinee.value.as_ref()?.int(), ty);
         arms.iter().position(|a| {
             a.patterns.is_empty()
                 || a.patterns.iter().any(|p| {
                     let (lo, hi) = p.interval.expect("set above");
-                    (lo..=hi).contains(&v)
+                    (rank(lo, ty)..=rank(hi, ty)).contains(&v)
                 })
         })
     }
@@ -1595,15 +1710,18 @@ impl Sema<'_> {
                 let (lo, hi) = (self.pattern_end(lo, ty), self.pattern_end(hi, ty));
                 let (lo, hi) = (lo?, hi?);
                 let (op, last) = if *inclusive {
-                    ("..=", hi)
+                    ("..=", Some(rank(hi, ty)))
                 } else {
-                    ("..", hi - 1)
+                    ("..", rank(hi, ty).checked_sub(1))
                 };
-                if lo > last {
-                    self.error(p.span, format!("empty range {lo}{op}{hi}"));
-                    return None;
+                match last.filter(|&last| rank(lo, ty) <= last) {
+                    Some(last) => Some((lo, rank(last, ty))),
+                    None => {
+                        let (lo, hi) = (self.show(lo, ty), self.show(hi, ty));
+                        self.error(p.span, format!("empty range {lo}{op}{hi}"));
+                        None
+                    }
                 }
-                Some((lo, last))
             }
         }
     }
@@ -1701,6 +1819,8 @@ impl Sema<'_> {
                 return None;
             }
             (Type::Bool, lt)
+        } else if op.is_shift() {
+            return self.shift(op, op_span, lhs, rhs, hint);
         } else {
             let (lt, rt) = self.operands(lhs, rhs, hint)?;
             if lt != rt || !arithmetic(op, lt) {
@@ -1765,22 +1885,44 @@ impl Sema<'_> {
             (Value::Float(l), Value::Float(r)) => return self.fold_float(op, l, r, ty, span),
             (l, r) => (l.int(), r.int()),
         };
+        // A `u128` is its bit pattern, so it compares and computes as unsigned.
+        let unsigned = ty == Type::U128;
+        let order = if unsigned {
+            (l as u128).cmp(&(r as u128))
+        } else {
+            l.cmp(&r)
+        };
         let value = match op {
-            BinOp::Add => l.checked_add(r),
-            BinOp::Sub => l.checked_sub(r),
-            BinOp::Mul => l.checked_mul(r),
             BinOp::Div | BinOp::Rem if r == 0 => {
                 self.error(span, "division by zero in constant expression");
                 return None;
             }
-            BinOp::Div => Some(l / r),
+            BinOp::Add if unsigned => (l as u128).checked_add(r as u128).map(|v| v as i128),
+            BinOp::Sub if unsigned => (l as u128).checked_sub(r as u128).map(|v| v as i128),
+            BinOp::Mul if unsigned => (l as u128).checked_mul(r as u128).map(|v| v as i128),
+            BinOp::Div if unsigned => Some(((l as u128) / (r as u128)) as i128),
+            BinOp::Rem if unsigned => Some(((l as u128) % (r as u128)) as i128),
+            BinOp::Shr if unsigned => Some(((l as u128) >> r) as i128),
+            BinOp::Add => l.checked_add(r),
+            BinOp::Sub => l.checked_sub(r),
+            BinOp::Mul => l.checked_mul(r),
+            // `i128::MIN / -1` overflows i128 itself.
+            BinOp::Div => l.checked_div(r),
+            BinOp::Rem if r == -1 => Some(0),
             BinOp::Rem => Some(l % r),
-            BinOp::Eq => return Some(Value::Int((l == r).into())),
-            BinOp::Ne => return Some(Value::Int((l != r).into())),
-            BinOp::Lt => return Some(Value::Int((l < r).into())),
-            BinOp::Le => return Some(Value::Int((l <= r).into())),
-            BinOp::Gt => return Some(Value::Int((l > r).into())),
-            BinOp::Ge => return Some(Value::Int((l >= r).into())),
+            // Every value is sign-extended, or zero-extended if unsigned, so these keep it in
+            // range. The caller checked the shift amount.
+            BinOp::BitAnd => Some(l & r),
+            BinOp::BitOr => Some(l | r),
+            BinOp::BitXor => Some(l ^ r),
+            BinOp::Shl => Some(wrap(l << r, ty)),
+            BinOp::Shr => Some(l >> r),
+            BinOp::Eq => return Some(Value::Int(order.is_eq().into())),
+            BinOp::Ne => return Some(Value::Int(order.is_ne().into())),
+            BinOp::Lt => return Some(Value::Int(order.is_lt().into())),
+            BinOp::Le => return Some(Value::Int(order.is_le().into())),
+            BinOp::Gt => return Some(Value::Int(order.is_gt().into())),
+            BinOp::Ge => return Some(Value::Int(order.is_ge().into())),
             BinOp::And => return Some(Value::Int((l != 0 && r != 0).into())),
             BinOp::Or => return Some(Value::Int((l != 0 || r != 0).into())),
         };
@@ -1821,9 +1963,9 @@ impl Sema<'_> {
         Some(Value::Float(v))
     }
 
-    /// `value` is `None` if it overflowed i128. `usize` and `isize` may be 32-bit, so a result
-    /// outside their 32-bit range is an overflow unless an operand is `wide`: already outside it,
-    /// which only `as!` can make.
+    /// `value` is `None` if it overflowed i128, or for a `u128`, u128. `usize` and `isize` may be
+    /// 32-bit, so a result outside their 32-bit range is an overflow unless an operand is `wide`:
+    /// already outside it, which only `as!` can make.
     pub(super) fn in_range(
         &mut self,
         value: Option<i128>,
@@ -1831,14 +1973,14 @@ impl Sema<'_> {
         wide: bool,
         span: Span,
     ) -> Option<i128> {
-        let (min, max) = ty.range().expect("arithmetic is only on integers");
-        let (low, high) = match narrow(ty) {
-            Some(range) if !wide => range,
-            _ => (min, max),
-        };
+        let narrow = narrow(ty).filter(|_| !wide);
         match value {
-            Some(v) if (low..=high).contains(&v) => Some(v),
-            Some(v) if (min..=max).contains(&v) => {
+            Some(v)
+                if fits(v, ty) && narrow.is_none_or(|(low, high)| (low..=high).contains(&v)) =>
+            {
+                Some(v)
+            }
+            Some(v) if fits(v, ty) => {
                 let message = format!("overflow in constant expression: {ty} may be 32-bit");
                 self.error(span, message);
                 None
@@ -1850,14 +1992,16 @@ impl Sema<'_> {
         }
     }
 
-    pub(super) fn int_literal(&mut self, v: i128, ty: Type, span: Span) -> Option<Value> {
+    pub(super) fn int_literal(&mut self, v: u128, ty: Type, span: Span) -> Option<Value> {
         if ty.is_float() {
             let f = if ty == Type::F32 {
                 f64::from(v as f32)
             } else {
                 v as f64
             };
-            if f as i128 != v {
+            // Converting back saturates, so 2^128, rounded up from near u128 max, needs its own
+            // test.
+            if f >= 2f64.powi(128) || f as u128 != v {
                 let message = format!("integer literal {v} cannot be represented exactly in {ty}");
                 self.error(span, message);
                 return None;
@@ -1870,7 +2014,7 @@ impl Sema<'_> {
             return None;
         };
         if let Some((_, high)) = narrow(ty)
-            && v > high
+            && v > high as u128
         {
             let message = format!("integer literal {v} out of range for {ty}, which may be 32-bit");
             self.error(span, message);
@@ -1880,7 +2024,8 @@ impl Sema<'_> {
             self.error(span, format!("integer literal {v} out of range for {ty}"));
             return None;
         }
-        Some(Value::Int(v))
+        // Below `i128::MAX` unless it's a `u128`, which keeps its bit pattern.
+        Some(Value::Int(v as i128))
     }
 }
 
@@ -1897,9 +2042,10 @@ where
     }
 }
 
-/// Whether arithmetic operator `op` applies to `ty`. Floats have no `%`.
+/// Whether arithmetic or bitwise operator `op` applies to `ty`. Floats have no `%` and no bitwise
+/// operators.
 pub(super) fn arithmetic(op: BinOp, ty: Type) -> bool {
-    ty.is_integer() || (ty.is_float() && op != BinOp::Rem)
+    ty.is_integer() || (ty.is_float() && op != BinOp::Rem && !op.is_bitwise())
 }
 
 /// Whether `e` is built only from number literals, or is an array literal, so its type must come
@@ -1908,14 +2054,32 @@ pub(super) fn untyped(e: &Expr) -> bool {
     match &e.kind {
         ExprKind::Int(_) | ExprKind::Float(_) => true,
         ExprKind::Unary {
-            op: UnaryOp::Neg,
+            op: UnaryOp::Neg | UnaryOp::BitNot,
             operand,
         } => untyped(operand),
-        ExprKind::Binary { op, lhs, rhs, .. } => op.is_arithmetic() && untyped(lhs) && untyped(rhs),
+        // A shift's amount never gives the left side its type.
+        ExprKind::Binary { op, lhs, .. } if op.is_shift() => untyped(lhs),
+        ExprKind::Binary { op, lhs, rhs, .. } => {
+            (op.is_arithmetic() || op.is_bitwise()) && untyped(lhs) && untyped(rhs)
+        }
         ExprKind::If { then, els, .. } => untyped(then) && untyped(els),
         ExprKind::Match { arms, .. } => arms.iter().all(|a| untyped(&a.body)),
         ExprKind::ArrayLit(_) | ExprKind::ArrayFill(_) => true,
         _ => false,
+    }
+}
+
+/// The largest integer literal in untyped `e`, or 0 if it has none.
+pub(super) fn max_literal(e: &Expr) -> u128 {
+    match &e.kind {
+        ExprKind::Int(v) => *v,
+        ExprKind::Unary { operand, .. } => max_literal(operand),
+        ExprKind::Binary { lhs, rhs, .. } => max_literal(lhs).max(max_literal(rhs)),
+        ExprKind::If { then, els, .. } => max_literal(then).max(max_literal(els)),
+        ExprKind::Match { arms, .. } => {
+            arms.iter().map(|a| max_literal(&a.body)).max().unwrap_or(0)
+        }
+        _ => 0,
     }
 }
 

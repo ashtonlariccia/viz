@@ -1,0 +1,15 @@
+// error: 10:32
+// error: 11:28
+// error: 12:36
+// A 128-bit integer can't be a syscall number or argument, since they're passed as 64-bit values.
+run main() -> u8 {
+    var n: u128 = 39;
+    var a: i128 = 1;
+    var ok: u64 = 1;
+    var u: u128 = 1;
+    @debug(@syscall_x86_64(39, a));
+    @debug(@syscall_x86_64(n));
+    @debug(@syscall_x86_64(39, ok, u));
+    @debug(@syscall_x86_64(n as! u64, a as! i64));
+    return 0;
+}

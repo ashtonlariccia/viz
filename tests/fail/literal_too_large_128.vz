@@ -1,0 +1,8 @@
+// error: 5:19
+// error: 6:19
+// Literals go up to u128 max, in any base.
+run main() -> u8 {
+    var a: u128 = 340282366920938463463374607431768211456;
+    var b: u128 = 0x100000000000000000000000000000000;
+    return 0;
+}

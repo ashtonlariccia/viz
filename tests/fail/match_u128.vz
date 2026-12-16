@@ -1,0 +1,19 @@
+// error: 5:12
+// error: 13:9
+// A match on u128 is checked over its whole range: MAX is missing here, and covered twice below.
+fn top(v: u128) -> u8 {
+    return match (v) {
+        0..0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF => 0,
+    };
+}
+
+fn twice(v: u128) -> u8 {
+    return match (v) {
+        0..=0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF => 0,
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF => 1,
+    };
+}
+
+run main() -> u8 {
+    return top(1) + twice(1);
+}

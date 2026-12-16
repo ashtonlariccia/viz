@@ -1,0 +1,59 @@
+// expect: 0
+// stdout: Fault::Overflow
+// stdout: 340282366920938463463374607431768211455
+// stdout: Fault::Overflow
+// stdout: -170141183460469231731687303715884105727
+// stdout: Fault::Overflow
+// stdout: 18446744073709551616
+// stdout: Fault::Overflow
+// stdout: -170141183460469231731687303715884105727
+// stdout: Fault::Overflow
+// stdout: -170141183460469231731687303715884105728
+// stdout: Fault::DivByZero
+// stdout: Fault::DivByZero
+// stdout: 5
+// 128-bit arithmetic under `try`: overflow is checked, and division faults as at any width.
+
+fn add(a: u128, b: u128) -> !void {
+    @debug(try a + b);
+}
+
+fn sub(a: i128, b: i128) -> !void {
+    @debug(try a - b);
+}
+
+fn mul(a: u128, b: u128) -> !void {
+    @debug(try a * b);
+}
+
+fn neg(a: i128) -> !void {
+    @debug(try -a);
+}
+
+fn div(a: i128, b: i128) -> !void {
+    @debug(try a / b);
+}
+
+fn rem(a: u128, b: u128) -> !void {
+    @debug(try a % b);
+}
+
+run main() -> u8 {
+    var umax: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF;
+    var imin: i128 = -170141183460469231731687303715884105728;
+    var imax: i128 = 170141183460469231731687303715884105727;
+    add(umax, 1) catch (e) { @debug(e); };
+    add(umax - 1, 1) catch (e) { @debug(e); };
+    sub(imin, 1) catch (e) { @debug(e); };
+    sub(imin, -1) catch (e) { @debug(e); };
+    mul(1 << 64, 1 << 64) catch (e) { @debug(e); };
+    mul(1 << 63, 2) catch (e) { @debug(e); };
+    neg(imin) catch (e) { @debug(e); };
+    neg(imax) catch (e) { @debug(e); };
+    div(imin, -1) catch (e) { @debug(e); };
+    div(imin, 1) catch (e) { @debug(e); };
+    div(1, 0) catch (e) { @debug(e); };
+    rem(5, 0) catch (e) { @debug(e); };
+    rem(umax, 10) catch (e) { @debug(e); };
+    return 0;
+}

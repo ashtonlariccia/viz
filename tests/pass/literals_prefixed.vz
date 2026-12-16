@@ -1,0 +1,91 @@
+// expect: 0
+// warning: 83:22
+// warning: 87:32
+// warning: 88:38
+// stdout: 127
+// stdout: -128
+// stdout: 32767
+// stdout: -32768
+// stdout: 2147483647
+// stdout: -2147483648
+// stdout: 9223372036854775807
+// stdout: -9223372036854775808
+// stdout: 170141183460469231731687303715884105727
+// stdout: -170141183460469231731687303715884105728
+// stdout: 9223372036854775807
+// stdout: -9223372036854775808
+// stdout: 0
+// stdout: 255
+// stdout: 65535
+// stdout: 4294967295
+// stdout: 18446744073709551615
+// stdout: 340282366920938463463374607431768211455
+// stdout: 18446744073709551615
+// stdout: 129
+// stdout: 255
+// stdout: 32769
+// stdout: 65535
+// stdout: 4294967295
+// stdout: 4294967295
+// stdout: 18446744073709551615
+// stdout: 340282366920938463463374607431768211455
+// stdout: 170141183460469231731687303715884105728
+// stdout: -128
+// stdout: 127
+// stdout: 255
+// stdout: 43981
+// stdout: 255
+// stdout: -1
+// stdout: -128
+// stdout: 1
+// stdout: 3
+// stdout: 493
+// Hex, binary and octal literals: each type's MAX and MIN in hex, each base at each width, mixed-case
+// hex digits, and a prefixed literal typed like a decimal one.
+
+const MODE: u32 = 0o755;
+
+run main() -> u8 {
+    @debug(0x7F as i8);
+    @debug(-0x80 as i8);
+    @debug(0x7FFF as i16);
+    @debug(-0x8000 as i16);
+    @debug(0x7FFFFFFF as i32);
+    @debug(-0x80000000 as i32);
+    @debug(0x7FFFFFFFFFFFFFFF as i64);
+    @debug(-0x8000000000000000 as i64);
+    @debug(0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF as i128);
+    @debug(-0x80000000000000000000000000000000 as i128);
+    @debug(0x7FFFFFFFFFFFFFFF as! isize);
+    @debug(-0x8000000000000000 as! isize);
+    @debug(0x0 as u8);
+    @debug(0xFF as u8);
+    @debug(0xFFFF as u16);
+    @debug(0xFFFFFFFF as u32);
+    @debug(0xFFFFFFFFFFFFFFFF as u64);
+    @debug(0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF as u128);
+    @debug(0xFFFFFFFFFFFFFFFF as! usize);
+    @debug(0b10000001 as u8);
+    @debug(0o377 as u8);
+    @debug(0b1000000000000001 as u16);
+    @debug(0o177777 as u16);
+    @debug(0o37777777777 as u32);
+    @debug(0b11111111111111111111111111111111 as u32);
+    @debug(0o1777777777777777777777 as u64);
+    @debug(0o3777777777777777777777777777777777777777777 as u128);
+    @debug(0b10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000 as u128);
+    @debug(-0b10000000 as i8);
+    @debug(0o177 as i8);
+    @debug(0xFf as u8);
+    @debug(0xaBcD as u16);
+    var b: u8 = 0xFF;
+    @debug(b);
+    var d: i8 = 0xFF as! i8;
+    @debug(d);
+    var x: i8 = -0x80;
+    @debug(x);
+    @debug(0x10000000000000001 as! u8);
+    @debug((0x10000000000000000 + 3) as! u8);
+    @debug(MODE);
+    return 0;
+}

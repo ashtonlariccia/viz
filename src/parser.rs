@@ -515,10 +515,12 @@ impl Parser<'_> {
             TokenKind::I16 => Type::I16,
             TokenKind::I32 => Type::I32,
             TokenKind::I64 => Type::I64,
+            TokenKind::I128 => Type::I128,
             TokenKind::U8 => Type::U8,
             TokenKind::U16 => Type::U16,
             TokenKind::U32 => Type::U32,
             TokenKind::U64 => Type::U64,
+            TokenKind::U128 => Type::U128,
             TokenKind::Isize => Type::Isize,
             TokenKind::Usize => Type::Usize,
             TokenKind::F32 => Type::F32,
@@ -1305,6 +1307,18 @@ impl Parser<'_> {
         {
             let op_span = self.next().span;
             let rhs = self.binary(prec + 1)?;
+            // The error goes at whichever operator comes second.
+            if let Some(first) = mixed(op, &lhs) {
+                let message = format!("mixing '{first}' and '{op}' needs parentheses");
+                return Err(Diagnostic::error(op_span, message));
+            }
+            if let Some(second) = mixed(op, &rhs) {
+                let ExprKind::Binary { op_span, .. } = rhs.kind else {
+                    unreachable!("only binary expressions mix")
+                };
+                let message = format!("mixing '{op}' and '{second}' needs parentheses");
+                return Err(Diagnostic::error(op_span, message));
+            }
             let span = Span {
                 start: lhs.span.start,
                 end: rhs.span.end,
@@ -1314,6 +1328,7 @@ impl Parser<'_> {
                 op_span,
                 lhs: Box::new(lhs),
                 rhs: Box::new(rhs),
+                parens: false,
             };
             lhs = Expr::new(kind, span);
             if op.is_comparison() && binop(self.peek()).is_some_and(|(o, _)| o.is_comparison()) {
@@ -1345,12 +1360,13 @@ impl Parser<'_> {
         Ok(e)
     }
 
-    /// `-`, `!` and `&`. The operand of `&` is everything after it at this level, so `&s.x` is
-    /// the address of field `x`.
+    /// `-`, `!`, `~` and `&`. The operand of `&` is everything after it at this level, so `&s.x`
+    /// is the address of field `x`.
     fn unary(&mut self) -> Result<Expr, Diagnostic> {
         let op = match self.peek() {
             TokenKind::Minus => Some(UnaryOp::Neg),
             TokenKind::Bang => Some(UnaryOp::Not),
+            TokenKind::Tilde => Some(UnaryOp::BitNot),
             TokenKind::Amp => None,
             _ => return self.postfix(),
         };
@@ -1553,10 +1569,14 @@ impl Parser<'_> {
         let kind = match t.kind {
             TokenKind::Int => {
                 self.next();
-                let value = self
-                    .text(t.span)
-                    .parse()
-                    .map_err(|_| Diagnostic::error(t.span, "integer literal too large"))?;
+                let text = self.text(t.span);
+                let value = match text.get(..2) {
+                    Some("0x") => u128::from_str_radix(&text[2..], 16),
+                    Some("0b") => u128::from_str_radix(&text[2..], 2),
+                    Some("0o") => u128::from_str_radix(&text[2..], 8),
+                    _ => text.parse(),
+                }
+                .map_err(|_| Diagnostic::error(t.span, "integer literal too large"))?;
                 ExprKind::Int(value)
             }
             TokenKind::Float => {
@@ -1580,10 +1600,12 @@ impl Parser<'_> {
             | TokenKind::I16
             | TokenKind::I32
             | TokenKind::I64
+            | TokenKind::I128
             | TokenKind::U8
             | TokenKind::U16
             | TokenKind::U32
             | TokenKind::U64
+            | TokenKind::U128
             | TokenKind::Isize
             | TokenKind::Usize
             | TokenKind::F32
@@ -1694,7 +1716,10 @@ impl Parser<'_> {
             TokenKind::Match => return self.match_expr(),
             TokenKind::LParen => {
                 self.next();
-                let inner = self.expr()?;
+                let mut inner = self.expr()?;
+                if let ExprKind::Binary { parens, .. } = &mut inner.kind {
+                    *parens = true;
+                }
                 let close = self.expect(TokenKind::RParen, "')'")?;
                 let span = Span {
                     start: t.span.start,
@@ -1765,6 +1790,11 @@ fn compound_op(kind: TokenKind) -> Option<BinOp> {
         TokenKind::StarEq => BinOp::Mul,
         TokenKind::SlashEq => BinOp::Div,
         TokenKind::PercentEq => BinOp::Rem,
+        TokenKind::AmpEq => BinOp::BitAnd,
+        TokenKind::PipeEq => BinOp::BitOr,
+        TokenKind::CaretEq => BinOp::BitXor,
+        TokenKind::ShlEq => BinOp::Shl,
+        TokenKind::ShrEq => BinOp::Shr,
         _ => return None,
     })
 }
@@ -1780,13 +1810,34 @@ fn binop(kind: TokenKind) -> Option<(BinOp, u8)> {
         TokenKind::Le => (BinOp::Le, 3),
         TokenKind::Gt => (BinOp::Gt, 3),
         TokenKind::Ge => (BinOp::Ge, 3),
-        TokenKind::Plus => (BinOp::Add, 4),
-        TokenKind::Minus => (BinOp::Sub, 4),
-        TokenKind::Star => (BinOp::Mul, 5),
-        TokenKind::Slash => (BinOp::Div, 5),
-        TokenKind::Percent => (BinOp::Rem, 5),
+        TokenKind::Pipe => (BinOp::BitOr, 4),
+        TokenKind::Caret => (BinOp::BitXor, 5),
+        TokenKind::Amp => (BinOp::BitAnd, 6),
+        TokenKind::Shl => (BinOp::Shl, 7),
+        TokenKind::Shr => (BinOp::Shr, 7),
+        TokenKind::Plus => (BinOp::Add, 8),
+        TokenKind::Minus => (BinOp::Sub, 8),
+        TokenKind::Star => (BinOp::Mul, 9),
+        TokenKind::Slash => (BinOp::Div, 9),
+        TokenKind::Percent => (BinOp::Rem, 9),
         _ => return None,
     })
+}
+
+/// The operator of `operand`, if `op` can't take it unparenthesized: both are arithmetic or
+/// bitwise, at least one is bitwise, and they differ.
+fn mixed(op: BinOp, operand: &Expr) -> Option<BinOp> {
+    let ExprKind::Binary {
+        op: inner,
+        parens: false,
+        ..
+    } = operand.kind
+    else {
+        return None;
+    };
+    let level = |o: BinOp| o.is_arithmetic() || o.is_bitwise();
+    (level(op) && level(inner) && (op.is_bitwise() || inner.is_bitwise()) && op != inner)
+        .then_some(inner)
 }
 
 #[cfg(test)]
@@ -1839,6 +1890,7 @@ mod tests {
                 let op = match op {
                     UnaryOp::Neg => "-",
                     UnaryOp::Not => "!",
+                    UnaryOp::BitNot => "~",
                 };
                 format!("({op} {})", show(operand))
             }
@@ -2039,5 +2091,32 @@ mod tests {
         assert_eq!(expr("[0, ..]"), "[0 ..]");
         assert_eq!(expr("[[1, 2], [3, 4]]"), "[[1 2] [3 4]]");
         assert_eq!(expr("[x, ..][0]"), "(index [x ..] 0)");
+    }
+
+    #[test]
+    fn bitwise_precedence() {
+        assert_eq!(expr("a & m == 0"), "(== (& a m) 0)");
+        assert_eq!(expr("a | b != 0 && c"), "(&& (!= (| a b) 0) c)");
+        assert_eq!(expr("a | b | c"), "(| (| a b) c)");
+        assert_eq!(expr("a << 1 << 2"), "(<< (<< a 1) 2)");
+        assert_eq!(expr("(a & b) | c"), "(| (& a b) c)");
+        assert_eq!(expr("a | (b & c)"), "(| a (& b c))");
+        assert_eq!(expr("~a & b"), "(& (~ a) b)");
+        assert_eq!(expr("-a | b"), "(| (- a) b)");
+        assert_eq!(expr("a & b as u8"), "(& a (as b))");
+        assert_eq!(expr("a & &b"), "(& a (addr b))");
+        assert_eq!(expr("a&&b"), "(&& a b)");
+        assert_eq!(expr("a + b * c"), "(+ a (* b c))");
+    }
+
+    #[test]
+    fn prefixed_literals() {
+        assert_eq!(expr("0xFf"), "255");
+        assert_eq!(expr("0b1010"), "10");
+        assert_eq!(expr("0o755"), "493");
+        assert_eq!(
+            expr("0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF"),
+            u128::MAX.to_string()
+        );
     }
 }

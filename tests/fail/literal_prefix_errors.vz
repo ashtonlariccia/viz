@@ -1,0 +1,24 @@
+// error: 13:13
+// error: 14:13
+// error: 15:13
+// error: 16:13
+// error: 17:13
+// error: 18:13
+// error: 19:17
+// error: 20:15
+// error: 21:15
+// error: 22:17
+// Prefixes are lowercase, need a digit, and take only their base's digits.
+run main() -> u8 {
+    var a = 0X1F;
+    var b = 0B1;
+    var c = 0O7;
+    var d = 0x;
+    var e = 0b;
+    var f = 0o;
+    var g = 0b102;
+    var h = 0o8;
+    var i = 0xG;
+    var j = 0x1fz;
+    return 0;
+}

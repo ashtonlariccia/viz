@@ -7,7 +7,13 @@ impl Sema<'_> {
     /// first, then each set's in load order, then declaration order. Combined sets get their
     /// codes once names resolve, in `set_codes`.
     pub(super) fn declare_sets(&mut self, program: &Program) {
-        let fault = ["OutOfBounds", "DivByZero", "Overflow", "BadCast"];
+        let fault = [
+            "OutOfBounds",
+            "DivByZero",
+            "Overflow",
+            "BadCast",
+            "BadShift",
+        ];
         self.sets.push(Set {
             name: "Fault".to_string(),
             module: None,

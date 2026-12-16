@@ -1,0 +1,7 @@
+// error: 3:12
+// An enum's backing type is u8, u16, u32, u64 or usize.
+enum Wide: u128 { Lo, Hi }
+
+run main() -> u8 {
+    return 0;
+}

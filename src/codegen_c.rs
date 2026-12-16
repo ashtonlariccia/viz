@@ -6,16 +6,18 @@ use crate::ir::{BinOp, Enum, Func, Inst, Place, Program, Root, Step, Term, Trap}
 /// Startup, syscalls, traps and `@debug` output, in place of a C library.
 const RUNTIME: &str = include_str!("runtime.c");
 
-const INTEGERS: [Type; 10] = [
+const INTEGERS: [Type; 12] = [
     Type::I8,
     Type::I16,
     Type::I32,
     Type::I64,
+    Type::I128,
     Type::Isize,
     Type::U8,
     Type::U16,
     Type::U32,
     Type::U64,
+    Type::U128,
     Type::Usize,
 ];
 
@@ -151,6 +153,7 @@ fn error_names(out: &mut String, names: &[String]) {
 /// a helper that saturates. The bounds are powers of two, exact in either float type.
 fn saturate(out: &mut String, from: Type, to: Type) {
     let (min, max) = to.range().expect("an integer type");
+    let bits = to.bits().expect("an integer type");
     let (cf, ct) = (ctype(from), ctype(to));
     let (high, max) = if to == Type::Usize {
         // usize may be 32-bit. SIZE_MAX converts to exactly 2^32 or 2^64, or stays exact, and
@@ -160,15 +163,17 @@ fn saturate(out: &mut String, from: Type, to: Type) {
         // The same for isize, whose INTPTR_MIN is a power of two in either width.
         (format!("({cf})INTPTR_MAX"), "INTPTR_MAX".to_string())
     } else {
-        let high = format!("0x1p{}", (max + 1).trailing_zeros());
-        (high, literal(to, Value::Int(max)))
+        // One past the largest value.
+        let high = format!("0x1p{}", if to.is_signed() { bits - 1 } else { bits });
+        // A `u128` max is its bit pattern, -1.
+        (high, literal(to, Value::Int(max as i128)))
     };
     let low = if to == Type::Isize {
         format!("({cf})INTPTR_MIN")
     } else if min == 0 {
         "-1.0".to_string()
     } else {
-        format!("-0x1p{}", (-min).trailing_zeros())
+        format!("-0x1p{}", bits - 1)
     };
     let min = literal(to, Value::Int(min));
     writeln!(
@@ -272,6 +277,12 @@ fn func(out: &mut String, p: &Program, f: &Func) {
                 addr.0,
                 name.len()
             ),
+            Term::Trap(Trap::BadShift { amount, ty }) => format!(
+                "vzrt_trap_shift(t{}, \"{ty}\", {}, {});",
+                amount.0,
+                ty.to_string().len(),
+                ty.bits().expect("only integers shift")
+            ),
         };
         writeln!(out, "    {term}").unwrap();
     }
@@ -323,8 +334,9 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
             regs.resize(7, "0".to_string());
             format!("t{} = (intptr_t)vzrt_syscall({});", dst.0, regs.join(", "))
         }
-        // Signed overflow is UB in C, and narrow types promote to int, so `+ - *` and
-        // negation are done in uint64_t and converted back to the Viz type.
+        // Signed overflow is UB in C, and narrow types promote to int, so `+ - *`, negation and
+        // the bitwise operators are done in uint64_t, or for 128-bit types unsigned __int128, and
+        // converted back to the Viz type.
         Inst::Unary {
             op: UnaryOp::Neg,
             dst,
@@ -335,8 +347,16 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
             dst,
             src,
         } => {
-            let ty = ctype(f.temps[dst.0]);
-            format!("t{} = ({ty})(0 - (uint64_t)t{});", dst.0, src.0)
+            let (ty, w) = (ctype(f.temps[dst.0]), wide(f.temps[dst.0]));
+            format!("t{} = ({ty})(0 - ({w})t{});", dst.0, src.0)
+        }
+        Inst::Unary {
+            op: UnaryOp::BitNot,
+            dst,
+            src,
+        } => {
+            let (ty, w) = (ctype(f.temps[dst.0]), wide(f.temps[dst.0]));
+            format!("t{} = ({ty})~({w})t{};", dst.0, src.0)
         }
         Inst::Unary {
             op: UnaryOp::Not,
@@ -350,13 +370,24 @@ fn inst(p: &Program, f: &Func, inst: &Inst) -> String {
             let signed = f.temps[l].is_signed();
             match op {
                 _ if f.temps[l].is_float() => format!("t{d} = t{l} {c} t{r};"),
-                BinOp::Add | BinOp::Sub | BinOp::Mul => {
-                    format!("t{d} = ({ty})((uint64_t)t{l} {c} (uint64_t)t{r});")
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::And | BinOp::Or | BinOp::Xor => {
+                    let w = wide(f.temps[l]);
+                    format!("t{d} = ({ty})(({w})t{l} {c} ({w})t{r});")
                 }
+                // A signed left shift is UB in C when bits reach the sign, and a signed right
+                // shift of a negative value is implementation-defined. Shifting the complement of
+                // a negative value fills with ones once it's complemented back.
+                BinOp::Shl => format!("t{d} = ({ty})(({})t{l} << t{r});", wide(f.temps[l])),
+                BinOp::Shr if signed => {
+                    let w = wide(f.temps[l]);
+                    format!("t{d} = ({ty})(t{l} < 0 ? ~(~({w})t{l} >> t{r}) : ({w})t{l} >> t{r});")
+                }
+                BinOp::Shr => format!("t{d} = ({ty})(t{l} >> t{r});"),
                 // MIN / -1 and MIN % -1 are UB in C. Dividing by -1 is negation, and the
                 // remainder is always 0.
                 BinOp::Div if signed => {
-                    format!("t{d} = t{r} == -1 ? ({ty})(0 - (uint64_t)t{l}) : ({ty})(t{l} / t{r});")
+                    let w = wide(f.temps[l]);
+                    format!("t{d} = t{r} == -1 ? ({ty})(0 - ({w})t{l}) : ({ty})(t{l} / t{r});")
                 }
                 BinOp::Rem if signed => format!("t{d} = t{r} == -1 ? 0 : ({ty})(t{l} % t{r});"),
                 BinOp::Div | BinOp::Rem => format!("t{d} = ({ty})(t{l} {c} t{r});"),
@@ -467,6 +498,8 @@ fn print(p: &Program, ty: Type, value: &str) -> String {
         }
         Type::Ptr(_) => format!("vzrt_debug_ptr((uintptr_t){value});"),
         Type::Error(_) => format!("vzrt_debug_error({value});"),
+        Type::I128 => format!("vzrt_debug_i128({value});"),
+        Type::U128 => format!("vzrt_debug_u128({value});"),
         ty if ty.is_signed() => format!("vzrt_debug_i64((int64_t){value});"),
         _ => format!("vzrt_debug_u64((uint64_t){value});"),
     }
@@ -835,6 +868,11 @@ fn literal(ty: Type, value: Value) -> String {
     if value == i64::MIN.into() {
         // C has no negative literals, and 9223372036854775808 doesn't fit in long long.
         format!("({ty})(-9223372036854775807ll - 1)")
+    } else if value < i64::MIN.into() || value > u64::MAX.into() {
+        // C has no 128-bit literals. A `u128` is its bit pattern already.
+        let bits = value as u128;
+        let (hi, lo) = (bits >> 64, bits as u64);
+        format!("({ty})((((unsigned __int128){hi}u) << 64) | (unsigned __int128){lo}u)")
     } else if value < 0 {
         format!("({ty})({value}ll)")
     } else {
@@ -855,6 +893,11 @@ fn c_op(op: BinOp) -> &'static str {
         BinOp::Le => "<=",
         BinOp::Gt => ">",
         BinOp::Ge => ">=",
+        BinOp::And => "&",
+        BinOp::Or => "|",
+        BinOp::Xor => "^",
+        BinOp::Shl => "<<",
+        BinOp::Shr => ">>",
     }
 }
 
@@ -864,11 +907,13 @@ fn ctype(ty: Type) -> &'static str {
         Type::I16 => "int16_t",
         Type::I32 => "int32_t",
         Type::I64 => "int64_t",
+        Type::I128 => "__int128",
         Type::Isize => "intptr_t",
         Type::U8 | Type::Bool => "uint8_t",
         Type::U16 => "uint16_t",
         Type::U32 => "uint32_t",
         Type::U64 => "uint64_t",
+        Type::U128 => "unsigned __int128",
         Type::Usize => "size_t",
         Type::F32 => "float",
         Type::F64 => "double",
@@ -888,6 +933,16 @@ fn ctype(ty: Type) -> &'static str {
     }
 }
 
+/// The unsigned type that integer type `ty`'s wrapping arithmetic is done in: wide enough that
+/// it doesn't promote to `int`.
+fn wide(ty: Type) -> &'static str {
+    if ty.bits() == Some(128) {
+        "unsigned __int128"
+    } else {
+        "uint64_t"
+    }
+}
+
 /// The unsigned type with the width of integer type `ty`.
 fn unsigned_ctype(ty: Type) -> &'static str {
     match ty {
@@ -895,6 +950,7 @@ fn unsigned_ctype(ty: Type) -> &'static str {
         Type::I16 | Type::U16 => "uint16_t",
         Type::I32 | Type::U32 => "uint32_t",
         Type::I64 | Type::U64 => "uint64_t",
+        Type::I128 | Type::U128 => "unsigned __int128",
         Type::Isize => "uintptr_t",
         Type::Usize => "size_t",
         _ => unreachable!("not an integer type"),

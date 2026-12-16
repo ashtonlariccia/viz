@@ -1,0 +1,63 @@
+// error: 27:23
+// error: 28:28
+// error: 29:20
+// error: 30:40
+// error: 33:14
+// error: 34:15
+// error: 35:14
+// error: 36:14
+// error: 37:12
+// error: 38:12
+// error: 39:17
+// error: 40:15
+// error: 41:14
+// error: 42:12
+// error: 43:17
+// error: 44:17
+// error: 46:17
+// error: 48:11
+// error: 49:10
+// error: 52:7
+// warning: 57:12
+// error: 57:21
+// Bitwise operators take integers only, a shift amount is unsigned, and a constant amount must
+// be below the width, 32 for usize and isize, which may be 32-bit.
+enum Mode: u8 { Read, Write }
+
+const OVER: u8 = 1 << 8;
+const NARROW: usize = 1 << 32;
+const ALL: usize = ~(0 as usize);
+const WIDE: usize = (1 as usize) << 31 << 1;
+
+fn ops(x: u8, i: i32, b: bool, fl: f64, m: Mode, p: *u8, y: u16) -> void {
+    @debug(b & b);
+    @debug(fl | fl);
+    @debug(m ^ m);
+    @debug(p & p);
+    @debug(~b);
+    @debug(~fl);
+    @debug(x << i);
+    @debug(fl << x);
+    @debug(x & y);
+    @debug(1 << x);
+    @debug(x << 8);
+    @debug(x >> -1);
+    var w: isize = 1;
+    @debug(w >> 32);
+    var t: u8 = 1;
+    t <<= i;
+    t &= b;
+    @debug(t);
+    var c: bool = b;
+    c |= b;
+    @debug(c);
+}
+
+fn tried(x: u8) -> !void {
+    @debug(try x << 9);
+    return Fault::Overflow;
+}
+
+run main() -> u8 {
+    return 0;
+}

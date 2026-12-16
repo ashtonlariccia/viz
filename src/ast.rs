@@ -166,6 +166,7 @@ pub const OUT_OF_BOUNDS: u16 = 1;
 pub const DIV_BY_ZERO: u16 = 2;
 pub const OVERFLOW: u16 = 3;
 pub const BAD_CAST: u16 = 4;
+pub const BAD_SHIFT: u16 = 5;
 
 /// A type's size and alignment in bytes, by C's rules on x86_64.
 #[derive(Clone, Copy)]
@@ -183,6 +184,7 @@ pub fn layout(ty: Type, enums: &[Enum], structs: &[Struct], arrays: &[Array]) ->
         Type::I16 | Type::U16 | Type::Error(_) => (2, 2),
         Type::I32 | Type::U32 | Type::F32 => (4, 4),
         Type::I64 | Type::U64 | Type::Isize | Type::Usize | Type::F64 | Type::Ptr(_) => (8, 8),
+        Type::I128 | Type::U128 => (16, 16),
         // A pointer and a length.
         Type::Slice(_) => (16, 8),
         Type::Enum(i) => return layout(enums[i].backing, enums, structs, arrays),
@@ -437,6 +439,8 @@ impl Expr {
 /// an `f64`. A struct holds its fields in declared order.
 #[derive(Clone)]
 pub enum Value {
+    /// An integer is its value, except a `u128`, which is its bit pattern: one above `i128` max
+    /// is negative here. Every integer's 128-bit two's complement is the same `i128` either way.
     Int(i128),
     Float(f64),
     Struct(Vec<Value>),
@@ -484,7 +488,7 @@ pub enum ConstSlice {
 
 #[derive(Clone)]
 pub enum ExprKind {
-    Int(u64),
+    Int(u128),
     /// The literal's text, parsed by sema once the type is known.
     Float(String),
     Char(u8),
@@ -523,6 +527,8 @@ pub enum ExprKind {
         op_span: Span,
         lhs: Box<Expr>,
         rhs: Box<Expr>,
+        /// Written in parentheses, which the parser's mixing rule needs to know.
+        parens: bool,
     },
     If {
         cond: Box<Expr>,
@@ -644,6 +650,8 @@ pub struct FieldInit {
 pub enum UnaryOp {
     Neg,
     Not,
+    /// `~`.
+    BitNot,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -661,6 +669,11 @@ pub enum BinOp {
     Ge,
     And,
     Or,
+    BitAnd,
+    BitOr,
+    BitXor,
+    Shl,
+    Shr,
 }
 
 impl BinOp {
@@ -669,6 +682,17 @@ impl BinOp {
             self,
             BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Add | BinOp::Sub
         )
+    }
+
+    pub fn is_bitwise(self) -> bool {
+        matches!(
+            self,
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+        )
+    }
+
+    pub fn is_shift(self) -> bool {
+        matches!(self, BinOp::Shl | BinOp::Shr)
     }
 
     pub fn is_comparison(self) -> bool {
@@ -695,6 +719,11 @@ impl fmt::Display for BinOp {
             BinOp::Ge => ">=",
             BinOp::And => "&&",
             BinOp::Or => "||",
+            BinOp::BitAnd => "&",
+            BinOp::BitOr => "|",
+            BinOp::BitXor => "^",
+            BinOp::Shl => "<<",
+            BinOp::Shr => ">>",
         })
     }
 }
@@ -705,11 +734,13 @@ pub enum Type {
     I16,
     I32,
     I64,
+    I128,
     Isize,
     U8,
     U16,
     U32,
     U64,
+    U128,
     Usize,
     F32,
     F64,
@@ -788,17 +819,19 @@ pub fn intern<T: PartialEq>(table: &mut Vec<T>, t: T) -> usize {
 
 impl Type {
     /// Smallest and largest value of an integer type, or `None` for other types. `usize` gets
-    /// its widest (64-bit) range.
-    pub fn range(self) -> Option<(i128, i128)> {
+    /// its widest (64-bit) range. Every smallest value fits an `i128`, and every largest a `u128`.
+    pub fn range(self) -> Option<(i128, u128)> {
         Some(match self {
-            Type::I8 => (i8::MIN.into(), i8::MAX.into()),
-            Type::I16 => (i16::MIN.into(), i16::MAX.into()),
-            Type::I32 => (i32::MIN.into(), i32::MAX.into()),
-            Type::I64 | Type::Isize => (i64::MIN.into(), i64::MAX.into()),
+            Type::I8 => (i8::MIN.into(), i8::MAX as u128),
+            Type::I16 => (i16::MIN.into(), i16::MAX as u128),
+            Type::I32 => (i32::MIN.into(), i32::MAX as u128),
+            Type::I64 | Type::Isize => (i64::MIN.into(), i64::MAX as u128),
+            Type::I128 => (i128::MIN, i128::MAX as u128),
             Type::U8 => (0, u8::MAX.into()),
             Type::U16 => (0, u16::MAX.into()),
             Type::U32 => (0, u32::MAX.into()),
             Type::U64 | Type::Usize => (0, u64::MAX.into()),
+            Type::U128 => (0, u128::MAX),
             Type::F32
             | Type::F64
             | Type::Bool
@@ -816,10 +849,21 @@ impl Type {
         })
     }
 
+    /// The width of an integer type in bits, or `None` for other types. `usize` and `isize` are
+    /// 64 bits, as on x86_64.
+    pub fn bits(self) -> Option<u32> {
+        let (_, max) = self.range()?;
+        Some(if self.is_signed() {
+            max.count_ones() + 1
+        } else {
+            max.count_ones()
+        })
+    }
+
     pub fn is_signed(self) -> bool {
         matches!(
             self,
-            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::Isize
+            Type::I8 | Type::I16 | Type::I32 | Type::I64 | Type::I128 | Type::Isize
         )
     }
 
@@ -839,11 +883,13 @@ impl fmt::Display for Type {
             Type::I16 => "i16",
             Type::I32 => "i32",
             Type::I64 => "i64",
+            Type::I128 => "i128",
             Type::Isize => "isize",
             Type::U8 => "u8",
             Type::U16 => "u16",
             Type::U32 => "u32",
             Type::U64 => "u64",
+            Type::U128 => "u128",
             Type::Usize => "usize",
             Type::F32 => "f32",
             Type::F64 => "f64",

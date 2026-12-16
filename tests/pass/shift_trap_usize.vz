@@ -1,0 +1,7 @@
+// trap: bad shift: shift by 64, usize has 64 bits
+run main() -> u8 {
+    var x: usize = 1;
+    var n: u16 = 64;
+    @debug(x << n);
+    return 0;
+}

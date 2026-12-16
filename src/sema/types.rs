@@ -1,5 +1,5 @@
 use super::decls::{path_span, path_text};
-use super::exprs::{has_float, untyped};
+use super::exprs::{has_float, max_literal, untyped};
 use super::*;
 
 impl Sema<'_> {
@@ -742,7 +742,7 @@ impl Sema<'_> {
                     .expect("patterns are variants");
                 format!("{}::{}", self.type_name(ty), variant.name.name)
             }
-            _ => v.to_string(),
+            _ => int_text(v, ty),
         }
     }
 
@@ -921,7 +921,7 @@ impl Sema<'_> {
             }
         };
         let a = &self.array_exprs[id];
-        let len = Expr::new(ExprKind::Int(n as u64), span);
+        let len = Expr::new(ExprKind::Int(n as u128), span);
         let counted = ArrayExpr {
             module: a.module,
             elem: a.elem,
@@ -1043,8 +1043,8 @@ impl Sema<'_> {
     ) -> Typed {
         let literal = untyped(operand);
         // Under `as` a literal takes the target type. Under `as!` it takes the widest type of
-        // its kind, then converts, except that a float literal converts to a float target
-        // directly, so it is rounded only once.
+        // its kind, 64-bit unless a literal in it needs 128, then converts, except that a float
+        // literal converts to a float target directly, so it is rounded only once.
         let hint = if !literal {
             None
         } else if let Type::Ptr(_) = to {
@@ -1054,16 +1054,21 @@ impl Sema<'_> {
             Some(to)
         } else if has_float(operand) {
             Some(Type::F64)
-        } else if matches!(
-            operand.kind,
-            ExprKind::Unary {
-                op: UnaryOp::Neg,
-                ..
-            }
-        ) {
-            Some(Type::I64)
         } else {
-            Some(Type::U64)
+            let negative = matches!(
+                operand.kind,
+                ExprKind::Unary {
+                    op: UnaryOp::Neg,
+                    ..
+                }
+            );
+            let largest = max_literal(operand);
+            Some(match negative {
+                true if largest > u128::from(i64::MIN.unsigned_abs()) => Type::I128,
+                true => Type::I64,
+                false if largest > u128::from(u64::MAX) => Type::U128,
+                false => Type::U64,
+            })
         };
         let from = self.expr(operand, hint)?;
         // An enum converts to integers as its backing type does. Nothing converts to an enum.
@@ -1136,7 +1141,19 @@ impl Sema<'_> {
             return v;
         }
         match (v, to) {
-            (Value::Int(v), Type::F32) => Value::Float(f64::from(v as f32)),
+            (Value::Int(v), Type::F32) => {
+                let r = if from == Type::U128 {
+                    (v as u128) as f32
+                } else {
+                    v as f32
+                };
+                // Only a `u128` can be past f32's largest finite value.
+                if r.is_infinite() {
+                    self.warning(span, format!("constant overflowed to {r}"));
+                }
+                Value::Float(f64::from(r))
+            }
+            (Value::Int(v), Type::F64) if from == Type::U128 => Value::Float((v as u128) as f64),
             (Value::Int(v), Type::F64) => Value::Float(v as f64),
             (Value::Float(v), Type::F32) => {
                 let r = f64::from(v as f32);
@@ -1147,36 +1164,99 @@ impl Sema<'_> {
             }
             (Value::Float(v), _) if to.is_float() => Value::Float(v),
             (Value::Int(v), _) => {
-                let (min, max) = to.range().expect("only numbers convert to an integer");
-                // Keep the low bits.
-                let modulus = max - min + 1;
-                let mut r = v.rem_euclid(modulus);
-                if r > max {
-                    r -= modulus;
-                }
-                if r != v {
-                    self.warning(span, format!("constant truncated from {v} to {r}"));
+                let r = wrap(v, to);
+                // The same negative pattern is a different number as a `u128` than as anything
+                // else.
+                if r != v || (v < 0 && (from == Type::U128) != (to == Type::U128)) {
+                    let message = format!(
+                        "constant truncated from {} to {}",
+                        int_text(v, from),
+                        int_text(r, to)
+                    );
+                    self.warning(span, message);
                 }
                 Value::Int(r)
             }
             (Value::Float(v), _) => {
                 let (min, max) = to.range().expect("only numbers convert to an integer");
-                // `as` from a float saturates and turns NaN into 0, as the spec requires.
-                let r = (v as i128).clamp(min, max);
+                let bits = to.bits().expect("only numbers convert to an integer");
+                // `as` from a float saturates and turns NaN into 0, as the spec requires. Rust's
+                // casts do both.
+                let r = if to.is_signed() {
+                    (v as i128).clamp(min, max as i128)
+                } else {
+                    (v as u128).min(max) as i128
+                };
+                // Both bounds are powers of two, exact in f64.
+                let (low, high) = if to.is_signed() {
+                    (-(2f64.powi(bits as i32 - 1)), 2f64.powi(bits as i32 - 1))
+                } else {
+                    (0.0, 2f64.powi(bits as i32))
+                };
                 if v.is_nan() {
                     self.warning(span, "constant nan converted to 0");
-                } else if v as i128 != r {
+                } else if v.trunc() < low || v.trunc() >= high {
                     let shown = if from == Type::F32 {
                         format!("{:?}", v as f32)
                     } else {
                         format!("{v:?}")
                     };
-                    self.warning(span, format!("constant saturated from {shown} to {r}"));
+                    let message = format!("constant saturated from {shown} to {}", int_text(r, to));
+                    self.warning(span, message);
                 }
                 Value::Int(r)
             }
             _ => unreachable!("only numbers convert"),
         }
+    }
+}
+
+/// The low bits of `v` as a value of integer type `ty`: cut to its width, then sign-extended if
+/// it's signed.
+pub(super) fn wrap(v: i128, ty: Type) -> i128 {
+    let bits = ty.bits().expect("only integers wrap");
+    if bits == 128 {
+        return v;
+    }
+    let low = v & ((1 << bits) - 1);
+    if ty.is_signed() && low >> (bits - 1) == 1 {
+        low - (1 << bits)
+    } else {
+        low
+    }
+}
+
+/// `v`, of type `ty`, moved so that `i128` order is `ty`'s order: a `u128`'s bit pattern with
+/// its top bit flipped, and any other value as it is. Applying it twice gives `v` back.
+pub(super) fn rank(v: i128, ty: Type) -> i128 {
+    if ty == Type::U128 { v ^ i128::MIN } else { v }
+}
+
+/// The unsigned integer type with the width of integer type `ty`.
+pub(super) fn unsigned(ty: Type) -> Type {
+    match ty {
+        Type::I8 => Type::U8,
+        Type::I16 => Type::U16,
+        Type::I32 => Type::U32,
+        Type::I64 => Type::U64,
+        Type::I128 => Type::U128,
+        Type::Isize => Type::Usize,
+        _ => ty,
+    }
+}
+
+/// Whether `v` is a value of integer type `ty`. Every `i128` is the bit pattern of a `u128`.
+pub(super) fn fits(v: i128, ty: Type) -> bool {
+    let (min, max) = ty.range().expect("only integers have a range");
+    ty == Type::U128 || (v >= min && (v < 0 || v as u128 <= max))
+}
+
+/// Integer value `v` of type `ty` as messages show it.
+pub(super) fn int_text(v: i128, ty: Type) -> String {
+    if ty == Type::U128 {
+        (v as u128).to_string()
+    } else {
+        v.to_string()
     }
 }
 
@@ -1218,11 +1298,13 @@ pub(super) fn class(ty: Type) -> Option<Class> {
         Type::U16 => Class::Unsigned(16, 16),
         Type::U32 => Class::Unsigned(32, 32),
         Type::U64 => Class::Unsigned(64, 64),
+        Type::U128 => Class::Unsigned(128, 128),
         Type::Usize => Class::Unsigned(32, 64),
         Type::I8 => Class::Signed(8, 8),
         Type::I16 => Class::Signed(16, 16),
         Type::I32 => Class::Signed(32, 32),
         Type::I64 => Class::Signed(64, 64),
+        Type::I128 => Class::Signed(128, 128),
         Type::Isize => Class::Signed(32, 64),
         Type::F32 => Class::Float(24),
         Type::F64 => Class::Float(53),

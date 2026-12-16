@@ -42,6 +42,136 @@ int memcmp(const void *a, const void *b, size_t n) {
     return 0;
 }
 
+/* The libgcc helpers GCC and Clang call for 128-bit division, modulo and float conversions.
+   They use only 64-bit division, shifts and 64-bit conversions, which are inlined, so none of
+   them calls a helper the runtime doesn't define. */
+
+/* n / d with the remainder in *rem. d is never 0: division by zero traps before it gets here.
+   GCC calls this one directly, from -O2, when it needs both. */
+unsigned __int128 __udivmodti4(unsigned __int128 n, unsigned __int128 d, unsigned __int128 *rem) {
+    if ((n >> 64) == 0 && (d >> 64) == 0) {
+        *rem = (uint64_t)n % (uint64_t)d;
+        return (uint64_t)n / (uint64_t)d;
+    }
+    /* Long division, one bit at a time. r < d before each step, so the bit shifted out of r is
+       set only when the true 129-bit value is above d, and the subtraction is right modulo
+       2^128. */
+    unsigned __int128 q = 0;
+    unsigned __int128 r = 0;
+    for (int i = 127; i >= 0; i--) {
+        int carry = (int)(r >> 127);
+        r = (r << 1) | ((n >> i) & 1);
+        if (carry || r >= d) {
+            r -= d;
+            q |= (unsigned __int128)1 << i;
+        }
+    }
+    *rem = r;
+    return q;
+}
+
+static unsigned __int128 vzrt_magnitude128(__int128 v) {
+    return v < 0 ? 0 - (unsigned __int128)v : (unsigned __int128)v;
+}
+
+/* Truncates toward zero, as C does, and the remainder takes the sign of a. MIN / -1 is guarded
+   before it gets here. */
+__int128 __divmodti4(__int128 a, __int128 b, __int128 *rem) {
+    unsigned __int128 r;
+    unsigned __int128 q = __udivmodti4(vzrt_magnitude128(a), vzrt_magnitude128(b), &r);
+    *rem = (__int128)(a < 0 ? 0 - r : r);
+    return (__int128)((a < 0) != (b < 0) ? 0 - q : q);
+}
+
+unsigned __int128 __udivti3(unsigned __int128 a, unsigned __int128 b) {
+    unsigned __int128 r;
+    return __udivmodti4(a, b, &r);
+}
+
+unsigned __int128 __umodti3(unsigned __int128 a, unsigned __int128 b) {
+    unsigned __int128 r;
+    __udivmodti4(a, b, &r);
+    return r;
+}
+
+__int128 __divti3(__int128 a, __int128 b) {
+    __int128 r;
+    return __divmodti4(a, b, &r);
+}
+
+__int128 __modti3(__int128 a, __int128 b) {
+    __int128 r;
+    __divmodti4(a, b, &r);
+    return r;
+}
+
+/* v cut to 64 bits for a correctly rounded conversion, and the power of two it was cut by in
+   *shift. The bits cut off only decide rounding, so they're kept as one sticky bit, below the
+   rounding point of both float types. */
+static uint64_t vzrt_cut128(unsigned __int128 v, int *shift) {
+    uint64_t hi = (uint64_t)(v >> 64);
+    if (hi == 0) {
+        *shift = 0;
+        return (uint64_t)v;
+    }
+    int s = 64 - __builtin_clzll(hi);
+    *shift = s;
+    unsigned __int128 lost = v & (((unsigned __int128)1 << s) - 1);
+    return (uint64_t)(v >> s) | (lost != 0);
+}
+
+/* 2^s for 0 <= s <= 64, exact in a double. */
+static double vzrt_pow2(int s) {
+    return s == 0 ? 1.0 : (double)((uint64_t)1 << (s - 1)) * 2.0;
+}
+
+double __floatuntidf(unsigned __int128 v) {
+    int s;
+    uint64_t m = vzrt_cut128(v, &s);
+    return (double)m * vzrt_pow2(s);
+}
+
+/* Rounded once, to f32, before scaling, so only a value that rounds to 2^128 overflows to inf. */
+float __floatuntisf(unsigned __int128 v) {
+    int s;
+    uint64_t m = vzrt_cut128(v, &s);
+    return (float)((double)(float)m * vzrt_pow2(s));
+}
+
+double __floattidf(__int128 v) {
+    double m = __floatuntidf(vzrt_magnitude128(v));
+    return v < 0 ? -m : m;
+}
+
+float __floattisf(__int128 v) {
+    float m = __floatuntisf(vzrt_magnitude128(v));
+    return v < 0 ? -m : m;
+}
+
+/* Truncates toward zero. v is in range: the generated code saturates before converting. */
+unsigned __int128 __fixunsdfti(double v) {
+    if (v < 0x1p64) {
+        return (uint64_t)v;
+    }
+    /* v is a whole number with at most 53 significant bits, so each step is exact. */
+    uint64_t hi = (uint64_t)(v * 0x1p-64);
+    uint64_t lo = (uint64_t)(v - (double)hi * 0x1p64);
+    return ((unsigned __int128)hi << 64) | lo;
+}
+
+__int128 __fixdfti(double v) {
+    unsigned __int128 m = __fixunsdfti(v < 0 ? -v : v);
+    return (__int128)(v < 0 ? 0 - m : m);
+}
+
+unsigned __int128 __fixunssfti(float v) {
+    return __fixunsdfti(v);
+}
+
+__int128 __fixsfti(float v) {
+    return __fixdfti(v);
+}
+
 /* Linux x86_64: number in rax, arguments in rdi, rsi, rdx, r10, r8, r9, result in rax. The
    kernel ignores arguments a syscall doesn't take, so unused ones are passed as 0. */
 static int64_t vzrt_syscall(uint64_t n, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4,
@@ -107,6 +237,14 @@ static void vzrt_out(const void *p, size_t n) {
 static char *vzrt_decimal(char *end, uint64_t v) {
     do {
         *--end = (char)('0' + v % 10);
+        v /= 10;
+    } while (v != 0);
+    return end;
+}
+
+static char *vzrt_decimal128(char *end, unsigned __int128 v) {
+    do {
+        *--end = (char)('0' + (int)(v % 10));
         v /= 10;
     } while (v != 0);
     return end;
@@ -211,6 +349,23 @@ _Noreturn static void vzrt_trap_misaligned(uintptr_t addr, const char *name, siz
     vzrt_trap(buf, (size_t)(p - buf));
 }
 
+/* A shift by n of the integer type named name, of length len, which has width bits. */
+_Noreturn static void vzrt_trap_shift(unsigned __int128 n, const char *name, size_t len,
+                                      size_t width) {
+    static const char what[] = VZRT_TRAP "bad shift: shift by ";
+    char buf[128];
+    char digits[39];
+    char *p = vzrt_cat(buf, what, sizeof what - 1);
+    char *start = vzrt_decimal128(digits + sizeof digits, n);
+    p = vzrt_cat(p, start, (size_t)(digits + sizeof digits - start));
+    p = vzrt_cat(p, ", ", 2);
+    p = vzrt_cat(p, name, len);
+    p = vzrt_cat(p, " has ", 5);
+    p = vzrt_cat_u64(p, width);
+    p = vzrt_cat(p, " bits\n", 6);
+    vzrt_trap(buf, (size_t)(p - buf));
+}
+
 /* The name of the error with the code, `Set::Variant`, and its length in n. Defined by the
    generated code. */
 static const char *vzrt_error_name(uint16_t code, size_t *n);
@@ -258,6 +413,21 @@ static void vzrt_debug_u64(uint64_t v) {
 static void vzrt_debug_i64(int64_t v) {
     char buf[21];
     char *start = vzrt_decimal(buf + sizeof buf, v < 0 ? 0 - (uint64_t)v : (uint64_t)v);
+    if (v < 0) {
+        *--start = '-';
+    }
+    vzrt_out(start, (size_t)(buf + sizeof buf - start));
+}
+
+static void vzrt_debug_u128(unsigned __int128 v) {
+    char buf[39];
+    char *start = vzrt_decimal128(buf + sizeof buf, v);
+    vzrt_out(start, (size_t)(buf + sizeof buf - start));
+}
+
+static void vzrt_debug_i128(__int128 v) {
+    char buf[40];
+    char *start = vzrt_decimal128(buf + sizeof buf, vzrt_magnitude128(v));
     if (v < 0) {
         *--start = '-';
     }

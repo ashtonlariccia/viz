@@ -1,8 +1,8 @@
 use std::collections::HashMap;
 
 use crate::ast::{
-    self, Arm, BAD_CAST, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Expr, ExprKind,
-    OUT_OF_BOUNDS, OVERFLOW, Stmt, StmtKind, Type, Value, c_name, item_c_name,
+    self, Arm, BAD_CAST, BAD_SHIFT, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO, Expr,
+    ExprKind, OUT_OF_BOUNDS, OVERFLOW, Stmt, StmtKind, Type, Value, c_name, item_c_name,
 };
 use crate::ir::{self, Block, BlockId, Func, Inst, Place, Program, Root, Step, Temp, Term, Trap};
 
@@ -334,6 +334,9 @@ impl<'a> Builder<'a> {
                                 src: dst.clone(),
                             });
                             let src = b.expr(value);
+                            if op.is_shift() && value.value.is_none() {
+                                b.shift_guard(ty, src);
+                            }
                             b.binary(*op, ty, old, src)
                         }
                         None => {
@@ -589,6 +592,15 @@ impl<'a> Builder<'a> {
         }
         let err = self.constant(Type::Error(0), Value::Int(fault.into()));
         self.fail_unless(ok, err);
+    }
+
+    /// Continues only if `amount` is below the width of `ty`, the type it shifts. Otherwise
+    /// traps, or under a `try` or `catch`, fails with `Fault::BadShift`.
+    fn shift_guard(&mut self, ty: Type, amount: Temp) {
+        let bits = ty.bits().expect("only integers shift");
+        let width = self.constant(self.temps[amount.0], Value::Int(bits.into()));
+        let ok = self.compare(ir::BinOp::Lt, amount, width);
+        self.guard(ok, Trap::BadShift { amount, ty }, BAD_SHIFT);
     }
 
     /// Under a `try` or `catch`, fails with `Fault::Overflow` if `lhs op rhs` overflows.
@@ -1080,6 +1092,10 @@ impl<'a> Builder<'a> {
             ExprKind::Binary { op, lhs, rhs, .. } => {
                 let l = self.expr(lhs);
                 let r = self.expr(rhs);
+                // A constant amount was checked at compile time.
+                if op.is_shift() && rhs.value.is_none() {
+                    self.shift_guard(ty, r);
+                }
                 self.binary(*op, ty, l, r)
             }
         }
@@ -1278,6 +1294,11 @@ fn ir_op(op: BinOp) -> ir::BinOp {
         BinOp::Le => ir::BinOp::Le,
         BinOp::Gt => ir::BinOp::Gt,
         BinOp::Ge => ir::BinOp::Ge,
+        BinOp::BitAnd => ir::BinOp::And,
+        BinOp::BitOr => ir::BinOp::Or,
+        BinOp::BitXor => ir::BinOp::Xor,
+        BinOp::Shl => ir::BinOp::Shl,
+        BinOp::Shr => ir::BinOp::Shr,
         BinOp::And | BinOp::Or => unreachable!("lowered as branches"),
     }
 }

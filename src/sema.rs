@@ -2,10 +2,10 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::mem;
 
 use crate::ast::{
-    self, Arm, Array, ArrayExpr, BAD_CAST, BinOp, CatchBody, CatchKind, ConstSlice, DIV_BY_ZERO,
-    Enum, ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, Inst, Layout, OUT_OF_BOUNDS, OVERFLOW,
-    Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct, Target, Type, TypeName,
-    UnaryOp, Value, c_name, intern,
+    self, Arm, Array, ArrayExpr, BAD_CAST, BAD_SHIFT, BinOp, CatchBody, CatchKind, ConstSlice,
+    DIV_BY_ZERO, Enum, ErrorDef, Expr, ExprKind, FieldInit, Func, Ident, Inst, Layout,
+    OUT_OF_BOUNDS, OVERFLOW, Pattern, PatternKind, Pointer, Program, Slice, Stmt, StmtKind, Struct,
+    Target, Type, TypeName, UnaryOp, Value, c_name, intern,
 };
 use crate::diag::{self, Diagnostic, Severity, Span};
 

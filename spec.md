@@ -1,9 +1,9 @@
 # Viz Language Reference
 
-Version v0.5 · @Ashton LaRiccia
+Version v0.5.1 · @Ashton LaRiccia
 
 This is the single source of truth for the Viz language and for `vzc`, its compiler. It consolidates the
-milestone specs v0 through v0.4.8, which are kept unchanged in `docs/history/` (see Appendix A). Where a
+milestone specs v0 through v0.4.8 (plus the later deltas listed in Appendix A), which are kept unchanged in `docs/history/` (see Appendix A). Where a
 later milestone changed an earlier one, only the later rule appears here.
 
 ## 1. Overview
@@ -48,8 +48,8 @@ executable that links no C library (§15). A native backend replaces the C backe
 - **Bare `_`** is reserved (future discard) and is not a valid name. Its only use is the array length `[T, _]`
   (§10.1).
 - **Keywords:** `fn run return if else while match break continue const var enum struct error try catch defer
-  errdefer use pub true false undef type void as as!`, and the type names `i8 i16 i32 i64 u8 u16 u32 u64 isize
-  usize f32 f64 bool`. Type names are reserved.
+  errdefer use pub true false undef type void as as!`, and the type names `i8 i16 i32 i64 i128 u8 u16 u32 u64 u128
+  isize usize f32 f64 bool`. Type names are reserved.
 - `as!` is one token: no whitespace between `as` and `!`. `as?` is set aside for a future checked cast.
 - `default` is a **contextual keyword**: special only as the first word of an entry in an enum body (§8.1).
   Elsewhere it's an ordinary name.
@@ -74,7 +74,11 @@ A leading underscore never counts as lowercase, so `_temp` is rejected.
 
 ### 2.4 Literals
 
-- **Integer literals:** decimal only, no separators.
+- **Integer literals:** decimal, or hex `0x1F`, binary `0b1010`, octal `0o755`. Prefixes are lowercase only (`0X1F` is
+  an error); hex digits may be either case. At least one digit follows a prefix, and every digit must be valid for the
+  base (`0b102` is an error at `2`). No digit separators. A prefixed literal is just another way to write a value: it's
+  typed like a decimal literal (§3.4), so `0xFF` is 255 and `var x: i8 = 0xFF;` is an error (write `0xFF as! i8` for
+  `-1`). Any literal up to `u128` max is accepted; whether it fits is checked by type.
 - **Float literals:** `1.5`, `1.5e3`, `2.0e-4`, `3.0E8`. Digits are required on **both** sides of `.`, so `.5` and
   `5.` are errors (this keeps `0..x` free for ranges). The exponent is `e`/`E` with an optional sign. An exponent
   without a `.` is also a float literal: `1e20`, `2E+3`. An `e` must be followed by digits: `1.5e` is an error.
@@ -115,6 +119,8 @@ How literals get their types is in §3.4.
 | --- | --- | --- |
 | `i8` `i16` `i32` `i64` | 1, 2, 4, 8 bytes | Two's complement, wrapping |
 | `u8` `u16` `u32` `u64` | 1, 2, 4, 8 bytes | Wrapping |
+| `i128` | 16 bytes, 16-byte aligned | Two's complement, wrapping |
+| `u128` | 16 bytes, 16-byte aligned | Wrapping |
 | `isize` | 4 or 8 bytes | Signed, pointer width on the target |
 | `usize` | 4 or 8 bytes | Unsigned, pointer width on the target |
 | `f32` | 4 bytes | IEEE 754 single |
@@ -208,6 +214,8 @@ converts to it on its own, so `var p: *const i32 = if (c) &x else &k;` is allowe
 | `isize` | `i64` | `as` |
 | `i64`, `u32`, `u64`, `usize` | `isize` | `as!` |
 | `isize` | `i32` or narrower, any unsigned | `as!` |
+| `u8`–`u64`, `usize` | `u128`, `i128` | `as` |
+| `i8`–`i64`, `isize` | `i128` | `as` |
 | `bool` | any integer | `as`, giving `0` or `1` |
 
 Integer → `bool` is never allowed (write `x != 0`). `bool` → float is not allowed.
@@ -220,7 +228,7 @@ Integer → `bool` is never allowed (write `x != 0`). `bool` → float is not al
 | `f64` | `f32` | `as!` | Round to nearest; too large → `±inf` |
 | `i8` `i16` `u8` `u16` | `f32` | `as` | Exact (24-bit mantissa) |
 | `i8`–`i32`, `u8`–`u32` | `f64` | `as` | Exact (53-bit mantissa) |
-| Wider integers (`i32 → f32`, `i64`/`u64`/`usize`/`isize → f64`, …) | float | `as!` | Round to nearest |
+| Wider integers (`i32 → f32`, `i64`/`u64`/`usize`/`isize → f64`, `i128`/`u128` → either, …) | float | `as!` | Round to nearest. `u128 → f32` gives `+inf` from 2^128 − 2^103 up, past `f32`'s largest finite value |
 | Any float | Any integer | `as!` | Truncate toward zero. **Saturate:** out of range clamps to the type's min/max, and `NaN → 0` |
 
 **Enums** (§8.1):
@@ -251,10 +259,12 @@ Integer → `bool` is never allowed (write `x != 0`). `bool` → float is not al
 
 - An untyped literal before `as` takes the target type: `5 as i32` is an `i32`, and the literal must fit. This gives
   literals a type where nothing else does (`@debug(5 as i32)`, `1 as i32 == 1`).
-- An untyped integer literal before `as!` is typed `u64` (or `i64` if negative), then converted. This is the "trust
+- An untyped integer literal before `as!` is typed `u64` (or `i64` if negative), or `u128` (`i128`) if it doesn't fit
+  64 bits, then converted. This is the "trust
   me" form: `5000000000 as! usize` works on 64-bit and wraps on 32-bit.
 - "Literal" here includes any expression built only from literals (`(1 + 2) as! u8`). Before `as!`, such an integer
-  expression is `i64` if it starts with unary `-`, and `u64` otherwise.
+  expression is `i64` if it starts with unary `-`, and `u64` otherwise, or `i128`/`u128` if any integer literal in it
+  doesn't fit 64 bits.
 - An untyped float literal before `as` or `as!` with a float target takes the target type, so `0.1 as! f32` is
   rounded once. Before `as!` with an integer target it is `f64`: `1.5 as! i32` is `1`.
 
@@ -312,7 +322,7 @@ A **constant expression** is built only from:
 It may not contain calls, `@syscall_x86_64`, `&`, `.ptr()`, pointer casts, `try`, `catch`, or reads of a slice's
 length or elements. Constant expressions appear as global const initializers, array lengths, enum values, struct
 field defaults, and `match` patterns; local `const` initializers are folded with the same rules, for overflow
-detection. Evaluation rules are in §5.6.
+detection. Evaluation rules are in §5.7.
 
 ### 4.4 Type inference
 
@@ -396,14 +406,24 @@ Binary and cast operators, highest first; parentheses override:
 
 | Level | Operators | Associativity |
 | --- | --- | --- |
-| 1 | Prefix `-`, `!`, `*`, `&` | Right |
+| 1 | Prefix `-`, `!`, `~`, `*`, `&` | Right |
 | 2 | `as`, `as!` | Left |
 | 3 | `*` `/` `%` | Left |
 | 4 | `+` `-` | Left |
-| 5 | `==` `!=` `<` `<=` `>` `>=` | None: `a < b < c` is a parse error |
-| 6 | `&&` | Left |
-| 7 | `\|\|` | Left |
+| 5 | `<<` `>>` | Left |
+| 6 | `&` | Left |
+| 7 | `^` | Left |
+| 8 | `\|` | Left |
+| 9 | `==` `!=` `<` `<=` `>` `>=` | None: `a < b < c` is a parse error |
+| 10 | `&&` | Left |
+| 11 | `\|\|` | Left |
 
+- **Mixing rule for levels 3–8:** when an operator from levels 3–8 has an operand that is an unparenthesized binary
+  expression from levels 3–8, and either of them is bitwise (levels 5–8), they must be the **same operator**. Otherwise
+  it's a parse error at the second operator: `mixing '&' and '|' needs parentheses`. So `a | b | c` and `a << 1 << 2`
+  are fine, but `a & b | c`, `a + b << 2`, `a * b & c` and `a << 1 >> 2` need parentheses. Arithmetic alone keeps its
+  normal precedence (`a + b * c`). Prefixes and casts bind tighter, so `~a & b` and `a & b as u8` are fine.
+- Bitwise operators bind tighter than comparisons: `a & MASK == 0` is `(a & MASK) == 0`.
 - **Postfix forms** bind tightest: calls `f(...)`, `.field`, `[i]` and `[lo..hi]`, `.len()`, `.ptr()`, and postfix
   `!` (`open(p)!.size`).
 - **Prefix `*`** binds to the nearest operand (a name, a call, or a parenthesized expression) **before** the postfix
@@ -438,14 +458,41 @@ Binary and cast operators, highest first; parentheses override:
 - Runtime division by zero follows IEEE: `±inf` or `NaN`. **No trap.**
 - No truthiness.
 
-### 5.4 Comparison and logic
+### 5.4 Bitwise operators
+
+| Operator | Meaning |
+| --- | --- |
+| `a & b`, `a \| b`, `a ^ b` | AND, OR, XOR |
+| `~a` | NOT: flips every bit |
+| `a << n`, `a >> n` | Shift left, shift right |
+
+- **Integers only**, any width and sign. `bool`, floats, enums, pointers and every other type are errors.
+- `&`, `|`, `^`: both sides the same type; literals adapt.
+- `~a` has `a`'s type. On a literal it takes the type from context: `var x: u8 = ~0;` is 255, `var y: i32 = ~0;` is
+  `-1`.
+- **Shifts** are the exception to the same-type rule. The left side is any integer and gives the result type. The
+  amount is **any unsigned integer type** (`x << i` with `x: u64`, `i: u8`); a signed amount is an error. A literal on
+  the left takes its type from context only, never from the amount. A literal amount takes the left side's type if
+  that's unsigned, and otherwise the unsigned type of the same width: in `x << 3` with `x: i32`, `3` is a `u32`.
+- `<<` drops the bits shifted out and never faults, even under `try`. On signed values it works on the bit pattern:
+  `(1 as i8) << 7` is `-128`.
+- `>>` is **logical** on unsigned (fills with zeros) and **arithmetic** on signed (fills with the sign bit):
+  `-16 >> 2` is `-4`.
+- **Shift amount out of range:** an amount equal to or greater than the left side's width in bits traps when bare
+  (`bad shift: shift by 9, i8 has 8 bits`) and gives `Fault::BadShift` under `try`/`catch` (§12.3). A constant amount
+  out of range is a compile error.
+- `&&` is one token, so `a&&b` is logical AND. Prefix `&` (address) and binary `&` (AND) are told apart by position.
+- **`|` in `match` patterns stays alternation**, and `|` in error-set declarations and return types stays set union. A
+  pattern is never a bitwise expression; give such a value a name with `const`.
+
+### 5.5 Comparison and logic
 
 - Comparisons return `bool`. `bool` supports only `==` and `!=`.
 - `&&`, `||`, `!` take `bool` operands only, no truthiness. `&&` and `||` short-circuit.
 - Arithmetic on `bool` is a compile error.
 - Which operators apply to enums, structs, pointers, arrays, slices and error sets is listed in their own sections.
 
-### 5.5 Evaluation order
+### 5.6 Evaluation order
 
 - **Left to right, guaranteed.** Arguments (data, then context) are evaluated left to right before the call. Struct
   literal fields are evaluated in the order written in the literal, array literal elements left to right.
@@ -458,7 +505,7 @@ Binary and cast operators, highest first; parentheses override:
   So `*pick() = compute();` calls `pick` before `compute`, and `x += f(&x);` adds `f`'s result to the value `x` had
   before the call, exactly like `x = x + f(&x);`.
 
-### 5.6 Constant evaluation
+### 5.7 Constant evaluation
 
 Constant expressions (§4.3) are evaluated at compile time with exactly the runtime rules, including IEEE float
 arithmetic, folding `f32` math in `f32`.
@@ -467,6 +514,7 @@ arithmetic, folding `f32` math in `f32`.
 | --- | --- |
 | Integer overflow from operators (`const X: u8 = 200 + 100;`) | Error |
 | Division or `%` by zero | Error |
+| Shift amount equal to or greater than the width | Error |
 | `MIN / -1` | Overflow error |
 | `MIN % -1` | `0` |
 | A `usize` result above `u32` max, or an `isize` result outside `i32`'s range | Overflow error |
@@ -482,6 +530,8 @@ arithmetic, folding `f32` math in `f32`.
 - The only way to get a `usize` constant above `u32` max, or an `isize` constant outside `i32`'s range, is `as!`.
   Arithmetic on such a constant is checked against the 64-bit range instead: `(5000000000 as! usize) + 1` is
   accepted, but `(4294967295 as! usize) + 1` is an error, since neither operand is above `u32` max.
+- The same rule covers bitwise operators and shifts: `~(0 as usize)` and `(1 as usize) << 40` are overflow errors. A
+  constant shift amount of 32 or more on a `usize` or `isize` is an error too, since either may be 32-bit.
 - A float warning fires where `±inf` or `NaN` first appears: an operation or `f64 → f32` cast with finite (or
   non-`NaN`) operands. Later uses of that value don't warn again.
 - Until associated constants exist, `1.0 / 0.0` in a constant is an error.
@@ -490,7 +540,7 @@ arithmetic, folding `f32` math in `f32`.
   type-checked but not folded, so they raise no constant-expression error. With `const d: i32 = 0;`,
   `d != 0 && 10 / d > 1`, `if (d != 0) 10 / d else 0`, and `match (d) { 0 => 0, else => 10 / d }` are all accepted.
 
-### 5.7 Places and assignment
+### 5.8 Places and assignment
 
 - A **place** is a variable, a parameter, a global `const`, a field path, an element, or a dereference.
 - `x = e;` is a statement, not an expression: `x = y = 3` is an error.
@@ -499,19 +549,19 @@ arithmetic, folding `f32` math in `f32`.
 - Assigning a whole struct requires the same struct type and **no `const` field anywhere inside the struct**,
   including in nested structs. Whole-array assignment requires a `var`.
 
-### 5.8 Compound assignment
+### 5.9 Compound assignment
 
-`+=  -=  *=  /=  %=`
+`+=  -=  *=  /=  %=  &=  |=  ^=  <<=  >>=`
 
 - `x op= e` means exactly `x = x op e`, including wrapping, the division-by-zero trap, the `MIN / -1` guard, and the
-  evaluation order of §5.5.
+  evaluation order of §5.6.
 - The left side must be a writable place. Using it on a `const` or a parameter is an error.
 - Same-type rule as the plain operator. Literals adapt (`x += 1` works for any integer type).
 - It's a statement, not an expression: `a = b += 1` is an error.
 - Like plain assignment, it doesn't count as a use of the variable for the unused-variable warning.
 - No `++` / `--`.
 
-### 5.9 Expression statements
+### 5.10 Expression statements
 
 An expression statement must be a call (including a builtin call), optionally under `try`, `catch` or postfix `!`
 (§12): `f();`, `try f();`, `f() catch ...;`, `f()!;`. `a + b;` and `try a[i];` are errors. Ignoring a non-void return
@@ -551,7 +601,7 @@ return if (n < 0) 0 else n;
 - `else` is required. Every branch must have the same type (with the conversions of §3.6 when there's an expected
   type).
 - Allowed anywhere an expression is. It can't stand alone as a statement.
-- It may appear in a constant expression if all its parts are constant (§5.6).
+- It may appear in a constant expression if all its parts are constant (§5.7).
 
 ### 6.3 `while`
 
@@ -622,7 +672,7 @@ return match (c) { true => 1, false => 0 };
 - The arm's value is the value of the `match`. Every arm must have the same type, and literals take that type.
 - Commas separate arms.
 - Allowed anywhere an expression is. It can't stand alone as a statement.
-- It's a constant expression if the scrutinee and the selected arm are constant (§5.6).
+- It's a constant expression if the scrutinee and the selected arm are constant (§5.7).
 
 **Patterns:**
 
@@ -903,7 +953,7 @@ s.origin.x += 1;
 - Assigning to a field (`p.x = ...`, `p.x += ...`) requires the root binding to be a `var` (or a `*T` deref, §9.3) and
   no `const` field anywhere along the path.
 - A `const` binding or a parameter of struct type is fully immutable, fields included.
-- Assigning a whole struct follows §5.7.
+- Assigning a whole struct follows §5.8.
 
 **Copies:** assignment, passing an argument, and returning a struct all **copy the whole struct**. The convention is
 to pass structs by pointer: `*const S` to read, `*S` to modify. The compiler doesn't enforce this.
@@ -965,7 +1015,7 @@ Whether the pointer *variable itself* can be repointed comes from its binding:
 
 ### 9.2 Taking an address: `&`
 
-- `&place` gives the address of a place (§5.7): a variable, a parameter, a global `const`, a field path
+- `&place` gives the address of a place (§5.8): a variable, a parameter, a global `const`, a field path
   (`&s.origin.x`, `&ORIGIN.x`), an element (`&a[i]`), or a dereference (`&*p.x`).
 - The result is `*T` if the place is writable: a `var`, or a non-`const` field or element reached through a `var`, a
   `*T` or a `[T]`. Otherwise it's `*const T`: a `const` binding (local or global), a parameter, a `const` field, or
@@ -994,7 +1044,7 @@ Whether the pointer *variable itself* can be repointed comes from its binding:
   dereferenced must be a `*T`, and no field after it may be `const`.
 - Each `*` decides on its own, from the type of the pointer it dereferences. With `pp: *const *i32`, `*pp = q;` is an
   error but `**pp = 5;` is allowed, because `*pp` is a `*i32`.
-- Whole-struct assignment through a pointer (`*p = q;`) follows §5.7.
+- Whole-struct assignment through a pointer (`*p = q;`) follows §5.8.
 - **No auto-dereference:** `p.x` where `p` is a pointer is an error. The message suggests `*p.x`.
 
 ### 9.4 No null
@@ -1331,7 +1381,8 @@ run main() -> !u8 {
 - Variants keep their identity: a `FileError::NotFound` reached through `IoError` is still `FileError::NotFound`.
 - A variant is written only with the set that declares it: `IoError::NotFound` is an error.
 
-**`Fault`** is predeclared: `Fault::OutOfBounds`, `Fault::DivByZero`, `Fault::Overflow`, `Fault::BadCast`. These are
+**`Fault`** is predeclared: `Fault::OutOfBounds`, `Fault::DivByZero`, `Fault::Overflow`, `Fault::BadCast`,
+`Fault::BadShift`. These are
 the errors produced by faulting operations (§12.3).
 
 **Error values:**
@@ -1381,6 +1432,8 @@ the errors produced by faulting operations (§12.3).
 | `a + b`, `a - b`, `a * b`, unary `-` (integers) | **Wrap**, never fault | **Overflow is checked**: `Fault::Overflow` |
 | `x += e` etc. | Same as the operator | Same as the operator (`try x += 1;`) |
 | `@bytes_as(T, bytes)` | Trap on a bad length or alignment | `Fault::BadCast` |
+| `a << n`, `a >> n` | Trap when `n` ≥ the width of `a` | `Fault::BadShift` |
+| `& \| ^ ~` | Never fault | Never fault |
 | Float operations, `as`, `as!`, comparisons | Never fault | Never fault |
 
 `try` on `+ - *` doesn't catch something that would trap. It **turns on** overflow checking that bare arithmetic never
@@ -1392,6 +1445,7 @@ rules one out:
 - a constant nonzero divisor can't give `DivByZero`
 - a constant divisor other than `-1`, or any unsigned division, can't give `Overflow`
 - a constant index or constant slice ends on an array can't give `OutOfBounds` (they're checked at compile time)
+- a constant shift amount can't give `BadShift` (it's checked at compile time)
 - a fully constant expression produces nothing (it's folded, and an overflow is a compile error)
 
 Everything else counts, so `try x + 0` can still overflow, as far as sets and exhaustiveness go.
@@ -1625,7 +1679,7 @@ run main() -> u8 {
 - **Architecture check:** using it when the compile target isn't x86_64 is a compile error. vzc compiles for the
   machine it runs on, so the check is on that machine's architecture: `'@syscall_x86_64' requires an x86_64 target`.
 - `number` and the arguments can be any expression (not just constants).
-- `number` must be an integer of any width, extended to 64 bits like an argument. A pointer as the number is an error.
+- `number` must be an integer of any width up to 64 bits, extended to 64 bits like an argument. A pointer as the number is an error.
 - **Untyped integer literals** as the number or an argument take the result type, `isize`, so `@syscall_x86_64(1, 1,
   ...)` needs no casts and negative values like `AT_FDCWD` (`-100`) work. A literal outside `i32`'s range needs `as!`
   (§3.4). A float literal is an error.
@@ -1634,7 +1688,8 @@ run main() -> u8 {
 - Not allowed in a constant expression.
 - **Argument types:** each argument must be an **integer** or a **pointer** (`*T` or `*const T`), passed as a raw 64-bit
   value. Unsigned integers are zero-extended, signed integers are sign-extended, and pointers are passed as their
-  address. `bool`, floats, enums, structs, arrays, slices and error sets are errors. Cast enums and bools with `as`.
+  address. `bool`, floats, enums, structs, arrays, slices, error sets and 128-bit integers are errors. Cast enums and bools with
+  `as`, and 128-bit integers with `as!`.
   Pass a slice as `s.ptr()` and `s.len()`.
 - **No safety:** the kernel does whatever the syscall says. A bad pointer or length can corrupt memory or crash the
   program.
@@ -1700,7 +1755,7 @@ compiler may call (`memcpy`, `memset`, `memmove`, `memcmp`), traps, the unhandle
 ### 15.3 Traps
 
 A trap is termination. It happens on integer division or `%` by zero, an out-of-bounds index or slice, a bad
-`@bytes_as`, and postfix `!` on an error, when not under `try`/`catch`. A trap:
+`@bytes_as`, a shift amount out of range, and postfix `!` on an error, when not under `try`/`catch`. A trap:
 
 1. Writes `vz: trap: <message>` and a newline to stderr (fd 2).
 2. Sends `SIGABRT` to the process itself (`kill(getpid(), SIGABRT)`). The shell shows exit code 134, and debuggers stop
@@ -1716,6 +1771,7 @@ The messages:
 | Slice | `slice out of bounds: range 2..9, length 6` (§10.2) |
 | `@bytes_as` length | `bad cast: 10 bytes is not a multiple of Point's size 16` |
 | `@bytes_as` alignment | `bad cast: address 0x7ffd5e8c3a41 is not aligned to Point's alignment 8` |
+| Shift amount out of range | `bad shift: shift by 9, i8 has 8 bits` |
 | Postfix `!` | `unwrapped error FileError::NotFound` |
 
 Nothing else runs on a trap, `defer`s included.
@@ -1790,9 +1846,9 @@ prints `0`, `1`, `2`, `true`, `65`, one per line.
 - Messages qualify a type declared in another module with that module's name (`expected Point, found geo::Point`).
 - **Error reporting** collects every error in a phase, then stops before the next phase.
 - **Warnings** never fail the build. The warnings are: unused variable (§4.2), unused import (§11.7), `use` after a
-  declaration (§11.7), ignored non-void return value (§5.9), trailing comma (§2.5), unreachable code and unreachable
+  declaration (§11.7), ignored non-void return value (§5.10), trailing comma (§2.5), unreachable code and unreachable
   `match`/`catch` arms (§6.5, §6.7, §12.5), unconditional recursion (§6.7), redundant cast (§3.6), lossy or non-finite
-  constants (§5.6), `function never returns an error` (§12.2), and `'try'`/`'catch' has no effect` (§12.4, §12.5).
+  constants (§5.7), `function never returns an error` (§12.2), and `'try'`/`'catch' has no effect` (§12.4, §12.5).
   A directive to silence them comes later.
 
 ## 17. Implementation (vzc)
@@ -1804,7 +1860,8 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
 
 - **Lexer:** builtin tokens are `@` + identifier. `as!` is one token. Float literal text is parsed with Rust's
   `str::parse::<f64>` / `::<f32>`, which are correctly rounded. `1..=5` and `1..5` lex as integer, range, integer.
-  `**` lexes as two `*`. Non-ASCII bytes are allowed inside string literals; escapes are handled in string and char
+  `**` lexes as two `*`. Integer literals parse into a `u128` by base; `0X`/`0B`/`0O` get the error
+  `integer prefixes are lowercase: '0x'`. Longest match: `<<=` before `<<` before `<=` before `<`. Non-ASCII bytes are allowed inside string literals; escapes are handled in string and char
   literals.
 - **Parser:** statement form vs expression form of `if` and `match` follows the first token. In `match` statement arms,
   a non-block body must be one of the allowed simple statements. Prefix `*` takes the nearest operand (name, call, or
@@ -1814,7 +1871,8 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
   paths are bare segments or a string, then optional `::item`, `::{...}`, `::*`, and `as`. `try` is a prefix extending
   right like `else`; `catch` is a low-precedence postfix form; after `catch`, `{` means arms, `(` a named handler,
   otherwise a value. In type position, `[set-expr] ! T`. `Name(args)` in type position is a generic instantiation. In
-  parameter lists, `;` splits data from context.
+  parameter lists, `;` splits data from context. The §5.1 mixing rule is checked here, at the operator, so the error
+  points at the second operator; the AST marks parenthesized operands so `(a & b) | c` passes.
 - **Module loader:** start from the root file, follow `use` declarations, and load each file once, keyed by its
   canonical path. Build the module graph first, then run the declarations pass over **all** modules, then check
   everything. Each module has its own top-level scope; item imports are entries in it that point at the original
@@ -1833,7 +1891,8 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
   derefs. The implicit conversions apply at the listed positions only.
 - **Exhaustiveness and overlap:** normalize every pattern to a closed integer interval `[lo, hi]` (literals → `[v, v]`,
   exclusive ranges → `[lo, hi - 1]`, `bool` → `[0, 1]`, enum variants → their values), in `i128` so every type's range
-  fits. Check overlap by sorting the intervals, and exhaustiveness by testing whether the sorted union covers the type's
+  fits, and with a wider representation (a sign flag plus a `u128` magnitude, or per-type offsets) for `u128`, whose range
+  doesn't. Check overlap by sorting the intervals, and exhaustiveness by testing whether the sorted union covers the type's
   range, or for enums the *set of declared values*. Report the first gap as the uncovered value.
 - **Return analysis, unreachable code, the recursion warning, and definite assignment** run over the AST with the same
   structural rules (branches, `return`, `break`, `continue`, literal `while (true)`). This matches walking the CFG as
@@ -1896,6 +1955,13 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
 - **Float literals** are emitted as hex floats (`%a`), with an `f` suffix for `f32`.
 - **Error unions** are `struct { uint16_t err; T val; }` (`err == 0` means success, no `val` for `void`). Error-set
   values are plain `uint16_t`. A code → name table serves `@debug`, postfix `!`, and the `run` hook.
+- **128-bit integers:** `i128` → `__int128`, `u128` → `unsigned __int128`. C has no 128-bit literals, so a value above
+  64 bits is emitted as `((((unsigned __int128)HI) << 64) | (unsigned __int128)LO)`, cast for `i128`.
+- **Bitwise:** `& | ^ ~` are computed in the unsigned type of the same width, then cast back to the Viz type (integer
+  promotion: `~` on a `u8` is an `int` in C). `<<` checks the amount, shifts in the unsigned type, and casts back
+  (signed left shift is UB in C). Signed `>>` is implementation-defined in C, so it's emitted as
+  `x < 0 ? ~(~ux >> n) : ux >> n` on the unsigned value `ux`, then cast back. The amount check is `n >= WIDTH`,
+  compared in the amount's own type.
 - **Checked overflow** uses `__builtin_add_overflow` / `__builtin_sub_overflow` / `__builtin_mul_overflow` (compiler
   builtins, not libc, and unaffected by `-fno-builtin`).
 - **`undef`** variables are C declarations with no initializer and no `memset`.
@@ -1914,6 +1980,11 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
 - Float printing uses the Schubfach algorithm for shortest round-trip output, for `f32` and `f64`. Check NaN first and
   print `nan`.
 - Pointers print through `uintptr_t` in hex with a `0x` prefix.
+- **128-bit helpers:** with `-nostdlib`, GCC and Clang call libgcc for 128-bit division, modulo and float conversions,
+  so the runtime defines all 14: `__divti3 __modti3 __udivti3 __umodti3`, `__divmodti4 __udivmodti4` (quotient and
+  remainder in one call, which GCC 16 uses from `-O2`), `__floattidf __floattisf __floatuntidf __floatuntisf`, and
+  `__fixdfti __fixsfti __fixunsdfti __fixunssfti`. Shifts and checked `+ - *` are inlined. A harness unit test compiles
+  a program using every 128-bit operation and checks that it links at `-O0` and `-O2`.
 
 ### 17.6 Known limitations
 
@@ -1941,7 +2012,7 @@ Header lines beyond those in `CLAUDE.md`:
   format is checked by shape in a harness unit test.
 - A harness unit test checks that compiled binaries are static and freestanding: no `PT_INTERP` segment and no
   `DT_NEEDED` entries.
-- **Operator matrix:** every type kind (integers including `isize`/`usize`, floats, `bool`, enums, structs, generic
+- **Operator matrix** (including `& | ^ ~ << >>` and their compound forms): every type kind (integers including `isize`/`usize`, floats, `bool`, enums, structs, generic
   struct instances, pointers, arrays, slices, error sets) runs against every operator, cast, `try`/`catch`/postfix `!`,
   `@syscall_x86_64` argument, `@sizeof`, and `@bytes_as`/`@as_bytes` element type, once with types from another module
   and once inside a generic function with `T` bound to each kind.
@@ -1950,7 +2021,8 @@ Header lines beyond those in `CLAUDE.md`:
 
 | Item | Status |
 | --- | --- |
-| Hex, binary, octal literals; digit separators | Deferred |
+| Digit separators | Deferred |
+| Rotate, popcount, leading/trailing zero count, byte swap | Later, as builtins or stdlib |
 | UTF-8 char type | Deferred |
 | Multi-line / raw string literals | Later |
 | `_ =` discard | Deferred (`_` reserved) |
@@ -1978,7 +2050,6 @@ Header lines beyond those in `CLAUDE.md`:
 | Ranged `for` over arrays and slices (and loop-scoped declarations) | Later |
 | Braceless `if` shorthand | Maybe later |
 | Loop warnings (constant `false`, condition never changes) | Dropped for now |
-| Bitwise operators and bitwise compound assignment | Undecided: operators, builtins, or a bitwise block. `\|` in patterns stays alternation |
 | Optional unwrapping `if (x) \|v\| { }` | With optionals |
 | Binding the matched value (`n @ 1..=5`), guards (`x if x > 3 =>`) | Later |
 | Matching floats | Not planned. Cast to an integer |
@@ -2039,3 +2110,4 @@ and also holds the implementation notes and test lists for its milestone.
 | v0.4.7 | 2026-12-05 | [`v0.4.7.md`](docs/history/v0.4.7.md) | Generics, type aliases, type inference, `[T, _]`, context parameters, `run -> void` |
 | v0.4.8 | 2026-12-05 | [`v0.4.8.md`](docs/history/v0.4.8.md) | `@sizeof`, `@alignof`, pointer casts, `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`, `errdefer` |
 | v0.5 | 2026-12-05 | `spec.md` | This consolidated reference. Viz is ready for a standard library |
+| v0.5.1 | not yet tagged | [`v0.5.1.md`](docs/history/v0.5.1.md) | Hex, binary and octal literals, `i128`/`u128`, bitwise operators, `Fault::BadShift` |

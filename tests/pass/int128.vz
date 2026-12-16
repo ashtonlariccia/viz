@@ -1,0 +1,186 @@
+// expect: 0
+// warning: 72:53
+// stdout: 340282366920938463463374607431768211455
+// stdout: -170141183460469231731687303715884105728
+// stdout: 170141183460469231731687303715884105727
+// stdout: 0
+// stdout: -170141183460469231731687303715884105728
+// stdout: -170141183460469231731687303715884105728
+// stdout: -170141183460469231731687303715884105728
+// stdout: 0
+// stdout: 340282366920938463463374607431768211455
+// stdout: 48611766702991209066196372490252601636
+// stdout: 8
+// stdout: 1
+// stdout: 170141183460469231731687303715884105726
+// stdout: -170141183460469231731687303715884105
+// stdout: -728
+// stdout: 56713727820156410577229101238628035242
+// stdout: -2
+// stdout: 16
+// stdout: 16
+// stdout: 16
+// stdout: 16
+// stdout: 32
+// stdout: Wide { a: 1, b: -2 }
+// stdout: 200
+// stdout: 200
+// stdout: 18446744073709551615
+// stdout: 4096
+// stdout: -5
+// stdout: -9223372036854775808
+// stdout: -7
+// stdout: -1
+// stdout: 340282366920938463463374607431768211455
+// stdout: 1
+// stdout: 44
+// stdout: 18446744073709551615
+// stdout: 3.402823669209385e+38
+// stdout: -1.7014118e+38
+// stdout: inf
+// stdout: inf
+// stdout: 3.4028235e+38
+// stdout: 3.4028235e+38
+// stdout: 340282366920938463463374607431768211455
+// stdout: -170141183460469231731687303715884105728
+// stdout: 0
+// stdout: 1000000000000000019884624838656
+// stdout: 0
+// stdout: -7
+// stdout: 1267650600228229401496703205376
+// stdout: 1
+// stdout: 1
+// stdout: 0
+// stdout: 1
+// stdout: 2
+// stdout: 0
+// stdout: 1
+// stdout: 113427455640312821154458202477256070485
+// stdout: 0
+// stdout: 1267650600228229401496703205376
+// stdout: inf
+// stdout: true
+// stdout: -170141183460469231731687303715884105727
+// i128 and u128: wrapping at both ends, MIN / -1, layout, every conversion, u128 -> f32 past f32's
+// largest value, match near the top of u128, and constants.
+
+struct Wide { a: u8, b: i128 }
+
+const THIRD: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF / 3;
+const REM: i128 = -170141183460469231731687303715884105728 % -1;
+const BIT: u128 = 1 << 100;
+const INF: f32 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF as! f32;
+const ABOVE: bool = (0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF as u128) > (1 as u128);
+const NEG_MAX: i128 = -(0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF as i128);
+
+fn top(v: u128) -> u8 {
+    return match (v) {
+        0..0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE => 0,
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFE => 1,
+        0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF => 2,
+    };
+}
+
+fn sign(v: i128) -> u8 {
+    return match (v) {
+        -170141183460469231731687303715884105728..=-1 => 0,
+        0..=170141183460469231731687303715884105727 => 1,
+    };
+}
+
+run main() -> u8 {
+    // Zero, but not to the C compiler, so it can't fold what's below and the runtime's 128-bit
+    // helpers run, slow paths included.
+    var hide: u128 = (@syscall_x86_64(39) as! u128) >> 100;
+    var ihide: i128 = hide as! i128;
+    var fhide: f64 = hide as! f64;
+    var umax: u128 = 0xFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF ^ hide;
+    var imin: i128 = -170141183460469231731687303715884105728 ^ ihide;
+    var imax: i128 = 170141183460469231731687303715884105727 ^ ihide;
+    var minus: i128 = -1 ^ ihide;
+    @debug(umax);
+    @debug(imin);
+    @debug(imax);
+    @debug(umax + 1);
+    @debug(imax + 1);
+    @debug(imin * minus);
+    @debug(imin / minus);
+    @debug(imin % minus);
+    @debug(0 - umax - 2);
+    @debug(umax / 7);
+    @debug(umax % 0x10000000000000003);
+    @debug(umax / 0x80000000000000000000000000000001);
+    @debug(umax % 0x80000000000000000000000000000001);
+    @debug(imin / 1000);
+    @debug(imin % 1000);
+    @debug(imin / -3);
+    @debug(imin % -3);
+    @debug(@sizeof(i128));
+    @debug(@alignof(i128));
+    @debug(@sizeof(u128));
+    @debug(@alignof(u128));
+    @debug(@sizeof(Wide));
+    var s: Wide = Wide { a: 1, b: -2 };
+    @debug(s);
+
+    var a: u8 = 200;
+    var w: u64 = 18446744073709551615;
+    var z: usize = 4096;
+    var n: i8 = -5;
+    var l: i64 = -9223372036854775808;
+    var e: isize = -7;
+    @debug(a as u128);
+    @debug(a as i128);
+    @debug(w as u128);
+    @debug(z as i128);
+    @debug(n as i128);
+    @debug(l as i128);
+    @debug(e as i128);
+    @debug(umax as! i128);
+    @debug(minus as! u128);
+    var wide: i128 = 0x100000001;
+    @debug(wide as! u32);
+    var three: u128 = 300;
+    @debug(three as! u8);
+    @debug(minus as! u64);
+    @debug(umax as! f64);
+    @debug(imin as! f32);
+    @debug(umax as! f32);
+    var cut: u128 = 0xFFFFFF80000000000000000000000000 ^ hide;
+    @debug(cut as! f32);
+    var below: u128 = 0xFFFFFF7FFFFFFFFFFFFFFFFFFFFFFFFF ^ hide;
+    @debug(below as! f32);
+    var fmax: u128 = 0xFFFFFF00000000000000000000000000 ^ hide;
+    @debug(fmax as! f32);
+    var huge: f64 = 1.0e40 + fhide;
+    var tiny: f32 = -2.5 + fhide as! f32;
+    var big: f64 = 1.0e30 + fhide;
+    var p100: f32 = 1.2676506e30 + fhide as! f32;
+    var zero: f64 = 0.0;
+    var nan: f64 = zero / zero;
+    var frac: f32 = -7.9 + fhide as! f32;
+    @debug(huge as! u128);
+    @debug(-huge as! i128);
+    @debug(tiny as! u128);
+    @debug(big as! i128);
+    @debug(nan as! i128);
+    @debug(frac as! i128);
+    @debug(p100 as! u128);
+    var t: bool = true;
+    @debug(t as i128);
+    @debug(t as u128);
+
+    @debug(top(0));
+    @debug(top(umax - 1));
+    @debug(top(umax));
+    @debug(sign(imin));
+    @debug(sign(imax));
+
+    @debug(THIRD);
+    @debug(REM);
+    @debug(BIT);
+    @debug(INF);
+    @debug(ABOVE);
+    @debug(NEG_MAX);
+    return 0;
+}
