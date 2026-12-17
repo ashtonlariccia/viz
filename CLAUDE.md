@@ -26,7 +26,8 @@ Source files use `.vz`. The current version is **v0.5**: the language is ready f
   v0.4.6 error model · v0.4.7 generics, inference and context params ·
   v0.4.8 allocator primitives (`@sizeof`, `@alignof`, pointer `as`/`as!`,
   `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`/`errdefer`) · v0.5 stdlib-ready ·
-  v0.5.1 hex/binary/octal literals, `i128`/`u128`, bitwise operators (`docs/history/v0.5.1.md`).
+  v0.5.1 hex/binary/octal literals, `i128`/`u128`, bitwise operators (`docs/history/v0.5.1.md`) ·
+  v0.5.2 methods, `self`/`Self`, private fields (`docs/history/v0.5.2.md`).
 
 ## Working agreement
 

@@ -1,0 +1,9 @@
+// error: 6:5
+// `run` is only allowed at the top level.
+struct Point {
+    x: i32,
+
+    run main() -> u8 {
+        return 0;
+    }
+}

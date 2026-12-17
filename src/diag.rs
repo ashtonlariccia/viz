@@ -82,6 +82,12 @@ fn locate(files: &[Source], span: Span) -> (&Source, &str, usize, usize) {
     (file, &src[line_start..line_end], line, col)
 }
 
+/// The source text `span` covers.
+pub fn text(files: &[Source], span: Span) -> &str {
+    let (file, ..) = locate(files, span);
+    &file.text[span.start - file.base..span.end - file.base]
+}
+
 /// `path:line:col` of where `span` starts.
 pub fn location(files: &[Source], span: Span) -> String {
     let (file, _, line, col) = locate(files, span);

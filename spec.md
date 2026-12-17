@@ -1,6 +1,6 @@
 # Viz Language Reference
 
-Version v0.5.1 · @Ashton LaRiccia
+Version v0.5.2 · @Ashton LaRiccia
 
 This is the single source of truth for the Viz language and for `vzc`, its compiler. It consolidates the
 milestone specs v0 through v0.4.8 (plus the later deltas listed in Appendix A), which are kept unchanged in `docs/history/` (see Appendix A). Where a
@@ -48,7 +48,7 @@ executable that links no C library (§15). A native backend replaces the C backe
 - **Bare `_`** is reserved (future discard) and is not a valid name. Its only use is the array length `[T, _]`
   (§10.1).
 - **Keywords:** `fn run return if else while match break continue const var enum struct error try catch defer
-  errdefer use pub true false undef type void as as!`, and the type names `i8 i16 i32 i64 i128 u8 u16 u32 u64 u128
+  errdefer use pub true false undef type void as as! self Self`, and the type names `i8 i16 i32 i64 i128 u8 u16 u32 u64 u128
   isize usize f32 f64 bool`. Type names are reserved.
 - `as!` is one token: no whitespace between `as` and `!`. `as?` is set aside for a future checked cast.
 - `default` is a **contextual keyword**: special only as the first word of an entry in an enum body (§8.1).
@@ -65,12 +65,13 @@ Breaking a naming rule is a compile error.
 | Name | Rule |
 | --- | --- |
 | Enum, struct, enum variant, error set, error variant | `[A-Z][a-z][A-Za-z0-9]*`: `HttpRequest` and `Vec2` are fine; `A`, `V2` and `My_Type` are not |
-| Function (including `run`), module, directory | `[a-z][A-Za-z0-9_]*` |
+| Function (including `run` and functions in a struct), module, directory | `[a-z][A-Za-z0-9_]*` |
 | Global `const`, including type aliases | All caps: `[A-Z][A-Z0-9_]*`. "All caps" applies to global consts only |
 | `var`, local `const`, parameter, field | Starts with a lowercase letter |
 | `type` parameter | `[A-Z][A-Za-z0-9]*` (`T`, `K2`, `Key`), its own rule |
 
-A leading underscore never counts as lowercase, so `_temp` is rejected.
+A leading underscore never counts as lowercase, so `_temp` is rejected. `Self` is a keyword, not a declared name, so
+the type naming rule doesn't apply to it.
 
 ### 2.4 Literals
 
@@ -300,8 +301,8 @@ fn demo() -> u8 {
   name already visible, including globals and the names imports bind. Sibling scopes that are never visible at the
   same time may reuse a name (§6.1).
 - **Unused variables** produce a warning. This covers local `const`/`var`, parameters and context parameters, and
-  named `catch` handlers, but not global consts, functions, or `type` parameters. A binding is used only if it is
-  read; assigning to a `var` does not count.
+  named `catch` handlers, but not global consts, functions, `type` parameters, or a method's `self` (§8.3), which
+  decides how the method is called. A binding is used only if it is read; assigning to a `var` does not count.
 
 ### 4.3 Global `const` and constant expressions
 
@@ -424,8 +425,8 @@ Binary and cast operators, highest first; parentheses override:
   are fine, but `a & b | c`, `a + b << 2`, `a * b & c` and `a << 1 >> 2` need parentheses. Arithmetic alone keeps its
   normal precedence (`a + b * c`). Prefixes and casts bind tighter, so `~a & b` and `a & b as u8` are fine.
 - Bitwise operators bind tighter than comparisons: `a & MASK == 0` is `(a & MASK) == 0`.
-- **Postfix forms** bind tightest: calls `f(...)`, `.field`, `[i]` and `[lo..hi]`, `.len()`, `.ptr()`, and postfix
-  `!` (`open(p)!.size`).
+- **Postfix forms** bind tightest: calls `f(...)`, method calls `p.m(...)` (§8.3), `.field`, `[i]` and `[lo..hi]`,
+  `.len()`, `.ptr()`, and postfix `!` (`open(p)!.size`).
 - **Prefix `*`** binds to the nearest operand (a name, a call, or a parenthesized expression) **before** the postfix
   forms apply, so `*p.x` is `(*p).x` (§9.3). **Prefix `&`** takes the whole postfix chain after it, so `&s.x` is the
   address of field `x` (§9.2).
@@ -494,7 +495,8 @@ Binary and cast operators, highest first; parentheses override:
 
 ### 5.6 Evaluation order
 
-- **Left to right, guaranteed.** Arguments (data, then context) are evaluated left to right before the call. Struct
+- **Left to right, guaranteed.** Arguments (data, then context) are evaluated left to right before the call. A method
+  call `p.m(a; c)` evaluates the receiver `p` first, then `a`, then `c`. Struct
   literal fields are evaluated in the order written in the literal, array literal elements left to right.
 - **Assignment** is evaluated in this order:
   1. The target's address: any call or pointer read in it, left to right.
@@ -926,8 +928,10 @@ s.origin.x += 1;
 
 **Declaration:**
 
-- `struct Name { field: T, ... }`. Top level only, `pub`-able. A struct may be generic (§13.4).
-- At least one field (an empty struct is an error). Duplicate field names are an error.
+- `struct Name { field: T, ... }`. Top level only, `pub`-able. A struct may be generic (§13.4). Its body may also
+  declare functions (§8.3).
+- At least one field (an empty struct is an error, even one with functions). Duplicate field names are an error.
+- A field is private to its file unless marked `pub`: `pub line: u32` (§11.5).
 - `field: T = expr` gives a default. `expr` is a constant expression of type `T`.
 - `field: const T` makes the field immutable after creation. It may also have a default (`: const T = expr`).
 - Field types: any type except `void`, `type` and error unions.
@@ -945,6 +949,10 @@ s.origin.x += 1;
   - array: each element by the same rules; slice: empty
   - `const` field, pointer field, error-set field with no default: **error**, it must be written
 - `var p: Point;` (no initializer) means `Point {}`, so it's allowed only if every field can be filled by those rules.
+- Outside its file, a struct with any private field can't be built by a literal, even if the private fields have
+  defaults: `cannot build Lexer here: field 'pos' is private`. Building one implicitly counts too: `var s: S;`, an
+  omitted field of type `S`, and an array of `S` filled by default are the same error. `undef`, copies and function
+  results are fine. Such a struct is made with an associated function (§8.3), like `Lexer::new(...)`.
 
 **Access and mutation:**
 
@@ -965,7 +973,100 @@ to pass structs by pointer: `*const S` to read, `*S` to modify. The compiler doe
 - Struct values are allowed in global `const`s when the literal is a constant expression.
 - **Layout:** fields are stored in declared order with C-style alignment padding. The compiler never reorders fields.
 
-### 8.3 Constant cycles
+### 8.3 Functions in structs
+
+```
+pub struct Lexer {
+    src: [const u8],                          // private to this file
+    pos: usize,                               // private
+    pub line: u32,                            // public
+
+    pub fn new(src: [const u8]) -> Self {     // no self: called as Lexer::new(...)
+        return Self { src: src, pos: 0, line: 1 };
+    }
+
+    pub fn peek(const self) -> u8 {           // self: *const Self, read only
+        return *self.src[*self.pos];
+    }
+
+    pub fn advance(self) -> void {            // self: *Self, may modify
+        *self.pos += 1;
+    }
+
+    fn at_end(const self) -> bool {           // private helper
+        return *self.pos == *self.src.len();
+    }
+}
+
+var lx: Lexer = Lexer::new(text);
+const p: *Lexer = &lx;
+p.advance();
+const c: u8 = p.peek();
+```
+
+**Declaration:**
+
+- A struct body holds its **fields first, then its functions**, so the whole layout reads at the top (fields are never
+  reordered, §8.2). Mixing is allowed, but a field after a function gets a warning: `field 'used' after a function; put
+  fields first so the layout reads in one place`.
+- Fields end in `,`. A function needs no separator.
+- A function in a struct follows every rule for top-level functions (§7): return type always written, generics,
+  context parameters, error unions, and the function naming rule. It may not share a name with a field of the same
+  struct, or with another function in it. `run` can't be in a struct: `'run' must be at the top level`.
+- In a generic struct, the struct's type parameters are in scope in its functions: `struct List(T: type) { ...
+  fn push(self, x: T) -> !void }`.
+- Functions on enums, error sets and built-in types don't exist.
+
+**`Self` and `self`** (both keywords):
+
+- **`Self`** is the enclosing struct's type, anywhere inside its body: field types (`next: *Self`), signatures, bodies,
+  literals (`Self { ... }`) and paths (`Self::new()`). In a generic struct it's the instance: in `List(T)`, `Self` is
+  `List(T)`. Outside a struct body it's an error: `'Self' is only valid inside a struct body`.
+- **`self`** may appear only as the **first parameter** of a function in a struct body, written bare. Anywhere else:
+  `'self' must be the first parameter of a function in a struct`.
+
+| Written | Means | May modify the struct |
+| --- | --- | --- |
+| `self` | `self: *Self` | Yes |
+| `const self` | `self: *const Self` | No |
+
+- An unused `self` gets no warning (§4.2).
+- There's **no by-value `self`**: a copy hidden in the signature would break design rule 7. A function that wants a
+  copy takes a normal parameter.
+- Inside the body `self` is an ordinary pointer parameter: immutable, and field access goes through it as everywhere
+  else, `*self.pos` (§9.3). `self.pos` is an error, since there's no auto-dereference.
+- The escape rule (§9.5) applies unchanged. Returning `self` is fine: it points at the caller's memory.
+
+**Calling:**
+
+| Function | Call form |
+| --- | --- |
+| Has `self` (a **method**) | `p.name(args)`, where `p` is a pointer to the struct |
+| No `self` (an **associated function**) | `Type::name(args)`, also `mod::Type::name(args)` |
+
+- `Type` may be a generic instance (`List(i32)::new()`, `geo::List(i32)::new()`), an alias (`INTS::new()` with
+  `const INTS: type = List(i32);`), or `Self` inside the struct body. A variant still can't follow an alias (§13.5).
+- Inside a struct's functions, another function of the same struct is called qualified, `Self::helper()` or
+  `Lexer::helper()`, or as a method. A bare `helper()` is a top-level function, as everywhere else.
+- **Method calls need a pointer.** With `p: *S`, `p.name()` works for both `self` and `const self` methods. With
+  `p: *const S`, only `const self` methods can be called: `'advance' modifies the struct, but 'p' is a *const Lexer`.
+- **No auto-ref:** a method call on a struct **value** is an error: `'advance' takes a pointer; call it as
+  (&lx).advance()`.
+- A method call is a postfix form, so it chains: `p.next().kind`. Prefix `&` still takes the whole postfix chain, so
+  `&lx.advance()` means `&(lx.advance())`, which is why the receiver needs parentheses.
+- **A method is just a function:** `Lexer::advance(p)` also works, passing the receiver as the first argument.
+- Context parameters work as usual: `list.push(x; &gpa)`. The receiver is evaluated first, then the data arguments,
+  then the context arguments (§5.6).
+- `try p.parse()` and `p.parse() catch ...` work as for any call.
+- A struct function can't be used as a value.
+- `.len()` and `.ptr()` stay built in for arrays and slices. A struct may define its own `len`, called as a method.
+
+**Generics:** each instance of a generic struct gets its own copy of every function, checked when used (§13.3), like
+a generic function.
+
+**Visibility:** a struct function is private to its file unless declared `pub fn` (§11.5).
+
+### 8.4 Constant cycles
 
 Enum values, field defaults and global consts may refer to each other: an enum value or field default may use global
 consts, other enums' variants, and fields of constant structs. A cycle through any of them is an error, as between
@@ -1301,12 +1402,23 @@ fn sqrt_approx(v: f64) -> f64 { ... }       // private: not visible outside geo.
 
 ### 11.5 Visibility: `pub`
 
-- `pub` can mark a top-level `fn`, `struct`, `enum`, `error` set, or global `const` (including a type alias).
-  Everything without `pub` is private to its file. `run` can't be `pub`.
-- A `pub` struct's fields are all public. A `pub` enum's or error set's variants are all public.
+- `pub` means **visible outside the file the item is declared in**. It can mark a top-level `fn`, `struct`, `enum`,
+  `error` set, or global `const` (including a type alias), and a struct's fields and functions. Everything without
+  `pub` is private to its file. `run` can't be `pub`.
+- **A struct's fields and functions are private unless marked `pub`** (`pub line: u32`, `pub fn new(...)`). A `pub`
+  enum's or error set's variants are all public.
+- Inside the declaring file everything is visible: any code in the file can use private fields and functions, not only
+  the struct's own functions.
+- Outside the file, a private field can't be read, written, or named in a struct literal (`field 'pos' of Lexer is
+  private`), and a private struct function can't be called. A struct with a private field can't be built outside its
+  file at all (§8.2).
+- `pub` on a field or function of a non-`pub` struct is allowed and has no effect, since the struct itself can't be
+  reached. It gets no warning.
 - **Only `pub` items can be imported or reached through `module::`.** Anything else is an error that names the item as
   private.
-- A `pub` function, struct field, or `pub const` may not use a **private type** in its signature or type. Error.
+- A `pub` function, `pub const`, or `pub` field or `pub fn` of a `pub` struct may not use a **private type** in its
+  signature or type. Error.
+- `@debug` prints every field, private ones included. Privacy doesn't change `@sizeof`, `@alignof` or layout.
 
 ### 11.6 Using imported names
 
@@ -1617,7 +1729,7 @@ var nums: List(i32) = List(i32) { items: buf[..], len: 0 };
 - `struct Name(P1: type, P2: type, ...) { fields }`: only `type` parameters, at least one.
 - `Name(args)` is a type, usable everywhere a type is, including literals: `List(i32) { ... }`. **Each distinct
   argument list is a distinct type**: `List(i32)` and `List(u8)` are unrelated.
-- Inside the struct, its own type is written in full: `next: *Node(T)`.
+- Inside the struct, its own type is written in full, `next: *Node(T)`, or as `Self` (§8.3).
 - Field defaults are checked per instantiation.
 - By-value containment cycles are checked per instantiation (`struct Node(T: type) { next: Node(T) }` is an error;
   `*Node(T)` is fine).
@@ -1850,7 +1962,8 @@ prints `0`, `1`, `2`, `true`, `65`, one per line.
 - **Warnings** never fail the build. The warnings are: unused variable (§4.2), unused import (§11.7), `use` after a
   declaration (§11.7), ignored non-void return value (§5.10), trailing comma (§2.5), unreachable code and unreachable
   `match`/`catch` arms (§6.5, §6.7, §12.5), unconditional recursion (§6.7), redundant cast (§3.6), lossy or non-finite
-  constants (§5.7), `function never returns an error` (§12.2), and `'try'`/`'catch' has no effect` (§12.4, §12.5).
+  constants (§5.7), `function never returns an error` (§12.2), `'try'`/`'catch' has no effect` (§12.4, §12.5), and
+  a field after a function in a struct (§8.3).
   A directive to silence them comes later.
 
 ## 17. Implementation (vzc)
@@ -1876,7 +1989,9 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
   right like `else`; `catch` is a low-precedence postfix form; after `catch`, `{` means arms, `(` a named handler,
   otherwise a value. In type position, `[set-expr] ! T`. `Name(args)` in type position is a generic instantiation. In
   parameter lists, `;` splits data from context. The §5.1 mixing rule is checked here, at the operator, so the error
-  points at the second operator; the AST marks parenthesized operands so `(a & b) | c` passes.
+  points at the second operator; the AST marks parenthesized operands so `(a & b) | c` passes. A struct body parses
+  fields and functions in any order, warning on a field after a function. `self` and `const self` are accepted only as
+  the first parameter of a function in a struct body. `Type::name`, `List(i32)::name` and `Self::name` parse as paths.
 - **Module loader:** start from the root file, follow `use` declarations, and load each file once, keyed by its
   canonical path. Build the module graph first, then run the declarations pass over **all** modules, then check
   everything. Each module has its own top-level scope; item imports are entries in it that point at the original
@@ -1888,6 +2003,8 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
 
 - **Declarations pass:** collect every enum, struct, error set and global first. Detect by-value containment cycles
   with a DFS over struct fields, and report the cycle path; the same pass gives the dependency order for codegen.
+  A struct's functions are registered with it in this pass, so they can be called before they're declared.
+  A method call `p.m(a)` is checked as `S::m(p, a)` once `p` is known to be a pointer of the right mutability.
 - **Conversions:** one function holds the conversion-legality table (§3.6).
 - **Constant folding** uses Rust's native `f32`/`f64` arithmetic, folding `f32` math in `f32`. Global `const` structs
   and enum values fold at compile time, including nested defaults.
@@ -1937,7 +2054,9 @@ division guards, name prefixes, entry point, `cc` flags, layout asserts) and the
 
 - One C file for the whole program, with the runtime (`src/runtime.c`) at the top and types in dependency order across
   modules. C names are prefixed with a per-module id (`vz_m3_helper`), assigned in load order, and generic
-  instantiations get a deterministic index, so the output is stable between runs.
+  instantiations get a deterministic index, so the output is stable between runs. A struct's functions are ordinary
+  functions named after the struct and the function, `vz_m3_Lexer_advance`, with the instance index for a generic
+  struct.
 - Control flow is emitted as labels and `goto` straight from the blocks.
 - **Enums** don't use C `enum` (it's always `int`-sized): `typedef uint8_t vz_Color;` (the backing type), with each
   variant a constant of that type.
@@ -2041,7 +2160,10 @@ Header lines beyond those in `CLAUDE.md`:
 | Catch-all enum variant (`else Unknown`) | Later. `else` stays free for it |
 | Empty structs | Maybe later |
 | Packed / custom layout | Later |
-| Methods (`p.len()`), private struct fields | Later, together |
+| Auto-ref (calling a pointer method on a value) | Revisit if `(&x).m()` gets common |
+| Functions on enums and error sets | Later |
+| Traits / interfaces, function values | Later, with constraints |
+| Field-level privacy finer than the file | Not planned |
 | `==` on structs, arrays, slices | Not planned. Compare fields; stdlib |
 | Zero-length arrays `[T, 0]` | Later |
 | Enum-indexed arrays | Later |
@@ -2114,4 +2236,5 @@ and also holds the implementation notes and test lists for its milestone.
 | v0.4.7 | 2026-12-05 | [`v0.4.7.md`](docs/history/v0.4.7.md) | Generics, type aliases, type inference, `[T, _]`, context parameters, `run -> void` |
 | v0.4.8 | 2026-12-05 | [`v0.4.8.md`](docs/history/v0.4.8.md) | `@sizeof`, `@alignof`, pointer casts, `@slice_from`, `@bytes_as`, `@as_bytes`, `defer`, `errdefer` |
 | v0.5 | 2026-12-05 | `spec.md` | This consolidated reference. Viz is ready for a standard library |
-| v0.5.1 | not yet tagged | [`v0.5.1.md`](docs/history/v0.5.1.md) | Hex, binary and octal literals, `i128`/`u128`, bitwise operators, `Fault::BadShift` |
+| v0.5.1 | 2026-12-16 | [`v0.5.1.md`](docs/history/v0.5.1.md) | Hex, binary and octal literals, `i128`/`u128`, bitwise operators, `Fault::BadShift` |
+| v0.5.2 | not yet tagged | [`v0.5.2.md`](docs/history/v0.5.2.md) | Functions in structs, methods, `self`/`Self`, private fields |

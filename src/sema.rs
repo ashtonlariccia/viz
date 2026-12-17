@@ -73,11 +73,14 @@ pub fn check(program: &mut Program, diags: &mut Vec<Diagnostic>, files: &[diag::
         cover: None,
         covers: Vec::new(),
         unwrapped: false,
+        statement: None,
         produced: Vec::new(),
         fn_sets: Vec::new(),
         pending: Vec::new(),
         files,
         generic_funcs: HashMap::new(),
+        struct_fns: Vec::new(),
+        generic_fns: Vec::new(),
         struct_insts: HashMap::new(),
         func_insts: HashMap::new(),
         new_funcs: Vec::new(),
@@ -264,6 +267,9 @@ struct Sema<'a> {
     covers: Vec<Vec<Source>>,
     /// Whether the call being checked is directly under postfix `!`.
     unwrapped: bool,
+    /// The expression statement being checked, if it's written as `.len()` or `.ptr()`, which a
+    /// struct's own function of that name makes a call.
+    statement: Option<Span>,
     /// The errors each function can return, from its `return`s and `try`s.
     produced: Vec<Vec<Source>>,
     /// The codes of the errors each function can return, once inferred.
@@ -272,6 +278,10 @@ struct Sema<'a> {
     /// function it's in.
     pending: Vec<(Pending, Chain, usize)>,
     files: &'a [diag::Source],
+    /// The functions declared in each struct's body, by name: for each struct in `structs` that
+    /// isn't an instantiation, and for each generic struct, whose instantiations share them.
+    struct_fns: Vec<HashMap<String, Member>>,
+    generic_fns: Vec<HashMap<String, Member>>,
     /// The generic structs, by `Name::Generic`. Only their instantiations are in `structs`.
     generic_structs: Vec<Struct>,
     /// Each generic function as written, by its index in `Program::funcs`.
@@ -454,6 +464,17 @@ enum Name {
     Alias(usize),
     /// A generic struct, by its index in `Sema::generic_structs`.
     Generic(usize),
+}
+
+/// A function declared in a struct body.
+#[derive(Clone, Copy)]
+struct Member {
+    /// Its index in `Program::funcs`.
+    func: usize,
+    is_pub: bool,
+    module: usize,
+    /// For a method, whether its receiver is `const self`. `None` for an associated function.
+    receiver: Option<bool>,
 }
 
 /// A name in a module's top-level scope, and the import that binds it, if one does.

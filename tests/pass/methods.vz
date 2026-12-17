@@ -1,0 +1,164 @@
+// expect: 0
+// warning: 49:5
+// warning: 148:5
+// stdout: 5
+// stdout: 7
+// stdout: 7
+// stdout: 7
+// stdout: 7
+// stdout: 7
+// stdout: 107
+// stdout: 100
+// stdout: 1
+// stdout: 200
+// stdout: 114
+// stdout: 107
+// stdout: 0
+// stdout: Fault::Overflow
+// stdout: 2
+// stdout: 5
+// stdout: Pair(bool) { first: false, second: true }
+// stdout: 9
+// stdout: 10
+// stdout: 2
+// Methods with `self` and `const self`, called through `*T`, through `*const T`, in chains, as
+// plain functions, with context parameters, under `try` and `catch`, and in argument order;
+// associated functions; `Self` in fields, signatures and literals (a `*Self` field type checks, though
+// without null no chain of them can be built yet); a struct's own `len` and
+// `ptr`; and methods of a generic struct instantiated with several types.
+
+struct Counter {
+    n: i32,
+
+    fn new(start: i32) -> Self {
+        return Self { n: start };
+    }
+
+    fn get(const self) -> i32 {
+        return *self.n;
+    }
+
+    fn add(self, k: i32) -> void {
+        *self.n += k;
+    }
+
+    fn me(self) -> *Self {
+        return self;
+    }
+
+    late: i32 = 0,
+
+    fn check(const self, limit: i32) -> !i32 {
+        if (*self.n > limit) {
+            return Fault::Overflow;
+        }
+        return *self.n;
+    }
+
+    fn scaled(const self, k: i32; by: *const Counter) -> i32 {
+        return *self.n * k + *by.late;
+    }
+
+    fn len(const self) -> usize {
+        return *self.n as! usize;
+    }
+
+    fn ptr(self) -> void {
+        *self.n += 100;
+    }
+}
+
+struct Node {
+    value: i32,
+    next: *Self,
+
+    fn following(const self) -> *const Self {
+        return *self.next;
+    }
+
+    fn get(const self) -> i32 {
+        return *self.value;
+    }
+}
+
+struct Pair(T: type) {
+    first: T,
+    second: T,
+
+    fn of(a: T, b: T) -> Self {
+        return Self { first: a, second: b };
+    }
+
+    fn swap(self) -> void {
+        const t: T = *self.first;
+        *self.first = *self.second;
+        *self.second = t;
+    }
+
+    fn left(const self) -> T {
+        return *self.first;
+    }
+
+    fn with(const self, U: type, u: U) -> U {
+        return u;
+    }
+}
+
+const INTS: type = Pair(i32);
+
+fn trace(n: i32) -> i32 {
+    @debug(n);
+    return n;
+}
+
+fn pick(c: *Counter) -> *Counter {
+    @debug(100 as i32);
+    return c;
+}
+
+fn witness(c: *const Counter) -> *const Counter {
+    @debug(200 as i32);
+    return c;
+}
+
+fn checked(c: *const Counter) -> !i32 {
+    return try c.check(5);
+}
+
+run main() -> u8 {
+    var c: Counter = Counter::new(5);
+    const p: *Counter = &c;
+    const cp: *const Counter = &c;
+    @debug(p.get());
+    p.add(2);
+    @debug(cp.get());
+    @debug((&c).get());
+    @debug(Counter::get(cp));
+    @debug(p.me().me().get());
+    @debug(cp.len());
+    p.ptr();
+    @debug(c.n);
+
+    var zero: Counter = Counter { n: 0, late: 7 };
+    @debug(pick(&c).scaled(trace(1); witness(&zero)));
+    @debug(c.n);
+
+    var small: Counter = Counter::new(0);
+    @debug(checked(&small) catch 99);
+    checked(&c) catch (e) {
+        @debug(e);
+    };
+
+    var x: Pair(i32) = Pair(i32)::of(1, 2);
+    (&x).swap();
+    @debug((&x).left());
+    var y: INTS = INTS::of(5, 6);
+    @debug((&y).left());
+    var z: Pair(bool) = Pair(bool)::of(true, false);
+    (&z).swap();
+    @debug(z);
+    @debug((&x).with(u8, 9));
+    @debug(Pair(i32)::with(&x, u16, 10));
+    @debug(Pair(i32)::left(&x));
+    return 0;
+}

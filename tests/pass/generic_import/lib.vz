@@ -1,5 +1,5 @@
 pub struct Box(T: type) {
-    item: T,
+    pub item: T,
 }
 
 struct Secret {

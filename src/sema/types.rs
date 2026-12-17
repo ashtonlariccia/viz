@@ -245,6 +245,7 @@ impl Sema<'_> {
             fields: template.fields.clone(),
             inst: Some(Inst {
                 index: k,
+                generic: g,
                 args,
                 name: format!("{}({})", template.name.name, shown.join(", ")),
             }),
@@ -302,8 +303,13 @@ impl Sema<'_> {
                 }];
                 self.written_name(path, Vec::new())
             }
-            ExprKind::Path(path) => self.written_name(path.clone(), Vec::new()),
-            ExprKind::Call { path, args, .. } => {
+            ExprKind::Call {
+                path,
+                args,
+                owner: None,
+                method: false,
+                ..
+            } => {
                 let mut types = Vec::new();
                 for a in args {
                     types.push((self.written_type(a)?, a.span));
@@ -414,8 +420,9 @@ impl Sema<'_> {
     }
 
     /// Checks type parameters' names: `T` or `Key`, each declared once, and not a top-level name.
-    pub(super) fn type_params(&mut self, params: &[Ident]) {
-        for (k, p) in params.iter().enumerate() {
+    /// The first `from` were checked elsewhere.
+    pub(super) fn type_params(&mut self, params: &[Ident], from: usize) {
+        for (k, p) in params.iter().enumerate().skip(from) {
             if self.reserved(p) {
                 continue;
             }
@@ -448,7 +455,8 @@ impl Sema<'_> {
     /// type. The rest is checked in each instantiation.
     pub(super) fn generic_names(&mut self, f: &Func) {
         self.module = f.module;
-        self.type_params(&f.type_params);
+        // A struct function's first type parameters are its struct's, checked with the struct.
+        self.type_params(&f.type_params, f.owner.as_ref().map_or(0, |o| o.params));
         let outside = self.swap_ctx(self.opaque_bindings(&f.type_params));
         let mut scopes = vec![Vec::new()];
         let mut signature = Vec::new();
@@ -460,7 +468,8 @@ impl Sema<'_> {
         for &(ty, span) in f.fails.iter().flat_map(|fails| &fails.sets) {
             signature.push((self.names_type(ty, span), span));
         }
-        for (ty, span) in signature.into_iter().filter(|_| f.is_pub) {
+        let exported = self.exported(f);
+        for (ty, span) in signature.into_iter().filter(|_| exported) {
             if let Some(t) = self.private_type(ty) {
                 let message = format!("public function '{}' uses private type '{t}'", f.name.name);
                 self.error(span, message);
@@ -475,7 +484,7 @@ impl Sema<'_> {
         let s = self.generic_structs[g].clone();
         self.module = s.module;
         self.type_naming("struct", &s.name);
-        self.type_params(&s.type_params);
+        self.type_params(&s.type_params, 0);
         let outside = self.swap_ctx(self.opaque_bindings(&s.type_params));
         for (k, field) in s.fields.iter().enumerate() {
             let name = &field.name;
@@ -491,6 +500,7 @@ impl Sema<'_> {
             }
             let ty = self.names_type(field.ty, field.ty_span);
             if s.is_pub
+                && field.is_pub
                 && let Some(t) = self.private_type(ty)
             {
                 let message = format!(
@@ -628,10 +638,22 @@ impl Sema<'_> {
             ExprKind::Type(ty) => {
                 self.names_type(*ty, e.span);
             }
-            ExprKind::Call { path, args, .. } => {
-                if path.len() > 1 {
-                    self.lookup(self.module, path);
-                } else if !local(&path[0].name, scopes)
+            ExprKind::Call {
+                path,
+                args,
+                owner,
+                method,
+                ..
+            } => {
+                // A method and a function after `List(T)::` are found through types, which are
+                // only known per instantiation.
+                let through_type = *method || owner.is_some();
+                if !through_type && path.len() > 1 {
+                    if let Some(None) = self.owner_type(&path[..path.len() - 1]) {
+                        self.lookup(self.module, path);
+                    }
+                } else if !through_type
+                    && !local(&path[0].name, scopes)
                     && self.top(self.module, &path[0].name).is_none()
                 {
                     let message = format!("unknown function '{}'", path[0].name);

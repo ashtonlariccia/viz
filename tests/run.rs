@@ -719,7 +719,7 @@ const TARGETS: [&str; 17] = [
 
 const MATRIX_DECLS: &str = "\
 enum Mode: u8 { Read, Write }
-struct Point { x: i32, y: i32 }
+struct Point { pub x: i32, pub y: i32, pub fn get(const self) -> i32 { return *self.x; } pub fn bump(self) -> void { *self.x += 1; } }
 const GI: i32 = 7;
 const GU: u8 = 200;
 const GZ: isize = -5;
@@ -734,7 +734,7 @@ const GA: [i32, 2] = [1, 2];
 const GSL: [const i32] = GA[..];
 error Oops { Bad, Worse }
 const GR: Oops = Oops::Bad;
-struct Box(T: type) { v: T }
+struct Box(T: type) { pub v: T, pub fn get(const self) -> T { return *self.v; } }
 const GG: Box(i32) = Box(i32) { v: 3 };
 fn boom(c: bool) -> !i32 { if (c) { return Oops::Bad; } return 4; }
 ";
@@ -870,6 +870,12 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
     for k in &KINDS {
         exprs.push(("@syscall_x86_64(39, $0)".to_string(), vec![k], "isize"));
     }
+    // Methods through a pointer to every kind, and on a value, which takes a pointer. `Point` and
+    // `Box(i32)` define them.
+    for k in &KINDS {
+        exprs.push(("(&($0)).get()".to_string(), vec![k], "i32"));
+        exprs.push(("($0).get()".to_string(), vec![k], "i32"));
+    }
     // The memory builtins, with every kind where a type, a slice or a pointer goes. `by` holds
     // 32 bytes aligned for every type, so viewing them as any type succeeds.
     for k in &KINDS {
@@ -910,6 +916,13 @@ fn matrix(dir: &Path, modular: bool) -> (usize, Vec<String>) {
                     programs.push(body(&format!("{t} {op} {v}; @debug({t});")));
                 }
             }
+        }
+    }
+    // A method that modifies the struct, through `*T` and `*const T`.
+    for k in &KINDS {
+        for at in contexts {
+            let v = at(k);
+            programs.push(body(&format!("(&({v})).bump(); @debug({v});")));
         }
     }
     for (template, operands, ty) in &exprs {
@@ -980,6 +993,8 @@ fn generic_matrix(dir: &Path) -> (usize, Vec<String>) {
             lines.push(format!("@debug((x) {op} {to});"));
         }
     }
+    lines.push("@debug((&x).get());".to_string());
+    lines.push("var m: T = x; (&m).bump(); @debug(m);".to_string());
     lines.push("@debug(@sizeof(T));".to_string());
     lines.push("@debug(@alignof(T));".to_string());
     lines.push("@debug(@as_bytes(x).len());".to_string());

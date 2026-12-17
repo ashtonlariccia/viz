@@ -1,4 +1,4 @@
-pub struct Point { x: u8 }
+pub struct Point { pub x: u8 }
 
 pub fn seven() -> u8 {
     return 7;

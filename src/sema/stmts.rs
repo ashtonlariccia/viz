@@ -72,7 +72,8 @@ impl Sema<'_> {
         let names = self.scopes.pop().expect("a scope is open");
         for name in names {
             let local = self.locals.remove(&name).expect("declared in this scope");
-            if !local.used {
+            // `self` decides how a method is called, whether or not the body reads it.
+            if !local.used && name != "self" {
                 let what = if local.kind == LocalKind::Param {
                     "parameter"
                 } else {
@@ -435,6 +436,10 @@ impl Sema<'_> {
 
     /// Reports a `var` without an initializer whose type has no value to start with.
     pub(super) fn uninitialized(&mut self, name: &Ident, ty: Type) {
+        if let Some(message) = self.hidden(ty) {
+            self.error(name.span, message);
+            return;
+        }
         if self.fill(ty).is_some() {
             return;
         }

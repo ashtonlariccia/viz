@@ -1,0 +1,33 @@
+// expect: 0
+// stdout: 3
+// stdout: 7
+// stdout: 8
+// stdout: 6
+// stdout: true
+// stdout: Point { x: 3, y: 4 }
+// stdout: 1
+// Associated functions and methods of structs from another module, a generic one included, and
+// private members used by other code in their own file. A struct with private fields can still
+// be declared `undef`, copied, and returned from another module.
+use "./geo.vz";
+
+run main() -> u8 {
+    var p: geo::Point = geo::Point::new(3, 4);
+    @debug(p.x);
+    @debug((&p).sum());
+    @debug(geo::doubled_y(&p));
+    var s: geo::Stack(i32) = geo::Stack(i32)::new();
+    (&s).push(5);
+    (&s).push(6);
+    @debug((&s).top());
+    var b: geo::Stack(bool) = geo::Stack(bool)::new();
+    geo::Stack(bool)::push(&b, true);
+    @debug((&b).top());
+    @debug(p);
+    // `undef`, copies and function results build nothing, so they work outside the file.
+    var u: geo::Point = undef;
+    u = geo::Point::new(1, 2);
+    const copy: geo::Point = u;
+    @debug(copy.x);
+    return 0;
+}

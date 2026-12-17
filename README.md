@@ -4,7 +4,7 @@ Viz is a small programming language for writing fast programs that run directly 
 It aims for a middle ground between C, Rust and Zig: as close to the hardware as C, with more
 of the compiler's help, and with less to learn than Rust.
 
-**Current version: v0.5.1.** The core language is done and ready for a standard library, which
+**Current version: v0.5.2.** The core language is done and ready for a standard library, which
 doesn't exist yet. Viz is an early, experimental project: good for learning and exploring, not yet
 for real work.
 
@@ -245,6 +245,43 @@ run main() -> u8 {
 - **There's no null pointer.** A pointer always points at something, so there's no "null pointer" crash.
   Returning the address of a local variable (which disappears when the function returns) is a compile error.
 
+### Methods and private fields
+
+```
+struct Counter {
+    count: u32,                    // private: only code in this file can touch it
+
+    pub fn new() -> Self {         // no `self`: called as Counter::new()
+        return Self { count: 0 };
+    }
+
+    pub fn add(self, n: u32) -> void {      // `self` is a *Counter, so it may change the struct
+        *self.count += n;
+    }
+
+    pub fn total(const self) -> u32 {       // `const self` is a *const Counter: read only
+        return *self.count;
+    }
+}
+
+run main() -> u8 {
+    var c: Counter = Counter::new();
+    const p: *Counter = &c;
+    p.add(3);
+    p.add(4);
+    @debug(p.total());    // 7
+    return 0;
+}
+```
+
+- Functions declared inside a struct belong to it. One whose first parameter is `self` is a **method**,
+  called through a pointer: `p.add(3)`. Without `self`, it's called through the type: `Counter::new()`.
+- `self` is always a pointer (`self` for a `*Self`, `const self` for a `*const Self`), so calling a method
+  never copies the struct. On a plain value, take its address first: `(&c).add(3)`.
+- `Self` is the struct's own type inside its body.
+- Fields and struct functions are **private** to their file unless marked `pub`. Another file can't read
+  `count` or build a `Counter` with a literal, so `Counter::new` is the only way to make one there.
+
 ### Arrays, slices and strings
 
 ```
@@ -440,7 +477,7 @@ Viz is young. Things you might expect that don't exist yet:
 - **A standard library.** No print functions, files, collections or heap allocation yet; that's the next
   phase. Until then, programs print with `@debug` or `@syscall_x86_64`.
 - **Other platforms.** Only Linux on x86_64.
-- **Calling C code**, optionals ("maybe a value"), methods and `for` loops, among others. The
+- **Calling C code**, optionals ("maybe a value"), traits and `for` loops, among others. The
   [spec's deferred list](spec.md#18-deferred-and-open-items) has the full list and the status of each.
 
 ## Glossary
@@ -471,7 +508,7 @@ Systems-programming words this page uses:
 - **[`spec.md`](spec.md)** is the complete language reference: every rule, organized by topic. It's the
   source of truth when this page and the spec disagree.
 - **[`docs/history/`](docs/history/)** keeps the design document for each milestone, from `v0.md` to
-  `v0.5.1.md`, showing how each feature was designed. The spec's appendix lists what each added.
+  `v0.5.2.md`, showing how each feature was designed. The spec's appendix lists what each added.
 
 ## Working on the compiler
 

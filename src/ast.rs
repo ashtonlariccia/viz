@@ -68,6 +68,8 @@ pub struct Alias {
 pub struct Inst {
     /// Its index in `Program::structs`, which numbers its C name.
     pub index: usize,
+    /// The generic struct it's an instantiation of, by `Sema`'s index, and its type arguments.
+    pub generic: usize,
     pub args: Vec<Type>,
     /// The name `@debug` shows, `List(i32)`.
     pub name: String,
@@ -152,6 +154,8 @@ pub struct Struct {
 #[derive(Clone)]
 pub struct Field {
     pub name: Ident,
+    /// Visible outside the file the struct is declared in.
+    pub is_pub: bool,
     pub is_const: bool,
     pub ty: Type,
     pub ty_span: Span,
@@ -264,6 +268,34 @@ pub struct Func {
     pub end: Span,
     /// Set by sema on an instantiation of a generic function: its index in `Program::funcs`.
     pub inst: Option<usize>,
+    /// Set for a function declared in a struct body.
+    pub owner: Option<Owner>,
+}
+
+impl Func {
+    /// Whether it's a method: a function in a struct whose first parameter is `self`.
+    pub fn has_self(&self) -> bool {
+        self.params.first().is_some_and(|p| p.name.name == "self")
+    }
+
+    /// Its C name: the instantiation's, if it is one, and named after its struct, if it's in one.
+    pub fn c_name(&self) -> String {
+        match &self.owner {
+            Some(owner) => {
+                let name = format!("{}_{}", owner.name.name, self.name.name);
+                item_c_name(self.module, &name, self.inst)
+            }
+            None => item_c_name(self.module, &self.name.name, self.inst),
+        }
+    }
+}
+
+/// The struct a function is declared in.
+#[derive(Clone)]
+pub struct Owner {
+    pub name: Ident,
+    /// How many of the function's type parameters are the struct's, which come first.
+    pub params: usize,
 }
 
 /// The error part of an error union return type.
@@ -408,10 +440,14 @@ impl Expr {
     }
 
     /// Whether the expression can be a statement: a call, or a call under `try`, `catch` or
-    /// postfix `!`.
+    /// postfix `!`. `.len()` and `.ptr()` count, since a struct may define its own, which sema
+    /// tells apart.
     pub fn is_call(&self) -> bool {
         match &self.kind {
-            ExprKind::Call { .. } | ExprKind::Builtin { .. } => true,
+            ExprKind::Call { .. }
+            | ExprKind::Builtin { .. }
+            | ExprKind::Len { .. }
+            | ExprKind::Ptr { .. } => true,
             ExprKind::Try { operand }
             | ExprKind::Unwrap { operand }
             | ExprKind::Catch { operand, .. } => operand.is_call(),
@@ -503,12 +539,19 @@ pub enum ExprKind {
     Global(usize),
     Call {
         path: Vec<Ident>,
-        /// The type arguments, the data arguments, then the context arguments.
+        /// The type arguments, the data arguments, then the context arguments. A method call's
+        /// receiver is the first data argument, and comes before the type arguments. Sema removes
+        /// the type arguments once it has picked the instantiation.
         args: Vec<Expr>,
         /// Where the context group starts in `args`, if the call has one: `f(a; c)`.
         context: Option<usize>,
         /// The function called, by index in `Program::funcs`. Set by sema.
         func: Option<usize>,
+        /// The struct type written before `::name`, when it isn't a path: `List(i32)::new()` or
+        /// `Self::new()`. It's an expression read as a type, like a type argument.
+        owner: Option<Box<Expr>>,
+        /// Written as a method call, `args[0].name(...)`.
+        method: bool,
     },
     /// `@name(args)`; `name` excludes the `@`.
     Builtin {

@@ -1,8 +1,8 @@
 use crate::ast::{
     Alias, Arm, ArrayExpr, BinOp, CatchBody, CatchKind, Enum, ErrorDef, ErrorSet, Expr, ExprKind,
-    Fails, Field, FieldInit, Func, Global, Ident, Param, Pattern, PatternKind, Pointer, Program,
-    Slice, Stmt, StmtKind, Struct, Type, TypeName, UnaryOp, Use, UseItems, UsePath, Variant,
-    intern,
+    Fails, Field, FieldInit, Func, Global, Ident, Owner, Param, Pattern, PatternKind, Pointer,
+    Program, Slice, Stmt, StmtKind, Struct, Type, TypeName, UnaryOp, Use, UseItems, UsePath,
+    Variant, intern,
 };
 use crate::diag::{Diagnostic, Span};
 use crate::lexer::unescape;
@@ -27,6 +27,7 @@ pub fn parse(
         module,
         closers: closers(tokens),
         try_end: None,
+        in_struct: None,
     };
     let mut declared = false;
     while p.peek() != TokenKind::Eof {
@@ -53,7 +54,7 @@ pub fn parse(
         }
         let item = match p.peek() {
             TokenKind::Run if is_pub => Err(p.error_here("'run' cannot be pub")),
-            TokenKind::Fn | TokenKind::Run => p.func(is_pub).map(|f| p.program.funcs.push(f)),
+            TokenKind::Fn | TokenKind::Run => p.func(is_pub, None).map(|f| p.program.funcs.push(f)),
             TokenKind::Const => p.global(is_pub),
             TokenKind::Enum => p.enum_decl(is_pub).map(|e| p.program.enums.push(e)),
             TokenKind::Struct => p.struct_decl(is_pub).map(|s| p.program.structs.push(s)),
@@ -85,6 +86,8 @@ struct Parser<'a> {
     closers: Vec<Option<usize>>,
     /// The token right after the last `try` expression, where its operand stopped.
     try_end: Option<usize>,
+    /// The struct whose body is being parsed, and its type parameters, which `Self` stands for.
+    in_struct: Option<(Ident, Vec<Ident>)>,
 }
 
 /// For each `(`, `[` or `{` token, the index of the token that closes it. A closer that doesn't
@@ -234,12 +237,17 @@ impl Parser<'_> {
         }
     }
 
-    fn func(&mut self, is_pub: bool) -> Result<Func, Diagnostic> {
+    /// A function, or with `owner`, a function in the body of that struct, whose type parameters
+    /// come first in its own.
+    fn func(&mut self, is_pub: bool, owner: Option<Owner>) -> Result<Func, Diagnostic> {
         let is_run = self.next().kind == TokenKind::Run;
         let name = self.ident("function name")?;
         self.expect(TokenKind::LParen, "'('")?;
-        let mut type_params = Vec::new();
-        let mut params = Vec::new();
+        let mut type_params = match &owner {
+            Some(_) => self.in_struct.clone().expect("a struct is open").1,
+            None => Vec::new(),
+        };
+        let mut params: Vec<Param> = Vec::new();
         let mut context = None;
         loop {
             if self.peek() == TokenKind::RParen {
@@ -250,11 +258,45 @@ impl Parser<'_> {
                 self.context_group(&mut context, params.len())?;
                 continue;
             }
+            let is_const = self.peek() == TokenKind::Const
+                && self.tokens[self.pos + 1].kind == TokenKind::SelfValue;
+            if is_const || self.peek() == TokenKind::SelfValue {
+                let start = self.next().span;
+                let end = if is_const { self.next().span } else { start };
+                let span = Span {
+                    start: start.start,
+                    end: end.end,
+                };
+                let own = owner.as_ref().map_or(0, |o| o.params);
+                if owner.is_none() || !params.is_empty() || type_params.len() > own {
+                    let message = "'self' must be the first parameter of a function in a struct";
+                    return Err(Diagnostic::error(span, message));
+                }
+                if self.peek() == TokenKind::Colon {
+                    let message = "'self' takes no type: write 'self' or 'const self'";
+                    return Err(self.error_here(message));
+                }
+                let to = self.self_type(span)?;
+                let k = intern(&mut self.program.pointers, Pointer { to, is_const });
+                params.push(Param {
+                    name: Ident {
+                        name: "self".to_string(),
+                        span: end,
+                    },
+                    ty: Type::Ptr(k),
+                    ty_span: span,
+                });
+                if self.peek() != TokenKind::Semi && !self.list_separator()? {
+                    break;
+                }
+                continue;
+            }
             let name = self.ident("parameter name")?;
             self.expect(TokenKind::Colon, "':'")?;
             let (ty, ty_span) = self.ty()?;
             if ty == Type::Meta {
-                if !params.is_empty() || context.is_some() {
+                // A method's `self` comes before its type parameters.
+                if params.iter().any(|p| p.name.name != "self") || context.is_some() {
                     let message = "type parameters must come before every other parameter";
                     self.diags.push(Diagnostic::error(name.span, message));
                 }
@@ -284,6 +326,7 @@ impl Parser<'_> {
             body,
             end,
             inst: None,
+            owner,
         })
     }
 
@@ -500,6 +543,10 @@ impl Parser<'_> {
         if t.kind == TokenKind::LBracket {
             return self.bracket_type();
         }
+        if t.kind == TokenKind::SelfType {
+            self.next();
+            return Ok((self.self_type(t.span)?, t.span));
+        }
         if t.kind == TokenKind::Ident {
             let path = self.path()?;
             let mut span = path_span(&path);
@@ -676,6 +723,23 @@ impl Parser<'_> {
     }
 
     /// The `Type::Named` for a type name written here, with its type arguments.
+    /// The type `Self`, written at `span`, stands for: the struct whose body is being parsed, with
+    /// its own type parameters as the type arguments of a generic one.
+    fn self_type(&mut self, span: Span) -> Result<Type, Diagnostic> {
+        let Some((name, params)) = self.in_struct.clone() else {
+            return Err(Diagnostic::error(
+                span,
+                "'Self' is only valid inside a struct body",
+            ));
+        };
+        let at = |name: String| vec![Ident { name, span }];
+        let args = params
+            .into_iter()
+            .map(|p| (self.type_name(at(p.name), Vec::new()), span))
+            .collect();
+        Ok(self.type_name(at(name.name), args))
+    }
+
     fn type_name(&mut self, path: Vec<Ident>, args: Vec<(Type, Span)>) -> Type {
         let module = self.module;
         self.program
@@ -786,9 +850,55 @@ impl Parser<'_> {
             }
         }
         self.expect(TokenKind::LBrace, "'{'")?;
+        self.in_struct = Some((name.clone(), type_params.clone()));
+        let body = self.struct_body(&name, type_params.len());
+        self.in_struct = None;
+        let (fields, funcs) = body?;
+        self.program.funcs.extend(funcs);
+        Ok(Struct {
+            module: self.module,
+            is_pub,
+            name,
+            type_params,
+            fields,
+            inst: None,
+        })
+    }
+
+    /// The fields and functions of struct `name`'s body, after the `{`, through the `}`. `params`
+    /// is how many type parameters the struct has.
+    fn struct_body(
+        &mut self,
+        name: &Ident,
+        params: usize,
+    ) -> Result<(Vec<Field>, Vec<Func>), Diagnostic> {
         let mut fields = Vec::new();
+        let mut funcs = Vec::new();
         while self.peek() != TokenKind::RBrace {
+            let is_pub = self.peek() == TokenKind::Pub;
+            if is_pub {
+                self.next();
+            }
+            match self.peek() {
+                TokenKind::Fn => {
+                    let owner = Owner {
+                        name: name.clone(),
+                        params,
+                    };
+                    funcs.push(self.func(is_pub, Some(owner))?);
+                    continue;
+                }
+                TokenKind::Run => return Err(self.error_here("'run' must be at the top level")),
+                _ => {}
+            }
             let name = self.ident("field name")?;
+            if !funcs.is_empty() {
+                let message = format!(
+                    "field '{}' after a function; put fields first so the layout reads in one place",
+                    name.name
+                );
+                self.diags.push(Diagnostic::warning(name.span, message));
+            }
             self.expect(TokenKind::Colon, "':'")?;
             let is_const = self.peek() == TokenKind::Const;
             if is_const {
@@ -803,6 +913,7 @@ impl Parser<'_> {
             };
             fields.push(Field {
                 name,
+                is_pub,
                 is_const,
                 ty,
                 ty_span,
@@ -812,14 +923,7 @@ impl Parser<'_> {
             self.arm_separator()?;
         }
         self.next();
-        Ok(Struct {
-            module: self.module,
-            is_pub,
-            name,
-            type_params,
-            fields,
-            inst: None,
-        })
+        Ok((fields, funcs))
     }
 
     fn stmt(&mut self) -> Result<Stmt, Diagnostic> {
@@ -1404,6 +1508,7 @@ impl Parser<'_> {
                     let name = self.ident("field name")?;
                     if matches!(name.name.as_str(), "len" | "ptr")
                         && self.peek() == TokenKind::LParen
+                        && self.tokens[self.pos + 1].kind == TokenKind::RParen
                     {
                         self.next();
                         let end = self.expect(TokenKind::RParen, "')'")?.span.end;
@@ -1412,6 +1517,18 @@ impl Parser<'_> {
                             ExprKind::Len { base }
                         } else {
                             ExprKind::Ptr { base }
+                        };
+                        Expr::new(kind, Span { start, end })
+                    } else if self.peek() == TokenKind::LParen {
+                        let (args, context) = self.args()?;
+                        let end = self.tokens[self.pos - 1].span.end;
+                        let kind = ExprKind::Call {
+                            path: vec![name],
+                            args: [e].into_iter().chain(args).collect(),
+                            context: context.map(|c| c + 1),
+                            func: None,
+                            owner: None,
+                            method: true,
                         };
                         Expr::new(kind, Span { start, end })
                     } else {
@@ -1538,6 +1655,12 @@ impl Parser<'_> {
             args = self.type_args()?;
             ty_span.end = self.tokens[self.pos - 1].span.end;
         }
+        let ty = self.type_name(path, args);
+        self.struct_fields(ty, ty_span)
+    }
+
+    /// The `{ field: value, ... }` of a literal of struct type `ty`, written at `ty_span`.
+    fn struct_fields(&mut self, ty: Type, ty_span: Span) -> Result<Expr, Diagnostic> {
         self.next();
         let mut fields = Vec::new();
         while self.peek() != TokenKind::RBrace {
@@ -1553,13 +1676,37 @@ impl Parser<'_> {
         }
         let end = self.next().span.end;
         let kind = ExprKind::StructLit {
-            ty: self.type_name(path, args),
+            ty,
             ty_span,
             fields,
         };
         let span = Span {
             start: ty_span.start,
             end,
+        };
+        Ok(Expr::new(kind, span))
+    }
+
+    /// `::name(args)` after `owner`, a struct type that isn't a plain path: `List(i32)::new()`
+    /// or `Self::new()`.
+    fn owner_call(&mut self, owner: Expr) -> Result<Expr, Diagnostic> {
+        self.next();
+        let name = self.ident("function name")?;
+        if self.peek() != TokenKind::LParen {
+            return Err(self.error_here("expected '('"));
+        }
+        let (args, context) = self.args()?;
+        let span = Span {
+            start: owner.span.start,
+            end: self.tokens[self.pos - 1].span.end,
+        };
+        let kind = ExprKind::Call {
+            path: vec![name],
+            args,
+            context,
+            func: None,
+            owner: Some(Box::new(owner)),
+            method: false,
         };
         Ok(Expr::new(kind, span))
     }
@@ -1655,8 +1802,28 @@ impl Parser<'_> {
                     args,
                     context,
                     func: None,
+                    owner: None,
+                    method: false,
                 };
-                return Ok(Expr::new(kind, span));
+                let call = Expr::new(kind, span);
+                // `List(i32)::new()`: the call was a generic struct instance.
+                if self.peek() == TokenKind::ColonColon {
+                    return self.owner_call(call);
+                }
+                return Ok(call);
+            }
+            TokenKind::SelfType => {
+                self.next();
+                let ty = self.self_type(t.span)?;
+                return match self.peek() {
+                    TokenKind::LBrace => self.struct_fields(ty, t.span),
+                    TokenKind::ColonColon => self.owner_call(Expr::new(ExprKind::Type(ty), t.span)),
+                    _ => Ok(Expr::new(ExprKind::Type(ty), t.span)),
+                };
+            }
+            TokenKind::SelfValue => {
+                self.next();
+                ExprKind::Name("self".to_string())
             }
             TokenKind::Builtin => {
                 self.next();

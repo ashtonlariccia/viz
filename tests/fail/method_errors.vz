@@ -1,0 +1,60 @@
+// error: 32:8
+// error: 36:8
+// error: 50:8
+// error: 51:14
+// error: 52:17
+// error: 53:17
+// error: 54:12
+// error: 55:17
+// error: 56:12
+// error: 58:17
+// Methods need a pointer, a `*T` if they modify the struct, and a struct that defines them. A
+// struct's functions can't share a name with each other or with a field.
+struct Counter {
+    n: i32,
+
+    fn new() -> Self {
+        return Self { n: 0 };
+    }
+
+    fn get(const self) -> i32 {
+        return *self.n;
+    }
+
+    fn bump(self) -> void {
+        *self.n += 1;
+    }
+
+    fn with(self, k: i32; scale: i32) -> i32 {
+        return *self.n * k * scale;
+    }
+
+    fn get() -> i32 {
+        return 0;
+    }
+
+    fn n() -> void {}
+}
+
+struct Box(T: type) {
+    v: T,
+
+    fn make(v: T) -> Self {
+        return Self { v: v };
+    }
+}
+
+run main() -> u8 {
+    var c: Counter = Counter::new();
+    const cp: *const Counter = &c;
+    cp.bump();
+    @debug(c.get());
+    @debug((&c).new());
+    @debug((&c).missing());
+    @debug(Counter::get());
+    @debug((&c).with(2));
+    @debug(Box::make(1));
+    var k: i32 = 3;
+    @debug((&k).get());
+    return 0;
+}

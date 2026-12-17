@@ -155,7 +155,7 @@ fn lower_func(program: &ast::Program, f: &ast::Func, statics: &mut Statics) -> F
         b.finish(Term::Ret(None));
     }
     Func {
-        name: item_c_name(f.module, &f.name.name, f.inst),
+        name: f.c_name(),
         params: f.params.len(),
         ret: f.ret,
         fails: f.fails.is_some(),
@@ -523,7 +523,7 @@ impl<'a> Builder<'a> {
         let err = callee.fails.is_some().then(|| self.temp(Type::Error(0)));
         self.push(Inst::Call {
             dst,
-            func: item_c_name(callee.module, &callee.name.name, callee.inst),
+            func: callee.c_name(),
             args,
             err,
         });

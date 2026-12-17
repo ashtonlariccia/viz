@@ -23,7 +23,10 @@ impl Sema<'_> {
                     self.error(f.name.span, "'run' must be in the root file");
                 }
             }
-            items.push((f.name.clone(), Name::Func(i), f.module, f.is_pub));
+            // A struct's functions are reached through the struct, not the module.
+            if f.owner.is_none() {
+                items.push((f.name.clone(), Name::Func(i), f.module, f.is_pub));
+            }
         }
         let runs: Vec<Span> = program
             .funcs
@@ -108,6 +111,7 @@ impl Sema<'_> {
                 }
             }
         }
+        self.declare_members(program);
         for import in mem::take(&mut program.imports) {
             self.import(import);
         }
@@ -152,6 +156,69 @@ impl Sema<'_> {
             });
         }
         self.public_types(program);
+    }
+
+    /// Adds each function declared in a struct body to its struct's table. A function may not
+    /// share its name with a field or another function of the struct.
+    pub(super) fn declare_members(&mut self, program: &Program) {
+        self.struct_fns = vec![HashMap::new(); self.structs.len()];
+        self.generic_fns = vec![HashMap::new(); self.generic_structs.len()];
+        for (i, f) in program.funcs.iter().enumerate() {
+            let Some(owner) = &f.owner else {
+                continue;
+            };
+            let receiver = f.has_self().then(|| match f.params[0].ty {
+                Type::Ptr(k) => self.pointers[k].is_const,
+                _ => unreachable!("'self' is a pointer"),
+            });
+            // The struct is declared in the same file, so its name is bound there.
+            let (fields, table) = match self.tops[f.module].get(&owner.name.name).map(|b| b.res) {
+                Some(Res::Item(Name::Struct(k))) => {
+                    (&self.structs[k].fields, &mut self.struct_fns[k])
+                }
+                Some(Res::Item(Name::Generic(g))) => {
+                    (&self.generic_structs[g].fields, &mut self.generic_fns[g])
+                }
+                // Another item took the struct's name, which was reported.
+                _ => continue,
+            };
+            let name = &f.name.name;
+            let message = if fields.iter().any(|field| field.name.name == *name) {
+                format!(
+                    "'{name}' is both a field and a function of '{}'",
+                    owner.name.name
+                )
+            } else if table.contains_key(name) {
+                format!(
+                    "function '{name}' is already defined in '{}'",
+                    owner.name.name
+                )
+            } else {
+                let member = Member {
+                    func: i,
+                    is_pub: f.is_pub,
+                    module: f.module,
+                    receiver,
+                };
+                table.insert(name.clone(), member);
+                continue;
+            };
+            self.error(f.name.span, message);
+        }
+    }
+
+    /// Whether `f` can be reached from another file: it's `pub`, and if it's in a struct, so is
+    /// the struct.
+    pub(super) fn exported(&self, f: &Func) -> bool {
+        let Some(owner) = &f.owner else {
+            return f.is_pub;
+        };
+        f.is_pub
+            && match self.tops[f.module].get(&owner.name.name).map(|b| b.res) {
+                Some(Res::Item(Name::Struct(k))) => self.structs[k].is_pub,
+                Some(Res::Item(Name::Generic(g))) => self.generic_structs[g].is_pub,
+                _ => false,
+            }
     }
 
     /// Resolves the types in function `f`'s signature.
@@ -265,7 +332,7 @@ impl Sema<'_> {
         for f in program
             .funcs
             .iter()
-            .filter(|f| f.is_pub && f.type_params.is_empty())
+            .filter(|f| self.exported(f) && f.type_params.is_empty())
         {
             let types = f.params.iter().map(|p| (p.ty, p.ty_span));
             let sets = f.fails.iter().flat_map(|fails| fails.sets.iter().copied());
@@ -278,7 +345,7 @@ impl Sema<'_> {
             }
         }
         for s in self.structs.iter().filter(|s| s.is_pub && s.inst.is_none()) {
-            for field in &s.fields {
+            for field in s.fields.iter().filter(|f| f.is_pub) {
                 if let Some(t) = self.private_type(field.ty) {
                     let message = format!(
                         "field '{}' of public struct '{}' has private type '{t}'",

@@ -158,13 +158,29 @@ impl Sema<'_> {
     /// result may be void.
     pub(super) fn effect(&mut self, e: &mut Expr) -> Option<Type> {
         let span = e.span;
+        // Only a struct's own `len` or `ptr` makes `.len()` or `.ptr()` a call, which checking it
+        // rewrites it to.
+        if let ExprKind::Len { .. } | ExprKind::Ptr { .. } = e.kind {
+            self.statement = Some(span);
+            let ty = self.expr(e, None);
+            self.statement = None;
+            if let ExprKind::Call { .. } = e.kind {
+                return ty;
+            }
+            if ty.is_some() {
+                self.error(span, "expression statement must be a call");
+            }
+            return None;
+        }
         let ty = match &mut e.kind {
             ExprKind::Call {
                 path,
                 args,
                 context,
                 func,
-            } => self.call(path, args, *context, func),
+                owner,
+                method,
+            } => self.call(path, args, context, func, owner, *method),
             ExprKind::Builtin { name, args, shown } => {
                 self.builtin(name, args, shown).map(|(ty, _)| ty)
             }

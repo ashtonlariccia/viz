@@ -360,6 +360,8 @@ pub fn keyword(s: &str) -> TokenKind {
         "type" => TokenKind::Type,
         "void" => TokenKind::Void,
         "as" => TokenKind::As,
+        "self" => TokenKind::SelfValue,
+        "Self" => TokenKind::SelfType,
         "i8" => TokenKind::I8,
         "i16" => TokenKind::I16,
         "i32" => TokenKind::I32,

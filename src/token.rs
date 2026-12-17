@@ -36,6 +36,10 @@ pub enum TokenKind {
     Type,
     Void,
     As,
+    /// `self`, the first parameter of a method.
+    SelfValue,
+    /// `Self`, the type of the struct whose body it's in.
+    SelfType,
     /// `as!`, with no space before the `!`.
     AsBang,
     I8,

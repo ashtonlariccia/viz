@@ -204,8 +204,9 @@ impl Sema<'_> {
     }
 
     /// Types `base.ptr()`: `*T` if the elements can be written, as through `&base[0]`, and
-    /// `*const T` if not. Like `&`, an array base needs a place.
-    pub(super) fn ptr(&mut self, base: &mut Expr) -> Option<Type> {
+    /// `*const T` if not. Like `&`, an array base needs a place. `Some(None)` if `base` is a
+    /// struct, or a pointer to one, that defines its own `ptr`.
+    pub(super) fn ptr(&mut self, base: &mut Expr) -> Option<Option<Type>> {
         let place = if base.is_place() {
             self.place(base, false)?
         } else {
@@ -226,6 +227,7 @@ impl Sema<'_> {
                 to: self.slices[k].elem,
                 is_const: self.slices[k].is_const,
             },
+            ty if self.struct_has(ty, "ptr") => return Some(None),
             ty => {
                 if !unknown(ty) {
                     let what = self.type_name(ty);
@@ -242,7 +244,7 @@ impl Sema<'_> {
         if unknown(p.to) {
             return None;
         }
-        Some(Type::Ptr(intern(&mut self.pointers, p)))
+        Some(Some(Type::Ptr(intern(&mut self.pointers, p))))
     }
 
     /// Reports `base.name` where `base` is a pointer. There's no auto-dereference.
@@ -311,20 +313,55 @@ impl Sema<'_> {
         let message = match ty {
             Type::Struct(i) => {
                 let s = &self.structs[i];
-                if let Some(k) = s.fields.iter().position(|f| f.name.name == name.name) {
-                    return Some(k);
+                match s.fields.iter().position(|f| f.name.name == name.name) {
+                    Some(k) if s.module == self.module || s.fields[k].is_pub => return Some(k),
+                    Some(_) => {
+                        format!("field '{}' of {} is private", name.name, self.type_name(ty))
+                    }
+                    None => format!(
+                        "struct '{}' has no field '{}'",
+                        self.type_name(ty),
+                        name.name
+                    ),
                 }
-                format!(
-                    "struct '{}' has no field '{}'",
-                    self.type_name(ty),
-                    name.name
-                )
             }
             Type::Named(_) | Type::ArrayExpr(_) => return None,
             _ => format!("{} has no fields", self.type_name(ty)),
         };
         self.error(name.span, message);
         None
+    }
+
+    /// Why struct `i` can't be built here: it's declared in another file and has a private
+    /// field.
+    pub(super) fn private_build(&self, i: usize) -> Option<String> {
+        let s = &self.structs[i];
+        if s.module == self.module {
+            return None;
+        }
+        let field = s.fields.iter().find(|f| !f.is_pub)?;
+        Some(format!(
+            "cannot build {} here: field '{}' is private",
+            self.type_name(Type::Struct(i)),
+            field.name.name
+        ))
+    }
+
+    /// Why a value of `ty` can't be built here without naming its fields, as an omitted field or
+    /// `var x: T;` does: a struct in it can't be built here. A field with a default is built by
+    /// the default, which was checked where it's written.
+    pub(super) fn hidden(&self, ty: Type) -> Option<String> {
+        match ty {
+            Type::Array(k) => self.hidden(self.arrays[k].elem),
+            Type::Struct(i) => self.private_build(i).or_else(|| {
+                self.structs[i]
+                    .fields
+                    .iter()
+                    .filter(|f| f.default.is_none())
+                    .find_map(|f| self.hidden(f.ty))
+            }),
+            _ => None,
+        }
     }
 
     /// The name of a `const` field anywhere inside `ty`, including in nested structs.
@@ -344,13 +381,18 @@ impl Sema<'_> {
         })
     }
 
-    /// Checks a call of `path`, and sets `func` to the function called.
+    /// Checks a call of `path`, and sets `func` to the function called. `owner` is the struct type
+    /// written before `::name` when it isn't a path, and `method` is set for `args[0].name(...)`.
+    /// A generic function's type arguments are removed from `args` once the instantiation is
+    /// picked.
     pub(super) fn call(
         &mut self,
         path: &[Ident],
-        args: &mut [Expr],
-        context: Option<usize>,
+        args: &mut Vec<Expr>,
+        context: &mut Option<usize>,
         func: &mut Option<usize>,
+        owner: &mut Option<Box<Expr>>,
+        method: bool,
     ) -> Option<Type> {
         let (name, span) = (path_text(path), path_span(path));
         // Only this call is under the `!`, not those in its arguments.
@@ -359,40 +401,74 @@ impl Sema<'_> {
             self.error(span, format!("{ctx} cannot call functions"));
             return None;
         }
-        let found = if path.len() > 1 {
-            Some(self.lookup(self.module, path)?)
-        } else if self.locals.contains_key(&name) {
-            None
+        // The function, and for one in a generic struct, the struct's type arguments.
+        let last = &path[path.len() - 1];
+        let (mut i, struct_args) = if method {
+            // A receiver typed as the `.len()` or `.ptr()` it was written as is typed already.
+            let recv_ty = match args[0].ty {
+                Some(ty) => ty,
+                None => self.expr(&mut args[0], None)?,
+            };
+            let (m, struct_args) = self.method(last, &args[0], recv_ty)?;
+            (m.func, struct_args)
+        } else if let Some(owner) = owner {
+            let ty = self.type_arg_expr(owner)?;
+            let (m, struct_args) = self.member_of(ty, owner.span, last)?;
+            (m.func, struct_args)
+        } else if path.len() > 1
+            && let Some(ty) = self.owner_type(&path[..path.len() - 1])?
+        {
+            let (m, struct_args) = self.member_of(ty, path_span(&path[..path.len() - 1]), last)?;
+            (m.func, struct_args)
         } else {
-            let found = self.top(self.module, &name);
-            if found.is_none() {
-                self.error(span, format!("unknown function '{name}'"));
+            let found = if path.len() > 1 {
+                Some(self.lookup(self.module, path)?)
+            } else if self.locals.contains_key(&name) {
+                None
+            } else {
+                let found = self.top(self.module, &name);
+                if found.is_none() {
+                    self.error(span, format!("unknown function '{name}'"));
+                    return None;
+                }
+                found
+            };
+            let Some(Res::Item(Name::Func(i))) = found else {
+                self.error(span, format!("'{name}' is not a function"));
                 return None;
-            }
-            found
+            };
+            (i, Vec::new())
         };
-        let Some(Res::Item(Name::Func(mut i))) = found else {
-            self.error(span, format!("'{name}' is not a function"));
-            return None;
-        };
-        // A generic function's type arguments come first, and pick the instantiation called.
-        let mut skip = 0;
+        // The receiver of a method call is checked already.
+        let first = usize::from(method);
+        // A generic function's own type arguments pick the instantiation called, with its
+        // struct's. They come first, or right after `self`.
         if let Some(generic) = self.generic_funcs.get(&i) {
-            skip = generic.type_params.len();
-            let count = skip + generic.params.len();
+            let own = generic.type_params.len() - struct_args.len();
+            let at = usize::from(generic.has_self());
+            let count = own + generic.params.len();
             if args.len() != count {
+                let count = count - first;
                 let plural = if count == 1 { "" } else { "s" };
                 let message = format!(
                     "'{name}' takes {count} argument{plural}, found {}",
-                    args.len()
+                    args.len() - first
                 );
                 self.error(span, message);
                 return None;
             }
-            let types: Vec<Option<Type>> =
-                args[..skip].iter().map(|a| self.type_arg_expr(a)).collect();
-            let types = types.into_iter().collect::<Option<Vec<Type>>>()?;
+            let types: Vec<Option<Type>> = args[at..at + own]
+                .iter()
+                .map(|a| self.type_arg_expr(a))
+                .collect();
+            let types = struct_args
+                .into_iter()
+                .map(Some)
+                .chain(types)
+                .collect::<Option<Vec<Type>>>()?;
             i = self.instance(i, types, span)?;
+            args.drain(at..at + own);
+            *context = context.map(|c| c - own);
         }
         *func = Some(i);
         let sig = self.sigs[i].clone();
@@ -400,10 +476,16 @@ impl Sema<'_> {
             let message = format!("cannot call 'run' function '{name}'");
             self.error(span, message);
         }
-        let args = &mut args[skip..];
-        let split = context.map(|c| c.saturating_sub(skip));
-        let params = sig.params.clone();
-        match (sig.context, split) {
+        if method {
+            let recv_ty = args[0].ty.expect("typed above");
+            if !self.converts(recv_ty, sig.params[0], args[0].span) {
+                self.mismatch(&args[0], recv_ty, sig.params[0]);
+            }
+        }
+        let args = &mut args[first..];
+        let split = context.map(|c| c - first);
+        let params = sig.params[first..].to_vec();
+        match (sig.context.map(|c| c - first), split) {
             (Some(at), Some(split)) => {
                 let (data, rest) = args.split_at_mut(split);
                 self.check_args(&name, span, data, &params[..at], "");
@@ -440,6 +522,121 @@ impl Sema<'_> {
             return None;
         }
         Some(sig.ret)
+    }
+
+    /// The method `name` called on `recv`, of type `recv_ty`, which must be a pointer to a struct
+    /// with that method, and a `*T` if the method modifies the struct. Also returns the struct's
+    /// type arguments, for a generic one.
+    pub(super) fn method(
+        &mut self,
+        name: &Ident,
+        recv: &Expr,
+        recv_ty: Type,
+    ) -> Option<(Member, Vec<Type>)> {
+        let (k, is_const) = match recv_ty {
+            Type::Ptr(p) => (self.pointers[p].to, self.pointers[p].is_const),
+            ty => (ty, false),
+        };
+        let Type::Struct(k) = k else {
+            if !unknown(k) {
+                let message = format!("cannot call '{}' on {}", name.name, self.type_name(recv_ty));
+                self.error(name.span, message);
+            }
+            return None;
+        };
+        let (m, struct_args) = self.member(k, name)?;
+        let shown = diag::text(self.files, recv.span);
+        let message = match m.receiver {
+            None => format!(
+                "'{}' takes no 'self'; call it as {}::{}(...)",
+                name.name,
+                self.type_name(Type::Struct(k)),
+                name.name
+            ),
+            Some(_) if !matches!(recv_ty, Type::Ptr(_)) => format!(
+                "'{0}' takes a pointer; call it as (&{shown}).{0}()",
+                name.name
+            ),
+            Some(false) if is_const => format!(
+                "'{}' modifies the struct, but '{shown}' is a {}",
+                name.name,
+                self.type_name(recv_ty)
+            ),
+            Some(_) => return Some((m, struct_args)),
+        };
+        self.error(name.span, message);
+        None
+    }
+
+    /// Function `name` of `ty`, written at `span`, which must be a struct.
+    pub(super) fn member_of(
+        &mut self,
+        ty: Type,
+        span: Span,
+        name: &Ident,
+    ) -> Option<(Member, Vec<Type>)> {
+        let Type::Struct(k) = ty else {
+            if !unknown(ty) {
+                let message = format!("'{}' is not a struct", self.type_name(ty));
+                self.error(span, message);
+            }
+            return None;
+        };
+        self.member(k, name)
+    }
+
+    /// Function `name` of struct `k`, which must be visible here, and the struct's type
+    /// arguments if it's an instantiation of a generic struct.
+    pub(super) fn member(&mut self, k: usize, name: &Ident) -> Option<(Member, Vec<Type>)> {
+        let (found, struct_args) = match &self.structs[k].inst {
+            Some(inst) => (
+                self.generic_fns[inst.generic].get(&name.name).copied(),
+                inst.args.clone(),
+            ),
+            None => (self.struct_fns[k].get(&name.name).copied(), Vec::new()),
+        };
+        let shown = self.type_name(Type::Struct(k));
+        let message = match found {
+            None => format!("struct '{shown}' has no function '{}'", name.name),
+            Some(m) if m.module != self.module && !m.is_pub => {
+                format!("function '{}' of {shown} is private", name.name)
+            }
+            Some(m) => return Some((m, struct_args)),
+        };
+        self.error(name.span, message);
+        None
+    }
+
+    /// The struct type that `prefix`, the path before `::name` in a call, names, if it names
+    /// one: a struct, an alias of one, or in another module, either. `Some(None)` if it names
+    /// something else, which the whole path is resolved as, and `None` after an error.
+    pub(super) fn owner_type(&mut self, prefix: &[Ident]) -> Option<Option<Type>> {
+        let res = if prefix.len() == 1 {
+            if self.locals.contains_key(&prefix[0].name) {
+                return Some(None);
+            }
+            self.top(self.module, &prefix[0].name)
+        } else {
+            Some(self.lookup(self.module, prefix)?)
+        };
+        match res {
+            Some(Res::Item(Name::Struct(k))) => Some(Some(Type::Struct(k))),
+            Some(Res::Item(Name::Alias(a))) => match self.alias_type(a, path_span(prefix))? {
+                ty @ Type::Struct(_) => Some(Some(ty)),
+                _ => Some(None),
+            },
+            Some(Res::Item(Name::Generic(g))) => {
+                let n = self.generic_structs[g].type_params.len();
+                let plural = if n == 1 { "" } else { "s" };
+                let message = format!(
+                    "'{}' takes {n} type argument{plural}, found 0",
+                    path_text(prefix)
+                );
+                self.error(path_span(prefix), message);
+                None
+            }
+            _ => Some(None),
+        }
     }
 
     /// Checks the arguments of one group of a call of `name`, at `span`, against its parameters'
@@ -654,6 +851,8 @@ impl Sema<'_> {
             return Some(ty);
         }
         let span = e.span;
+        // Set if `e` is the `.len()` or `.ptr()` a struct defines itself.
+        let mut builtin = None;
         let (ty, value) = match &mut e.kind {
             ExprKind::Int(v) => {
                 let ty = hint.expect("untyped literals without a hint are rejected above");
@@ -692,8 +891,10 @@ impl Sema<'_> {
                 args,
                 context,
                 func,
+                owner,
+                method,
             } => {
-                let ty = self.call(path, args, *context, func)?;
+                let ty = self.call(path, args, context, func, owner, *method)?;
                 if ty == Type::Void {
                     let message = format!("void function '{}' used as a value", path_text(path));
                     self.error(span, message);
@@ -784,7 +985,13 @@ impl Sema<'_> {
             }
             ExprKind::Deref { operand } => (self.pointee(operand)?.1.to, None),
             ExprKind::Addr { operand } => (self.addr(operand)?, None),
-            ExprKind::Ptr { base } => (self.ptr(base)?, None),
+            ExprKind::Ptr { base } => match self.ptr(base)? {
+                Some(ty) => (ty, None),
+                None => {
+                    builtin = Some("ptr");
+                    (Type::Void, None)
+                }
+            },
             ExprKind::Str(bytes) => {
                 let k = intern(
                     &mut self.slices,
@@ -860,6 +1067,10 @@ impl Sema<'_> {
                         }
                         None
                     }
+                    _ if self.struct_has(ty, "len") => {
+                        builtin = Some("len");
+                        None
+                    }
                     _ => {
                         let what = self.type_name(ty);
                         let message = if self.points_to_sequence(ty) {
@@ -881,9 +1092,61 @@ impl Sema<'_> {
                 span,
             } => (self.catch(*span, operand, handler, hint, false)?, None),
         };
+        if let Some(name) = builtin {
+            return self.struct_builtin(e, name, hint);
+        }
         e.ty = Some(ty);
         e.value = value;
         Some(ty)
+    }
+
+    /// Whether `ty` is a struct, or a pointer to one, with a function called `name`.
+    pub(super) fn struct_has(&self, ty: Type, name: &str) -> bool {
+        let ty = match ty {
+            Type::Ptr(k) => self.pointers[k].to,
+            ty => ty,
+        };
+        let Type::Struct(k) = ty else {
+            return false;
+        };
+        match &self.structs[k].inst {
+            Some(inst) => self.generic_fns[inst.generic].contains_key(name),
+            None => self.struct_fns[k].contains_key(name),
+        }
+    }
+
+    /// Checks `e`, written as `base.len()` or `base.ptr()`, as the call of its struct's own
+    /// function `name` that it is. `base` is typed already.
+    pub(super) fn struct_builtin(
+        &mut self,
+        e: &mut Expr,
+        name: &str,
+        hint: Option<Type>,
+    ) -> Option<Type> {
+        let (ExprKind::Len { base } | ExprKind::Ptr { base }) =
+            mem::replace(&mut e.kind, ExprKind::Bool(false))
+        else {
+            unreachable!("only '.len()' and '.ptr()' are rewritten")
+        };
+        e.kind = ExprKind::Call {
+            path: vec![Ident {
+                name: name.to_string(),
+                span: e.span,
+            }],
+            args: vec![*base],
+            context: None,
+            func: None,
+            owner: None,
+            method: true,
+        };
+        if self
+            .statement
+            .is_some_and(|s| s.start == e.span.start && s.end == e.span.end)
+        {
+            self.statement = None;
+            return self.effect(e);
+        }
+        self.expr(e, hint)
     }
 
     /// Types `e` without evaluating any global const, if it's a path from one: a global const,
@@ -1235,6 +1498,10 @@ impl Sema<'_> {
         if !self.struct_fills(i, ty_span) {
             return None;
         }
+        if let Some(message) = self.private_build(i) {
+            self.error(ty_span, message);
+            return None;
+        }
         let count = self.structs[i].fields.len();
         let mut values: Vec<Option<Value>> = vec![None; count];
         let mut set = vec![false; count];
@@ -1254,6 +1521,13 @@ impl Sema<'_> {
         }
         for k in 0..count {
             if set[k] {
+                continue;
+            }
+            let field = &self.structs[i].fields[k];
+            if field.default.is_none()
+                && let Some(message) = self.hidden(field.ty)
+            {
+                self.error(ty_span, message);
                 continue;
             }
             let field = &self.structs[i].fields[k];

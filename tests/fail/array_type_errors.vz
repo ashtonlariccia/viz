@@ -17,7 +17,7 @@
 // Array lengths are constant usizes of at least 1, and indexes are usize.
 const LEN: i32 = 2;
 
-struct Self { items: [Self, 2] }
+struct Myself { items: [Myself, 2] }
 
 run main() -> u8 {
     var zero: [i32, 0];

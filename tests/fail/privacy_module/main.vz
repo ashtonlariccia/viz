@@ -1,0 +1,30 @@
+// error: 17:14
+// error: 18:7
+// error: 20:17
+// error: 21:27
+// error: 22:9
+// error: 23:29
+// error: 24:9
+// error: geo.vz:6:15
+// error: geo.vz:16:32
+// Outside its file, a struct's private fields can't be read, written or named in a literal, its
+// private functions can't be called, and a struct with a private field can't be built at all,
+// written out or filled in. A pub member may not use a private type.
+use "./geo.vz";
+
+run main() -> u8 {
+    var p: geo::Point = geo::Point::new();
+    @debug(p.y);
+    p.y = 1;
+    @debug(p.x);
+    @debug((&p).helper());
+    var lit: geo::Point = geo::Point { x: 1, y: 2 };
+    var filled: geo::Point;
+    var outer: geo::Outer = geo::Outer { n: 2 };
+    var many: [geo::Point, 2];
+    @debug(lit);
+    @debug(filled);
+    @debug(outer);
+    @debug(many);
+    return 0;
+}

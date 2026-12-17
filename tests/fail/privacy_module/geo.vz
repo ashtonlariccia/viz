@@ -1,0 +1,33 @@
+struct Secret { v: i32 }
+
+pub struct Point {
+    pub x: i32,
+    y: i32,
+    pub hide: Secret,
+
+    pub fn new() -> Self {
+        return Self { x: 0, y: 0, hide: Secret { v: 0 } };
+    }
+
+    fn helper(const self) -> i32 {
+        return *self.y;
+    }
+
+    pub fn leak(const self) -> Secret {
+        return *self.hide;
+    }
+}
+
+pub struct Outer {
+    pub inner: Point,
+    pub n: i32 = 1,
+}
+
+// `pub` on a member of a private struct has no effect, and gets no warning.
+struct Quiet {
+    pub q: Secret,
+
+    pub fn get(const self) -> Secret {
+        return *self.q;
+    }
+}

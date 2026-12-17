@@ -8,5 +8,5 @@ pub fn leak(T: type, s: Secret) -> T {
 
 pub struct Holder(T: type) {
     value: T,
-    hidden: Secret,
+    pub hidden: Secret,
 }

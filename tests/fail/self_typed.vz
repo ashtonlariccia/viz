@@ -1,0 +1,13 @@
+// error: 6:18
+// `self` is written bare; its type comes from the struct.
+struct Point {
+    x: i32,
+
+    fn typed(self: *Point) -> i32 {
+        return 0;
+    }
+}
+
+run main() -> u8 {
+    return 0;
+}

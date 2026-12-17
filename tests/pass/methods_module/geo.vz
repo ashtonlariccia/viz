@@ -1,0 +1,42 @@
+pub struct Point {
+    pub x: i32,
+    y: i32,
+
+    pub fn new(x: i32, y: i32) -> Self {
+        return Self { x: x, y: y };
+    }
+
+    pub fn sum(const self) -> i32 {
+        return *self.x + Self::secret(self);
+    }
+
+    fn secret(const self) -> i32 {
+        return *self.y;
+    }
+}
+
+pub struct Stack(T: type) {
+    items: [T, 4],
+    count: usize,
+
+    pub fn new() -> Self {
+        var s: Self;
+        return s;
+    }
+
+    pub fn push(self, v: T) -> void {
+        *self.items[*self.count] = v;
+        *self.count += 1;
+    }
+
+    pub fn top(const self) -> T {
+        return *self.items[*self.count - 1];
+    }
+}
+
+// Any code in the declaring file can use private fields and functions.
+pub fn doubled_y(p: *const Point) -> i32 {
+    var q: Point = Point { x: 0, y: *p.y };
+    q.y *= 2;
+    return Point::secret(&q);
+}

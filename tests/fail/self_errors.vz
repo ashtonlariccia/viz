@@ -1,0 +1,22 @@
+// error: 9:21
+// error: 14:12
+// error: 16:14
+// `self` is only the first parameter of a function in a struct, and `Self` is only valid inside a
+// struct body.
+struct Point {
+    x: i32,
+
+    fn late(k: i32, self) -> i32 {
+        return k;
+    }
+}
+
+fn outside(self) -> void {}
+
+fn make() -> Self {
+    return 0;
+}
+
+run main() -> u8 {
+    return 0;
+}
